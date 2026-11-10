@@ -9,7 +9,11 @@ const {
     updateBulkPaymentStatus,
     updatePaymentStatus,
     updateExpense,
-    deleteExpense
+    deleteExpense,
+     addCategory,
+    getAllCategories,
+    updateCategory,
+    deleteCategory
 } = require("../controller/expense.controller");
 
 // ➕ Add a new expense
@@ -37,5 +41,20 @@ router.put("/updateexpense/:id", updateExpense);
 
 // Delete Expense
 router.delete("/deleteexpense/:id", deleteExpense);
+
+
+
+// Add a category
+router.post("/addexpensecategory", addCategory);
+
+// Get all categories
+router.get("/allexpensecategories", getAllCategories);
+
+// Update a category
+router.put("/updateexpensecategory/:id", updateCategory);
+
+// Delete a category
+router.delete("/deleteexpensecategory/:id", deleteCategory);
+
 
 module.exports = router;

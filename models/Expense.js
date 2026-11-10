@@ -6,24 +6,38 @@ const expenseSchema = new mongoose.Schema({
         required: true,
         index: true
     },
-    // ✅ ADD THIS FIELD
+    // Reference to Employee model
     employeeDetails: {
         type: mongoose.Schema.Types.ObjectId,
-        ref: 'Employee',  // Employee model ka naam
-        // OR if your Employee model is registered as 'employees'
-        // ref: 'employees'
+        ref: 'Employee'
     },
 
-    // ✅ NEW FIELD: Payment Status (Pending / Paid)
+    // New Fields for Categorized Expenses
+    category: { 
+        type: String, 
+        required: true,
+        default: "Travel"
+    },
+    expenseName: { type: String },
+    amount: { type: Number }, // Manual amount for non-travel
+    reason: { type: String }, // Reason for non-travel
+    paymentMode: { 
+        type: String, 
+        enum: ['Cash', 'Online', ''], // Allowed values
+        default: '' 
+    },
+    
+    // Payment Status
     paymentStatus: { 
         type: String, 
-        enum: ['Pending', 'Paid'], 
         default: 'Pending' 
     },
-    purpose: { type: String, required: true },
+
+    // Travel Specific Fields (Kept from original)
+    purpose: { type: String }, 
     date: { type: Date, required: true },
-    km: { type: Number, required: true },
-    rateApplied: { type: Number, required: true },
+    km: { type: Number, default: 0 },
+    rateApplied: { type: Number, default: 0 },
     totalAmount: { type: Number, required: true },
     outcome: { type: String },
     orderValue: { type: Number, default: 0 },
