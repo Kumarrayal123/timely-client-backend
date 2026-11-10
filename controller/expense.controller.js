@@ -2,32 +2,20 @@ const Expense = require("../models/Expense");
 const GlobalSetting = require("../models/GlobalSetting");
 const Employee = require("../models/Employee"); // ✅ Import Employee model
 const ExpenseCategory = require("../models/ExpenseCategory");
-
+const OtherExpense = require("../models/OtherExpense"); // ✅ Import OtherExpense model
 
 // ➕ Add a new expense
 exports.addExpense = async (req, res) => {
     try {
         const {
-            employeeId, 
-            category, 
-            expenseName, 
-            amount, 
-            reason, 
-            paymentMode,
-            purpose, 
-            date, 
-            km,
-            outcome, 
-            orderValue, 
-            upsellValue, 
-            remark, 
-            stops
+            employeeId, purpose, date, km,
+            outcome, orderValue, upsellValue, remark, stops
         } = req.body;
 
-        if (!employeeId || !date) {
+        if (!employeeId || !purpose || !date || !km) {
             return res.status(400).json({
                 success: false,
-                message: "Required fields missing: employeeId, date"
+                message: "Required fields missing: employeeId, purpose, date, km"
             });
         }
 
@@ -37,69 +25,40 @@ exports.addExpense = async (req, res) => {
 
         const rateApplied = currentRate;
         let finalKm = Number(km) || 0;
-        let totalAmount = Number(amount) || 0; // Default to manual amount
+        let totalAmount = (finalKm * rateApplied).toFixed(2);
         let finalOutcome = outcome;
         let finalOrderValue = Number(orderValue) || 0;
         let finalUpsellValue = Number(upsellValue) || 0;
 
-        // Only calculate KM & Stops if Category is Travel
-        if (category === "Travel" || !category) {
-            if (!purpose || !km) {
-                 return res.status(400).json({
-                    success: false,
-                    message: "Required fields missing for Travel: purpose, km"
-                });
+        if (stops && Array.isArray(stops) && stops.length > 0) {
+            finalOrderValue = stops.reduce((sum, stop) => sum + (Number(stop.orderValue) || 0), 0);
+            finalUpsellValue = stops.reduce((sum, stop) => sum + (Number(stop.upsellValue) || 0), 0);
+            const stopsTotalKm = stops.reduce((sum, stop) => sum + (Number(stop.km) || 0), 0);
+            if (stopsTotalKm > 0) {
+               finalKm = stopsTotalKm;
+               totalAmount = (finalKm * rateApplied).toFixed(2);
             }
-
-            totalAmount = (finalKm * rateApplied).toFixed(2);
-            totalAmount = Number(totalAmount);
-
-            if (stops && Array.isArray(stops) && stops.length > 0) {
-                finalOrderValue = stops.reduce((sum, stop) => sum + (Number(stop.orderValue) || 0), 0);
-                finalUpsellValue = stops.reduce((sum, stop) => sum + (Number(stop.upsellValue) || 0), 0);
-                const stopsTotalKm = stops.reduce((sum, stop) => sum + (Number(stop.km) || 0), 0);
-                if (stopsTotalKm > 0) {
-                   finalKm = stopsTotalKm;
-                   totalAmount = Number((finalKm * rateApplied).toFixed(2));
-                }
-            }
-        } else {
-             // Validation for Non-Travel
-             if (!expenseName || !amount || !paymentMode) {
-                return res.status(400).json({
-                    success: false,
-                    message: "Required fields missing for Non-Travel: expenseName, amount, paymentMode"
-                });
-             }
         }
-
-        // Fetch Employee to link employeeDetails
-        const employee = await Employee.findOne({ employeeId });
 
         const newExpense = new Expense({
             employeeId,
-            employeeDetails: employee ? employee._id : null, // Linking ObjectId
-            category: category || "Travel",
-            expenseName: expenseName || purpose, 
-            amount: Number(amount) || 0,
-            reason: reason || "",
-            paymentMode: paymentMode || "",
-            
-            purpose: purpose || expenseName,
+            purpose,
             date: new Date(date),
-            km: category === "Travel" || !category ? finalKm : 0,
-            rateApplied: category === "Travel" || !category ? rateApplied : 0,
-            totalAmount: totalAmount,
+            km: finalKm,
+            rateApplied,
+            totalAmount: Number(totalAmount),
             outcome: finalOutcome,
             orderValue: finalOrderValue,
             upsellValue: finalUpsellValue,
-            remark: remark || "",
-            stops: (category === "Travel" || !category) && stops && Array.isArray(stops) ? stops : []
+            remark,
+            stops: stops && Array.isArray(stops) ? stops : []
         });
 
         await newExpense.save();
 
-        // Return with populated details
+        // ✅ Manually fetch employee details
+        const employee = await Employee.findOne({ employeeId });
+        
         const expenseWithDetails = {
             ...newExpense.toObject(),
             employeeDetails: employee || null
@@ -249,32 +208,17 @@ exports.getMyExpenses = async (req, res) => {
 
 
 
-// 📊 Get all expenses (Admin view) - OPTIMIZED WITH PAGINATION & LIMITED FIELDS
+// 📊 Get all expenses (Admin view) - WITHOUT POPULATE
 exports.getAllExpenses = async (req, res) => {
     try {
-        const page = parseInt(req.query.page) || 1;
-        const limit = parseInt(req.query.limit) || 10;
-        const skip = (page - 1) * limit;
-
-        // Total count for pagination
-        const totalExpenses = await Expense.countDocuments();
-
-        // Fetch only required expenses (latest first)
-        const expenses = await Expense.find()
-            .sort({ createdAt: -1 }) // Latest records first
-            .skip(skip)
-            .limit(limit)
-            .lean(); // Use lean for faster response
-
-        // Fetch ONLY required employee fields (name, role, employeeId)
+        const expenses = await Expense.find().sort({ date: -1 });
+        
+        // ✅ Fetch employee details manually for each expense
         const expensesWithDetails = await Promise.all(
             expenses.map(async (expense) => {
-                const employee = await Employee.findOne({ employeeId: expense.employeeId })
-                    .select('name role employeeId') // Only pick these fields
-                    .lean();
-                
+                const employee = await Employee.findOne({ employeeId: expense.employeeId });
                 return {
-                    ...expense,
+                    ...expense.toObject(),
                     employeeDetails: employee || null
                 };
             })
@@ -282,14 +226,7 @@ exports.getAllExpenses = async (req, res) => {
 
         res.status(200).json({
             success: true,
-            data: expensesWithDetails,
-            pagination: {
-                totalRecords: totalExpenses,
-                currentPage: page,
-                totalPages: Math.ceil(totalExpenses / limit),
-                hasNextPage: page < Math.ceil(totalExpenses / limit),
-                hasPrevPage: page > 1
-            }
+            data: expensesWithDetails
         });
     } catch (error) {
         console.error("Get all expenses error:", error);
@@ -353,14 +290,11 @@ exports.updateKmRate = async (req, res) => {
     }
 };
 
-// ✏️ Update an expense - UPDATED WITH CATEGORIES
+// ✏️ Update an expense - FINAL WORKING
 exports.updateExpense = async (req, res) => {
     try {
         const { id } = req.params;
-        const { 
-            category, expenseName, amount, reason, paymentMode,
-            purpose, date, km, outcome, orderValue, upsellValue, remark, stops 
-        } = req.body;
+        const { purpose, date, km, outcome, orderValue, upsellValue, remark, stops } = req.body;
 
         console.log("========== UPDATE EXPENSE ==========");
         console.log("📌 ID:", id);
@@ -376,67 +310,49 @@ exports.updateExpense = async (req, res) => {
             });
         }
 
-        // 2️⃣ Determine Category
-        const isTravel = (category || existingExpense.category) === "Travel";
+        // 2️⃣ Get current KM rate
+        const rateSetting = await GlobalSetting.findOne({ key: "kmRate" });
+        const currentRate = rateSetting ? Number(rateSetting.value) : 10;
 
-        // 3️⃣ Base Update Object
-        const updateData = {
-            category: category || existingExpense.category,
-            expenseName: expenseName || (isTravel ? purpose : existingExpense.expenseName),
-            amount: isTravel ? 0 : Number(amount) || 0,
-            reason: reason || existingExpense.reason,
-            paymentMode: paymentMode || existingExpense.paymentMode,
-            purpose: purpose || (isTravel ? existingExpense.purpose : expenseName),
-            date: date ? new Date(date) : existingExpense.date,
-            remark: remark || '',
-        };
+        // 3️⃣ Calculate values
+        let finalKm = Number(km) || 0;
+        let totalAmount = finalKm * currentRate;
+        let finalOrderValue = Number(orderValue) || 0;
+        let finalUpsellValue = Number(upsellValue) || 0;
 
-        // 4️⃣ Travel Specific Calculations
-        if (isTravel) {
-            const rateSetting = await GlobalSetting.findOne({ key: "kmRate" });
-            const currentRate = rateSetting ? Number(rateSetting.value) : 10;
-
-            let finalKm = Number(km) || 0;
-            let totalAmount = finalKm * currentRate;
-            let finalOrderValue = Number(orderValue) || 0;
-            let finalUpsellValue = Number(upsellValue) || 0;
-
-            if (Array.isArray(stops) && stops.length > 0) {
-                finalOrderValue = stops.reduce((sum, stop) => sum + (Number(stop.orderValue) || 0), 0);
-                finalUpsellValue = stops.reduce((sum, stop) => sum + (Number(stop.upsellValue) || 0), 0);
-                const stopsTotalKm = stops.reduce((sum, stop) => sum + (Number(stop.km) || 0), 0);
-                if (stopsTotalKm > 0) {
-                    finalKm = stopsTotalKm;
-                    totalAmount = finalKm * currentRate;
-                }
+        // 4️⃣ Handle stops
+        if (Array.isArray(stops) && stops.length > 0) {
+            finalOrderValue = stops.reduce((sum, stop) => sum + (Number(stop.orderValue) || 0), 0);
+            finalUpsellValue = stops.reduce((sum, stop) => sum + (Number(stop.upsellValue) || 0), 0);
+            const stopsTotalKm = stops.reduce((sum, stop) => sum + (Number(stop.km) || 0), 0);
+            if (stopsTotalKm > 0) {
+                finalKm = stopsTotalKm;
+                totalAmount = finalKm * currentRate;
             }
-
-            updateData.km = finalKm;
-            updateData.rateApplied = currentRate;
-            updateData.totalAmount = Number(totalAmount.toFixed(2));
-            updateData.outcome = outcome || '';
-            updateData.orderValue = finalOrderValue;
-            updateData.upsellValue = finalUpsellValue;
-            updateData.stops = Array.isArray(stops) ? stops : existingExpense.stops || [];
-        } else {
-            // Non-Travel: Clear travel fields, set totalAmount = amount
-            updateData.km = 0;
-            updateData.rateApplied = 0;
-            updateData.totalAmount = Number(amount) || 0;
-            updateData.outcome = '';
-            updateData.orderValue = 0;
-            updateData.upsellValue = 0;
-            updateData.stops = [];
         }
+
+        // 5️⃣ Build update object
+        const updateData = {
+            purpose: purpose || existingExpense.purpose,
+            date: date ? new Date(date) : existingExpense.date,
+            km: finalKm,
+            rateApplied: currentRate,
+            totalAmount: Number(totalAmount.toFixed(2)),
+            outcome: outcome || '',
+            orderValue: finalOrderValue,
+            upsellValue: finalUpsellValue,
+            remark: remark || '',
+            stops: Array.isArray(stops) ? stops : existingExpense.stops || []
+        };
 
         console.log("📤 Update Data:", JSON.stringify(updateData, null, 2));
 
-        // 5️⃣ UPDATE WITH findByIdAndUpdate
+        // 6️⃣ ✅ UPDATE WITH findByIdAndUpdate
         const updatedExpense = await Expense.findByIdAndUpdate(
             id,
             updateData,
             { 
-                new: true,           // Returns updated document
+                new: true,           // ✅ Returns updated document
                 runValidators: true 
             }
         );
@@ -450,7 +366,7 @@ exports.updateExpense = async (req, res) => {
 
         console.log("✅ Updated Expense:", JSON.stringify(updatedExpense.toObject(), null, 2));
 
-        // 6️⃣ Fetch employee details
+        // 7️⃣ Fetch employee details
         const employee = await Employee.findOne({ employeeId: updatedExpense.employeeId });
 
         const expenseWithDetails = {
@@ -475,6 +391,7 @@ exports.updateExpense = async (req, res) => {
         });
     }
 };
+
 // 🗑️ Delete an expense - ✅ FIXED
 exports.deleteExpense = async (req, res) => {
     try {
@@ -519,30 +436,15 @@ exports.updatePaymentStatus = async (req, res) => {
         const { id } = req.params;
         const { paymentStatus } = req.body;
 
-        // 1. Expense ko find karo
-        const expense = await Expense.findById(id);
-        if (!expense) {
-            return res.status(404).json({ success: false, message: "Expense not found" });
+        if (!['Pending', 'Paid'].includes(paymentStatus)) {
+            return res.status(400).json({ success: false, message: "Invalid payment status" });
         }
 
-        // 2. Status update karo
-        expense.paymentStatus = paymentStatus;
-        
-        // 3. UPDATED AT ko manually current time par set karo (Mongoose timestamps true ho tab bhi safety ke liye)
-        expense.updatedAt = new Date();
+        const updatedExpense = await Expense.findByIdAndUpdate(id, { paymentStatus }, { new: true });
+        if (!updatedExpense) return res.status(404).json({ success: false, message: "Expense not found" });
 
-        // 4. Save karo
-        const updatedExpense = await expense.save();
-
-        // 5. Response bhejo
-        res.status(200).json({ 
-            success: true, 
-            message: `Status updated to ${paymentStatus}`, 
-            data: updatedExpense 
-        });
-
+        res.status(200).json({ success: true, message: `Status updated to ${paymentStatus}`, data: updatedExpense });
     } catch (error) {
-        console.error("Update Status Error:", error);
         res.status(500).json({ success: false, message: "Server error", error: error.message });
     }
 };
@@ -569,7 +471,6 @@ exports.updateBulkPaymentStatus = async (req, res) => {
         res.status(500).json({ success: false, message: "Server error", error: error.message });
     }
 };
-
 
 
 
@@ -673,5 +574,121 @@ exports.deleteCategory = async (req, res) => {
     } catch (error) {
         console.error("Delete Category Error:", error);
         res.status(500).json({ success: false, message: "Server error", error: error.message });
+    }
+};
+
+
+
+// Add Expense
+exports.addOtherExpense = async (req, res) => {
+    try {
+        const { employeeId, category, expenseName, amount, reason, paymentMode, date } = req.body;
+        
+        const employee = await Employee.findOne({ employeeId });
+
+        const newExpense = new OtherExpense({
+            employeeId,
+            employeeDetails: employee ? employee._id : null,
+            category,
+            expenseName,
+            amount: Number(amount),
+            reason,
+            paymentMode,
+            date: new Date(date)
+        });
+
+        await newExpense.save();
+        res.status(201).json({ success: true, message: "Expense recorded", data: newExpense });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// Get My Expenses (Employee Side)
+exports.getMyOtherExpenses = async (req, res) => {
+    try {
+        const { employeeId } = req.query;
+        const expenses = await OtherExpense.find({ employeeId }).sort({ createdAt: -1 });
+        res.status(200).json({ success: true, data: expenses });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// Get All Expenses (Admin Side)
+exports.getAllOtherExpenses = async (req, res) => {
+    try {
+        const page = parseInt(req.query.page) || 1;
+        const limit = parseInt(req.query.limit) || 10;
+        const skip = (page - 1) * limit;
+
+        const total = await OtherExpense.countDocuments();
+        const expenses = await OtherExpense.find()
+            .sort({ createdAt: -1 })
+            .skip(skip)
+            .limit(limit)
+            .lean();
+
+        const expensesWithDetails = await Promise.all(
+            expenses.map(async (expense) => {
+                const employee = await Employee.findOne({ employeeId: expense.employeeId })
+                    .select('name role employeeId')
+                    .lean();
+                return { ...expense, employeeDetails: employee || null };
+            })
+        );
+
+        res.status(200).json({
+            success: true,
+            data: expensesWithDetails,
+            pagination: {
+                totalRecords: total,
+                currentPage: page,
+                totalPages: Math.ceil(total / limit)
+            }
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// Update Expense
+exports.updateOtherExpense = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const updatedExpense = await OtherExpense.findByIdAndUpdate(id, req.body, { new: true });
+        res.status(200).json({ success: true, data: updatedExpense });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// Delete Expense
+exports.deleteOtherExpense = async (req, res) => {
+    try {
+        const { id } = req.params;
+        await OtherExpense.findByIdAndDelete(id);
+        res.status(200).json({ success: true, message: "Deleted successfully" });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// Update Payment Status (Admin side)
+exports.updateOtherExpenseStatus = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { paymentStatus } = req.body;
+        
+        const expense = await OtherExpense.findById(id);
+        if (!expense) return res.status(404).json({ success: false, message: "Not found" });
+
+        expense.paymentStatus = paymentStatus;
+        expense.updatedAt = new Date();
+        await expense.save();
+
+        res.status(200).json({ success: true, data: expense });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
     }
 };

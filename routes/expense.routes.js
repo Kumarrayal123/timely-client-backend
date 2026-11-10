@@ -13,7 +13,13 @@ const {
      addCategory,
     getAllCategories,
     updateCategory,
-    deleteCategory
+    deleteCategory,
+    addOtherExpense,
+    getMyOtherExpenses,
+    getAllOtherExpenses,
+    updateOtherExpense,
+    deleteOtherExpense,
+    updateOtherExpenseStatus
 } = require("../controller/expense.controller");
 
 // ➕ Add a new expense
@@ -43,7 +49,6 @@ router.put("/updateexpense/:id", updateExpense);
 router.delete("/deleteexpense/:id", deleteExpense);
 
 
-
 // Add a category
 router.post("/addexpensecategory", addCategory);
 
@@ -54,7 +59,14 @@ router.get("/allexpensecategories", getAllCategories);
 router.put("/updateexpensecategory/:id", updateCategory);
 
 // Delete a category
-router.delete("/deleteexpensecategory/:id", deleteCategory);
+router.delete("/deleteexpensecategory/:id", deleteCategory); 
 
+
+router.post("/addotherexpense", addOtherExpense);
+router.get("/myotherexpenses", getMyOtherExpenses);
+router.get("/allotherexpenses", getAllOtherExpenses);
+router.put("/updateotherexpense/:id", updateOtherExpense);
+router.delete("/deleteotherexpense/:id", deleteOtherExpense);
+router.put("/updateotherexpensestatus/:id", updateOtherExpenseStatus);
 
 module.exports = router;
