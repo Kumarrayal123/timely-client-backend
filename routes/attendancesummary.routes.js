@@ -54,7 +54,10 @@ const {
   getEditedAttendanceRecords,
   getSummaryPageData,
   updatePayrollStatus,
-  bulkUpdateAttendance
+  bulkUpdateAttendance,
+    getAttendanceBackups,
+  restoreAttendanceBackup,
+  deleteAttendanceBackup
 } = require("../controller/attendanceSummary.controller");
 
 // 📊 Attendance Summary Routes
@@ -93,5 +96,10 @@ router.get('/page-data', getSummaryPageData);
 router.post("/updatePayroll", updatePayrollStatus);
 
 router.post("/bulk-update-attendance", bulkUpdateAttendance);
+
+
+router.get("/backups", getAttendanceBackups);
+router.post("/restore-backup", restoreAttendanceBackup);
+router.delete("/backups/:batchId", deleteAttendanceBackup);
 
 module.exports = router;
