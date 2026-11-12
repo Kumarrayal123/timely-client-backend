@@ -1000,15 +1000,31 @@ for (const b of bookings) {
       pharmacy: { total: 0, cash: 0, online: 0, card: 0, insurance: 0, due: 0, footFall: 0 },
     };
 
-    // ✅ Helper: add amount to correct mode bucket
-    const addToBucket = (bucket, mode, amount) => {
-      if (!amount || amount <= 0) return;
-      const m = String(mode || "").trim().toLowerCase();
-      if (m === "cash") bucket.cash += amount;
-      else if (m === "online") bucket.online += amount;
-      else if (m === "card") bucket.card += amount;
-      else if (m === "insurance") bucket.insurance += amount;
-    };
+  // ✅ Helper: add amount to correct mode bucket (wallet + card variants → online)
+const addToBucket = (bucket, mode, amount) => {
+  if (!amount || amount <= 0) return;
+  let m = String(mode || "").trim().toLowerCase();
+
+  // ✅ Wallet → online
+  if (m === "wallet") m = "online";
+
+  // ✅ Card ke saare variants → online
+  if (
+    m === "card" ||
+    m === "credit card" ||
+    m === "debit card" ||
+    m === "creditcard" ||
+    m === "debitcard" ||
+    m.includes("card")
+  ) {
+    m = "online";
+  }
+
+  if (m === "cash") bucket.cash += amount;
+  else if (m === "online") bucket.online += amount;
+  else if (m === "insurance") bucket.insurance += amount;
+};
+
 
     finalBookings.forEach((b) => {
       if (b.isActive === false) stats.inactive++;
