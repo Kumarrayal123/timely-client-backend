@@ -3343,51 +3343,103 @@ exports.getAllAttendance = async (req, res) => {
   }
 };
 
-// ---------------- Today's Attendance ----------------
-// ✅ Get Today's Attendance
+// ---------------- Today's Attendance (with Filters) ----------------
+// ✅ Get Today's Attendance (Supports fromDate, toDate, month)
 exports.getTodayAttendance = async (req, res) => {
   try {
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
+    const { fromDate, toDate, month } = req.query;
 
-    const todayEnd = new Date();
-    todayEnd.setHours(23, 59, 59, 999);
+    let query = {};
 
-    const records = await Attendance.find({
-      checkInTime: { $gte: todayStart, $lte: todayEnd },
-    }).sort({ checkInTime: -1 });
+    // 1. If Month is selected
+    if (month) {
+      const [year, monthNum] = month.split('-');
+      const startOfMonth = new Date(year, parseInt(monthNum) - 1, 1);
+      const endOfMonth = new Date(year, parseInt(monthNum), 0, 23, 59, 59, 999);
+      
+      query.checkInTime = { $gte: startOfMonth, $lte: endOfMonth };
+    } 
+    // 2. If Date Range is selected
+    else if (fromDate || toDate) {
+      query.checkInTime = {};
+      
+      if (fromDate) {
+        const start = new Date(fromDate);
+        start.setHours(0, 0, 0, 0);
+        query.checkInTime.$gte = start;
+      }
+      
+      if (toDate) {
+        const end = new Date(toDate);
+        end.setHours(23, 59, 59, 999);
+        query.checkInTime.$lte = end;
+      }
+    } 
+    // 3. Default to Today (If no filter is passed)
+    else {
+      const todayStart = new Date();
+      todayStart.setHours(0, 0, 0, 0);
+
+      const todayEnd = new Date();
+      todayEnd.setHours(23, 59, 59, 999);
+
+      query.checkInTime = { $gte: todayStart, $lte: todayEnd };
+    }
+
+    const records = await Attendance.find(query).sort({ checkInTime: -1 });
 
     res.status(200).json({
-      message: "Today's attendance fetched successfully",
+      message: "Attendance fetched successfully",
       records,
     });
   } catch (err) {
-    console.error("Get Today Attendance Error:", err);
-    res.status(500).json({ message: "Failed to fetch today's attendance", error: err.message });
+    console.error("Get Attendance Error:", err);
+    res.status(500).json({ message: "Failed to fetch attendance", error: err.message });
   }
 };
 
-// ✅ Get Absent Today
+// ---------------- Absent Today (with Filters) ----------------
+// ✅ Get Absent Employees (Supports fromDate, toDate, month)
 exports.getAbsentToday = async (req, res) => {
   try {
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
+    const { fromDate, toDate, month } = req.query;
 
-    const todayEnd = new Date();
-    todayEnd.setHours(23, 59, 59, 999);
+    let startDate, endDate;
 
-    // Employees who checked in today
-    const attendanceToday = await Attendance.find({
-      checkInTime: { $gte: todayStart, $lte: todayEnd },
-    }).select("employeeId");
+    // 1. Agar Month select kiya hai
+    if (month) {
+      const [year, monthNum] = month.split('-');
+      startDate = new Date(year, parseInt(monthNum) - 1, 1);
+      endDate = new Date(year, parseInt(monthNum), 0, 23, 59, 59, 999);
+    } 
+    // 2. Agar Date range diya hai
+    else if (fromDate && toDate) {
+      startDate = new Date(fromDate);
+      startDate.setHours(0, 0, 0, 0);
+      endDate = new Date(toDate);
+      endDate.setHours(23, 59, 59, 999);
+    } 
+    // 3. Default: Aaj ka din (Today)
+    else {
+      startDate = new Date();
+      startDate.setHours(0, 0, 0, 0);
+      endDate = new Date();
+      endDate.setHours(23, 59, 59, 999);
+    }
 
-    const presentEmployeeIds = attendanceToday.map((rec) => rec.employeeId);
+    // Jo bhi us time period me present the (check-in kiya)
+    const attendanceRecords = await Attendance.find({
+      checkInTime: { $gte: startDate, $lte: endDate },
+    }).select("employeeId checkInTime");
 
-    // Employees who are NOT present today AND are ACTIVE
+    // Present employee IDs nikal lo
+    const presentEmployeeIds = attendanceRecords.map((rec) => rec.employeeId);
+
+    // Un employees ko dhundo jo present nahi the aur active hain
     const absentEmployees = await Employee.find({
       employeeId: { $nin: presentEmployeeIds },
-      status: { $ne: 'inactive' } // ✅ Filter out inactive
-    });
+      status: { $ne: 'inactive' }
+    }).select("employeeId name department designation role profilePicture");
 
     res.status(200).json({
       message: "Absent employees fetched successfully",

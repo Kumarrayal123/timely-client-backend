@@ -483,3 +483,71 @@ exports.submitResignation = async (req, res) => {
     });
   }
 };
+
+
+
+// 3. Get All Letters
+exports.getAllLetters = async (req, res) => {
+  try {
+    const letters = await AdminLetter.find()
+      .sort({ createdAt: -1 })
+      .lean();
+
+    return res.status(200).json({
+      success: true,
+      message: 'All letters fetched successfully',
+      total: letters.length,
+      data: letters
+    });
+
+  } catch (error) {
+    console.error('Error fetching all letters:', error);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to fetch letters',
+      error: error.message
+    });
+  }
+};
+
+
+exports.getResignationByEmployeeId = async (req, res) => {
+  try {
+    const { employeeId } = req.params;
+
+    if (!employeeId || employeeId.trim() === "") {
+      return res.status(400).json({
+        success: false,
+        message: "Employee ID is required",
+      });
+    }
+
+    const resignations = await Resignation.find({
+      employeeId: employeeId.trim(),
+    }).sort({ createdAt: -1 });
+
+    if (!resignations.length) {
+      return res.status(404).json({
+        success: false,
+        message: "No resignation records found for this employee",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Employee resignation details fetched successfully",
+      total: resignations.length,
+      data: resignations,
+    });
+
+  } catch (error) {
+    console.error("Error fetching employee resignation:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch resignation details",
+      error: error.message,
+    });
+  }
+};

@@ -4587,6 +4587,7 @@ const getEmployeeByEmail = async (req, res) => {
   }
 };
 
+
 const loginEmployee = async (req, res) => {
   console.log("\n========================================");
   console.log("🔐 [LOGIN] Request received at:", new Date().toISOString());
@@ -4603,43 +4604,80 @@ const loginEmployee = async (req, res) => {
     });
 
     if (!email && !employeeId) {
-      return res.status(400).json({ success: false, message: "Email or Employee ID is required" });
+      return res.status(400).json({
+        success: false,
+        message: "Email or Employee ID is required"
+      });
     }
+
     if (latitude === undefined || longitude === undefined) {
-      return res.status(400).json({ success: false, message: "Latitude and Longitude are required" });
+      return res.status(400).json({
+        success: false,
+        message: "Latitude and Longitude are required"
+      });
     }
 
     const query = email ? { email } : { employeeId };
     const employee = await Employee.findOne(query);
+
     if (!employee) {
-      return res.status(404).json({ success: false, message: "Invalid Email" });
+      return res.status(404).json({
+        success: false,
+        message: "Invalid Email or Employee ID"
+      });
     }
 
     if (employee.password !== password) {
-      return res.status(401).json({ success: false, message: "Invalid password" });
+      return res.status(401).json({
+        success: false,
+        message: "Invalid password"
+      });
     }
 
-    console.log("✅ [LOGIN] Auth OK for:", employee.employeeId, "-", employee.name);
+    console.log("✅ [LOGIN] Credentials verified:", employee.employeeId);
 
+    // ========================================
+    // 🚫 EMPLOYEE ACCOUNT STATUS CHECK
+    // ========================================
+    if (employee.status?.toLowerCase() !== "active") {
+      console.log("🚫 [LOGIN] Inactive employee account:", employee.employeeId);
+
+      return res.status(403).json({
+        success: false,
+        message: "Your account is currently inactive. Please contact the Management Team to get your account activated before logging in.",
+        accountStatus: employee.status || "inactive"
+      });
+    }
+
+    console.log("✅ [LOGIN] Employee account is ACTIVE");
+
+    // ========================================
+    // 📍 LOCATION UPDATE
+    // ========================================
     const address = await getAddressFromCoords(latitude, longitude);
+
     employee.latitude = latitude;
     employee.longitude = longitude;
     employee.address = address;
+
     employee.lastLoginLocation = {
-      latitude, longitude, timestamp: new Date(), address,
+      latitude,
+      longitude,
+      timestamp: new Date(),
+      address,
     };
 
     // ========================================
-    // 🔥 FCM TOKEN — fresh token aaye to store karo (overwrite bhi allowed)
+    // 🔥 FCM TOKEN UPDATE
     // ========================================
     console.log("🔔 [FCM] State before:", {
       incomingToken: fcmToken ? "YES" : "NO",
       flagStored: employee.isFcmTokenStored,
-      existingToken: employee.fcmToken ? `${employee.fcmToken.substring(0, 20)}...` : null,
+      existingToken: employee.fcmToken
+        ? `${employee.fcmToken.substring(0, 20)}...`
+        : null,
     });
 
-    // ✅ Simple rule: agar frontend ne naya token bheja, to update karo
-    // (Kyunki purana invalid ho sakta hai, aur frontend hi fresh token deta hai)
     let tokenChanged = false;
 
     if (fcmToken && fcmToken !== employee.fcmToken) {
@@ -4647,6 +4685,7 @@ const loginEmployee = async (req, res) => {
       employee.fcmUpdatedAt = new Date();
       employee.isFcmTokenStored = true;
       tokenChanged = true;
+
       console.log("✅ [FCM] Token STORED/UPDATED");
     } else if (fcmToken && fcmToken === employee.fcmToken) {
       console.log("🔒 [FCM] Same token — no change");
@@ -4658,7 +4697,7 @@ const loginEmployee = async (req, res) => {
     console.log("💾 [LOGIN] Employee saved");
 
     // ========================================
-    // 📤 PUSH NOTIFICATION — har login pe
+    // 📤 PUSH NOTIFICATION
     // ========================================
     const pushNotification = {
       attempted: false,
@@ -4674,7 +4713,7 @@ const loginEmployee = async (req, res) => {
     const tokenToUse = employee.fcmToken;
 
     if (tokenToUse) {
-      const title = "Login Successful ✅";
+      const title = "Login Successful";
       const body = `Welcome back, ${employee.name}! You are logged in successfully.`;
 
       pushNotification.attempted = true;
@@ -4699,30 +4738,37 @@ const loginEmployee = async (req, res) => {
         if (result.success) {
           pushNotification.sent = true;
           pushNotification.messageId = result.messageId;
+
           console.log("✅ [FCM] PUSH SENT. MessageId:", result.messageId);
         } else {
           pushNotification.error = result.error;
           pushNotification.reason = result.code || "send_failed";
+
           console.error("❌ [FCM] PUSH FAILED. Code:", result.code);
 
-          // 🔥 INVALID TOKEN — DB se clear karo taaki next login pe fresh token store ho
+          // Clear invalid FCM token
           if (
             result.code === "messaging/registration-token-not-registered" ||
             result.error === "NotRegistered" ||
             result.code === "messaging/invalid-registration-token"
           ) {
             console.log("🧹 [FCM] Invalid token — clearing from DB");
+
             employee.fcmToken = null;
             employee.isFcmTokenStored = false;
             employee.fcmUpdatedAt = new Date();
+
             await employee.save();
+
             pushNotification.reason = "invalid_token_cleared";
-            console.log("🧹 [FCM] Token cleared. Next login needs fresh token from app.");
+
+            console.log("🧹 [FCM] Token cleared");
           }
         }
       } catch (e) {
         pushNotification.error = e.message;
         pushNotification.reason = "exception";
+
         console.error("❌ [FCM] PUSH EXCEPTION:", e.message);
       }
     } else {
@@ -4730,13 +4776,18 @@ const loginEmployee = async (req, res) => {
       console.log("⚠️ [FCM] No token to push to");
     }
 
-    console.log("📨 [LOGIN] Response pushNotification:", JSON.stringify(pushNotification));
+    console.log(
+      "📨 [LOGIN] Response pushNotification:",
+      JSON.stringify(pushNotification)
+    );
+
     console.log("========================================\n");
 
     return res.json({
       success: true,
       message: "Login successful",
       pushNotification,
+
       employee: {
         id: employee._id,
         name: employee.name,
@@ -4756,12 +4807,19 @@ const loginEmployee = async (req, res) => {
         isFcmTokenStored: employee.isFcmTokenStored,
       },
     });
+
   } catch (error) {
     console.error("❌ [LOGIN] EXCEPTION:", error);
     console.log("========================================\n");
-    res.status(500).json({ success: false, message: "Server Error", error: error.message });
+
+    return res.status(500).json({
+      success: false,
+      message: "Server Error",
+      error: error.message
+    });
   }
 };
+
 
 // ==================== ASSIGN LOCATION ====================
 const assignLocation = async (req, res) => {

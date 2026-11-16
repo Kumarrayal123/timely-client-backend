@@ -344,7 +344,7 @@ const {
   sendForgotPasswordOtp,
   verifyForgotPasswordOtp
 } = require("../controller/employee.controller");
-const { sendLetter, saveLetterDraft, getLetterById, getLettersByEmployeeId, getAllResignations, updateResignation, submitResignation } = require("../controller/adminLetter.controller");
+const { sendLetter, saveLetterDraft, getLetterById, getLettersByEmployeeId, getAllResignations, updateResignation, submitResignation, getAllLetters, getResignationByEmployeeId } = require("../controller/adminLetter.controller");
 
 const { uploadLetterSingle } = require('../middleware/uploadLetter');
 
@@ -409,6 +409,7 @@ router.put('/update-image-capture', updateImageCaptureAttendance);
 
 
 router.post('/admin-letters/send', uploadLetterSingle, sendLetter);
+router.get('/admin-letters/getallletters', getAllLetters);
 router.post('/admin-letters', uploadLetterSingle, saveLetterDraft);
 router.get("/admin-letters/:employeeId/:letterId", getLetterById);
 router.get('/admin-letters/:employeeId', getLettersByEmployeeId);
@@ -417,6 +418,9 @@ router.get('/admin-letters/:employeeId', getLettersByEmployeeId);
 router.get("/all-resignations", getAllResignations);
 router.post("/submit-resignation", submitResignation);
 router.put('/update-resignation/:id', updateResignation);
+router.get("/my-resignations/:employeeId", getResignationByEmployeeId);
+
+
 
 // =====================================================
 // ✅ EMPLOYEE DOCUMENT ROUTES (PAN / Aadhaar)
