@@ -55,6 +55,7 @@ const appointmentSlotSchema = new mongoose.Schema({
 // =============================================
 appointmentSlotSchema.index({ slotId: 1 });
 appointmentSlotSchema.index({ dayOfWeek: 1 });
+appointmentSlotSchema.index({ dayOfWeek: 1, startTime24: 1 });
 appointmentSlotSchema.index({ status: 1 });
 appointmentSlotSchema.index({ doctorId: 1 });
 appointmentSlotSchema.index({ date: 1 });

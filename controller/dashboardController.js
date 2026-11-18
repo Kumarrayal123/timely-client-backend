@@ -993,107 +993,139 @@ const getDashboardSummary = async (req, res) => {
     const month = Number(req.query.month) || now.getMonth() + 1;
     const year = Number(req.query.year) || now.getFullYear();
 
-    // Month range (Date objects — Attendance ke liye)
     const startOfMonth = new Date(year, month - 1, 1);
     startOfMonth.setHours(0, 0, 0, 0);
     const endOfMonth = new Date(year, month, 0);
     endOfMonth.setHours(23, 59, 59, 999);
 
     const totalDays = new Date(year, month, 0).getDate();
+    const todayKey = toDateKeyStr(now);
 
-    // ─── PARALLEL FETCH ALL DATA ───
+    // ─── PARALLEL FETCH ───
     const [
       employees,
       masterShifts,
       assignments,
       attendanceRecords,
-      leaves,
-      allActiveShifts
+      todayLeaves,
+      onLeaveTodayList,
+      allActiveShifts,
+      leaves                    // ✅ PURANE JAISA — saari leaves
     ] = await Promise.all([
-      Employee.find({ status: "active" }).lean(),
-      Shift.find({ isMasterShift: true, isActive: true }).lean(),
+      Employee.find({ status: "active" })
+        .select("employeeId name email department shiftType shiftHours weekOffCount dateOfBirth")
+        .lean(),
+
+      Shift.find({ isMasterShift: true, isActive: true })
+        .select("shiftType timeSlots graceMinutes")
+        .lean(),
+
       Shift.find({
         isMasterShift: false,
         isActive: true,
         "employeeAssignment.employeeId": { $exists: true }
-      }).lean(),
+      })
+        .select("shiftType employeeAssignment")
+        .lean(),
+
       Attendance.find({
         createdAt: { $gte: startOfMonth, $lte: endOfMonth }
-      }).lean(),
-      // ✅ SIMPLE: Saari leaves laao (jaise /leaves/leaves endpoint me hota hai)
-      Leave.find({}).sort({ createdAt: -1 }).lean(),
-      Shift.find({ isActive: true }).lean()
+      })
+        .select("employeeId checkInTime checkOutTime workingHours status createdAt")
+        .lean(),
+
+      Leave.find({
+        status: { $in: ["approved", "manager_approved"] },
+        startDate: { $lte: endOfMonth },
+        endDate: { $gte: startOfMonth }
+      })
+        .select("employeeId employeeName startDate endDate date days status")
+        .lean(),
+
+      Leave.find({
+        status: { $in: ["approved", "manager_approved"] },
+        $or: [
+          { startDate: { $lte: now }, endDate: { $gte: now } },
+          { date: { $gte: startOfMonth, $lte: endOfMonth } }
+        ]
+      })
+        .select("employeeId startDate endDate date")
+        .lean(),
+
+      Shift.find({ isActive: true })
+        .select("employeeAssignment employeeId timeSlots startTime")
+        .lean(),
+
+      // ✅ PURANE JAISA: Saari leaves laao (jaise /leaves/leaves endpoint me hota hai)
+      Leave.find({})
+        .sort({ createdAt: -1 })
+        .lean()
     ]);
 
     console.log(`✅ [SUMMARY] Leaves fetched: ${leaves.length}`);
 
-    // ─── HELPER: date key ───
+    // ─── HELPERS ───
     const toDateKey = (d) => {
       if (!d) return "";
       const date = new Date(d);
       if (isNaN(date.getTime())) return "";
       return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
     };
+    function toDateKeyStr(d) {
+      const date = new Date(d);
+      return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+    }
 
-    // ─── HELPER: employee shift timing ───
-    const getEmployeeShift = (employeeId) => {
-      const assignment = assignments.find(
-        (a) => String(a.employeeAssignment?.employeeId) === String(employeeId)
+    // ─── PRECOMPUTE MAPS ───
+    const empShiftMap = new Map();
+    assignments.forEach((a) => {
+      const eid = String(a.employeeAssignment?.employeeId);
+      if (!eid) return;
+      const master = masterShifts.find((m) => m.shiftType === a.shiftType);
+      const slot = master?.timeSlots?.[0];
+      const [s, e] = (slot?.timeRange || "").split("-").map((x) => x.trim());
+      empShiftMap.set(eid, {
+        start: s || "09:00",
+        end: e || "18:00",
+        grace: master?.graceMinutes ?? 5
+      });
+    });
+    const getEmployeeShift = (id) =>
+      empShiftMap.get(String(id)) || { start: "09:00", end: "18:00", grace: 5 };
+
+    const attendanceByDate = new Map();
+    const attendanceByEmployee = new Map();
+    attendanceRecords.forEach((r) => {
+      if (!r.checkInTime) return;
+      const dk = toDateKey(r.checkInTime);
+      if (!attendanceByDate.has(dk)) attendanceByDate.set(dk, []);
+      attendanceByDate.get(dk).push(r);
+
+      const eid = String(
+        typeof r.employeeId === "object" ? r.employeeId.employeeId || r.employeeId._id : r.employeeId
       );
-      if (!assignment) return { start: "09:00", end: "18:00", grace: 5 };
+      if (!attendanceByEmployee.has(eid)) attendanceByEmployee.set(eid, []);
+      attendanceByEmployee.get(eid).push(r);
+    });
 
-      const master = masterShifts.find((m) => m.shiftType === assignment.shiftType);
-      if (!master || !master.timeSlots?.length) {
-        return { start: "09:00", end: "18:00", grace: 5 };
-      }
-
-      const slot = master.timeSlots[0];
-      const [start, end] = (slot.timeRange || "").split("-").map((s) => s.trim());
-      return {
-        start: start || "09:00",
-        end: end || "18:00",
-        grace: master.graceMinutes ?? 5
-      };
-    };
-
-    // ─── LATEST WORKING DATE ───
-    const monthAttendance = attendanceRecords.filter((r) => r.checkInTime);
-    const uniqueDates = Array.from(
-      new Set(monthAttendance.map((r) => toDateKey(r.checkInTime)))
-    ).sort();
-    const latestDate =
-      uniqueDates.length > 0
-        ? uniqueDates[uniqueDates.length - 1]
-        : toDateKey(new Date());
+    const uniqueDates = Array.from(attendanceByDate.keys()).sort();
+    const latestDate = uniqueDates.length ? uniqueDates[uniqueDates.length - 1] : todayKey;
 
     // ─── TODAY COUNTS ───
-    const todayRecords = attendanceRecords.filter(
-      (r) => r.checkInTime && toDateKey(r.checkInTime) === latestDate
-    );
-
-    const presentIds = new Set(
-      todayRecords.map((r) =>
-        String(
-          typeof r.employeeId === "object"
-            ? r.employeeId.employeeId || r.employeeId._id
-            : r.employeeId
-        )
-      )
-    );
-
+    const todayRecords = attendanceByDate.get(latestDate) || [];
+    const presentIds = new Set();
     const onTimeIds = new Set();
     const lateIds = new Set();
     const forgotCheckoutIds = new Set();
 
     todayRecords.forEach((r) => {
       const empId = String(
-        typeof r.employeeId === "object"
-          ? r.employeeId.employeeId || r.employeeId._id
-          : r.employeeId
+        typeof r.employeeId === "object" ? r.employeeId.employeeId || r.employeeId._id : r.employeeId
       );
+      presentIds.add(empId);
+
       const shift = getEmployeeShift(empId);
       const checkIn = new Date(r.checkInTime);
-
       const match = shift.start.match(/(\d{1,2}):(\d{2})/);
       const [sh, sm] = match ? match.slice(1).map(Number) : [9, 0];
 
@@ -1103,7 +1135,6 @@ const getDashboardSummary = async (req, res) => {
 
       if (checkIn <= graceTime) onTimeIds.add(empId);
       else lateIds.add(empId);
-
       if (!r.checkOutTime) forgotCheckoutIds.add(empId);
     });
 
@@ -1113,94 +1144,75 @@ const getDashboardSummary = async (req, res) => {
     const onLeaveIds = new Set();
     const targetDate = new Date(latestDate);
     targetDate.setHours(0, 0, 0, 0);
-
-    leaves.forEach((l) => {
-      if (l.status !== "approved" && l.status !== "manager_approved") return;
-
+    onLeaveTodayList.forEach((l) => {
       const start = new Date(l.startDate || l.date);
       const end = new Date(l.endDate || l.startDate || l.date);
       start.setHours(0, 0, 0, 0);
       end.setHours(23, 59, 59, 999);
-
       if (targetDate >= start && targetDate <= end) {
         onLeaveIds.add(
           String(
-            typeof l.employeeId === "object"
-              ? l.employeeId.employeeId || l.employeeId._id
-              : l.employeeId
+            typeof l.employeeId === "object" ? l.employeeId.employeeId || l.employeeId._id : l.employeeId
           )
         );
       }
     });
 
     // ─── BIRTHDAYS TODAY ───
-    const today = new Date();
-    const todayMD = `${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+    const todayMD = `${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
     const birthdaysToday = employees
       .filter((e) => {
         if (!e.dateOfBirth) return false;
         const d = new Date(e.dateOfBirth);
-        const md = `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-        return md === todayMD;
+        return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}` === todayMD;
       })
-      .map((e) => ({
-        employeeId: e.employeeId,
-        name: e.name,
-        email: e.email
-      }));
+      .map((e) => ({ employeeId: e.employeeId, name: e.name, email: e.email }));
 
-    // ─── MONTHLY TREND (12 months of the year) ───
-    const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    // ─── MONTHLY ATTENDANCE TREND (PURANE JAISA — 12 months) ───
+    const monthNames = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
     const yearStart = new Date(year, 0, 1);
     const yearEnd = new Date(year, 11, 31, 23, 59, 59);
 
-    const [allAttendanceForYear, allLeavesForYear] = await Promise.all([
-      Attendance.find({
-        createdAt: { $gte: yearStart, $lte: yearEnd }
-      }).lean(),
-      // ✅ Simple: saari approved leaves laao
-      Leave.find({
-        status: { $in: ["approved", "manager_approved"] }
-      }).lean()
+    const [attendanceAgg, leavesAgg] = await Promise.all([
+      Attendance.aggregate([
+        { $match: { checkInTime: { $gte: yearStart, $lte: yearEnd } } },
+        { $group: { _id: { m: { $month: "$checkInTime" } }, present: { $sum: 1 } } }
+      ]),
+      Leave.aggregate([
+        { $match: { status: { $in: ["approved", "manager_approved"] }, startDate: { $gte: yearStart, $lte: yearEnd } } },
+        { $group: {
+            _id: { m: { $month: "$startDate" } },
+            count: { $sum: 1 },
+            days: { $sum: { $ifNull: ["$days", 1] } },
+            details: { $push: { name: { $ifNull: ["$employeeName", "Unknown"] }, days: { $ifNull: ["$days", 1] } } }
+        }}
+      ])
     ]);
+
+    const presentByMonth = new Map(attendanceAgg.map((a) => [a._id.m, a.present]));
+    const leaveByMonth = new Map(leavesAgg.map((l) => [l._id.m, l]));
 
     const monthlyTrend = [];
     for (let m = 0; m < 12; m++) {
       const daysInMonth = new Date(year, m + 1, 0).getDate();
       let workingDays = 0;
-      for (let d = 1; d <= daysInMonth; d++) {
-        if (new Date(year, m, d).getDay() !== 0) workingDays++;
-      }
+      for (let d = 1; d <= daysInMonth; d++) if (new Date(year, m, d).getDay() !== 0) workingDays++;
 
       const totalPossible = totalEmployees * Math.max(workingDays, 1);
-      const present = allAttendanceForYear.filter((r) => {
-        if (!r.checkInTime) return false;
-        const d = new Date(r.checkInTime);
-        return d.getFullYear() === year && d.getMonth() === m;
-      }).length;
-
+      const present = presentByMonth.get(m + 1) || 0;
       const rate = totalPossible > 0 ? Math.min(100, Math.round((present / totalPossible) * 100)) : 0;
 
-      // ✅ Simple month filter
-      const monthLeaves = allLeavesForYear.filter((l) => {
-        const d = new Date(l.startDate || l.date);
-        return d.getFullYear() === year && d.getMonth() === m;
-      });
-
+      const lv = leaveByMonth.get(m + 1);
       const leaveDetailMap = {};
-      let totalLeaveDays = 0;
-      monthLeaves.forEach((l) => {
-        const name = l.employeeName || "Unknown";
-        const days = l.days || 1;
-        totalLeaveDays += days;
-        leaveDetailMap[name] = (leaveDetailMap[name] || 0) + days;
+      (lv?.details || []).forEach((d) => {
+        leaveDetailMap[d.name] = (leaveDetailMap[d.name] || 0) + d.days;
       });
 
       monthlyTrend.push({
         month: monthNames[m],
         rate,
-        leavesCount: monthLeaves.length,
-        leavesDays: totalLeaveDays,
+        leavesCount: lv?.count || 0,
+        leavesDays: lv?.days || 0,
         leaveDetails: Object.entries(leaveDetailMap)
           .map(([name, days]) => ({ name, days }))
           .sort((a, b) => b.days - a.days)
@@ -1222,16 +1234,11 @@ const getDashboardSummary = async (req, res) => {
           week.push({ day: null, rate: 0 });
         } else {
           const dateStr = `${year}-${String(month).padStart(2, "0")}-${String(dayCounter).padStart(2, "0")}`;
+          const dayRecords = attendanceByDate.get(dateStr) || [];
           const pres = new Set(
-            attendanceRecords
-              .filter((r) => r.checkInTime && toDateKey(r.checkInTime) === dateStr)
-              .map((r) =>
-                String(
-                  typeof r.employeeId === "object"
-                    ? r.employeeId.employeeId || r.employeeId._id
-                    : r.employeeId
-                )
-              )
+            dayRecords.map((r) =>
+              String(typeof r.employeeId === "object" ? r.employeeId.employeeId || r.employeeId._id : r.employeeId)
+            )
           ).size;
           const rate = totalEmployees > 0 ? (pres / totalEmployees) * 100 : 0;
           week.push({ day: dayCounter, rate, dateStr });
@@ -1241,100 +1248,69 @@ const getDashboardSummary = async (req, res) => {
       heatmapGrid.push(week);
     }
 
-    // ─── ✅ TOP PERFORMERS ───
+    // ─── TOP PERFORMERS ───
+    const allActiveShiftByEmp = new Map();
+    allActiveShifts.forEach((s) => {
+      const eid = String(s.employeeAssignment?.employeeId || s.employeeId);
+      if (eid && eid !== "undefined") {
+        if (!allActiveShiftByEmp.has(eid)) allActiveShiftByEmp.set(eid, []);
+        allActiveShiftByEmp.get(eid).push(s);
+      }
+    });
+
     const performersData = employees.map((employee) => {
       const employeeId = String(employee.employeeId);
-      const employeeAttendance = attendanceRecords.filter(
-        (attendance) => String(attendance.employeeId) === employeeId
-      );
+      const employeeAttendance = attendanceByEmployee.get(employeeId) || [];
 
       let shiftHours = Number(employee.shiftHours);
       if (!shiftHours || shiftHours <= 0) shiftHours = 8;
 
-      let weekOffCount = Number(employee.weekOffCount) || 0;
-      weekOffCount = Math.min(Math.max(weekOffCount, 0), totalDays);
-
+      let weekOffCount = Math.min(Math.max(Number(employee.weekOffCount) || 0, 0), totalDays);
       const expectedWorkingDays = Math.max(totalDays - weekOffCount, 0);
 
       const presentDates = new Set();
-      employeeAttendance.forEach((attendance) => {
-        if (
-          attendance.checkInTime ||
-          attendance.checkOutTime ||
-          attendance.status === "checked-in" ||
-          attendance.status === "checked-out" ||
-          attendance.status === "on-break"
-        ) {
-          const attendanceDate = new Date(
-            attendance.checkInTime ||
-            attendance.checkOutTime ||
-            attendance.createdAt
-          );
-          const dateKey = toDateKey(attendanceDate);
-          presentDates.add(dateKey);
-        }
+      let actualWorkingHours = 0;
+      employeeAttendance.forEach((a) => {
+        const dt = a.checkInTime || a.checkOutTime || a.createdAt;
+        if (dt) presentDates.add(toDateKey(dt));
+        actualWorkingHours += Number(a.workingHours) || 0;
       });
 
       const presentDays = presentDates.size;
       const absentDays = Math.max(expectedWorkingDays - presentDays, 0);
 
-      let workingDaysScore = 0;
-      if (expectedWorkingDays > 0) {
-        workingDaysScore = (presentDays / expectedWorkingDays) * 100;
-      }
-      workingDaysScore = Math.min(Math.max(workingDaysScore, 0), 100);
-
-      let actualWorkingHours = 0;
-      employeeAttendance.forEach((attendance) => {
-        actualWorkingHours += Number(attendance.workingHours) || 0;
-      });
+      const workingDaysScore = expectedWorkingDays > 0
+        ? Math.min(Math.max((presentDays / expectedWorkingDays) * 100, 0), 100) : 0;
 
       const expectedWorkingHours = expectedWorkingDays * shiftHours;
+      const workingHoursScore = expectedWorkingHours > 0
+        ? Math.min(Math.max((actualWorkingHours / expectedWorkingHours) * 100, 0), 100) : 0;
 
-      let workingHoursScore = 0;
-      if (expectedWorkingHours > 0) {
-        workingHoursScore = (actualWorkingHours / expectedWorkingHours) * 100;
-      }
-      workingHoursScore = Math.min(Math.max(workingHoursScore, 0), 100);
-
-      const employeeShifts = allActiveShifts.filter(
-        (shift) =>
-          String(shift.employeeAssignment?.employeeId) === employeeId ||
-          String(shift.employeeId) === employeeId
-      );
-
-      const defaultShift = employeeShifts[0] || null;
-      let defaultStartTime =
+      const empShifts = allActiveShiftByEmp.get(employeeId) || [];
+      const defaultShift = empShifts[0] || null;
+      const defaultStartTime =
         defaultShift?.employeeAssignment?.startTime ||
         defaultShift?.timeSlots?.[0]?.startTime ||
-        defaultShift?.startTime ||
-        null;
+        defaultShift?.startTime || null;
 
       let lateComingDays = 0;
-      const checkedLateDates = new Set();
-
       if (defaultStartTime) {
-        employeeAttendance.forEach((attendance) => {
-          if (!attendance.checkInTime) return;
-
-          const checkIn = new Date(attendance.checkInTime);
-          const dateKey = toDateKey(checkIn);
-          if (checkedLateDates.has(dateKey)) return;
-          checkedLateDates.add(dateKey);
-
-          const timeParts = String(defaultStartTime).split(":").map(Number);
+        const seen = new Set();
+        employeeAttendance.forEach((a) => {
+          if (!a.checkInTime) return;
+          const checkIn = new Date(a.checkInTime);
+          const dk = toDateKey(checkIn);
+          if (seen.has(dk)) return;
+          seen.add(dk);
+          const [h, mi] = String(defaultStartTime).split(":").map(Number);
           const shiftStart = new Date(checkIn);
-          shiftStart.setHours(timeParts[0] || 0, timeParts[1] || 0, 0, 0);
-
+          shiftStart.setHours(h || 0, mi || 0, 0, 0);
           if (checkIn > shiftStart) lateComingDays++;
         });
       }
 
-      let lateComingScore = 100;
-      if (expectedWorkingDays > 0) {
-        lateComingScore =
-          ((expectedWorkingDays - lateComingDays) / expectedWorkingDays) * 100;
-      }
+      let lateComingScore = expectedWorkingDays > 0
+        ? ((expectedWorkingDays - lateComingDays) / expectedWorkingDays) * 100 : 100;
       lateComingScore = Math.max(0, Math.min(lateComingScore, 100));
 
       const totalScore = lateComingScore + workingDaysScore + workingHoursScore;
@@ -1348,14 +1324,9 @@ const getDashboardSummary = async (req, res) => {
         department: employee.department,
         shiftType: employee.shiftType,
         shiftHours,
-        month,
-        year,
-        totalDays,
-        weekOffCount,
-        expectedWorkingDays,
-        presentDays,
-        absentDays,
-        lateComingDays,
+        month, year, totalDays,
+        weekOffCount, expectedWorkingDays,
+        presentDays, absentDays, lateComingDays,
         expectedWorkingHours: Number(expectedWorkingHours.toFixed(2)),
         actualWorkingHours: Number(actualWorkingHours.toFixed(2)),
         lateComingScore: Number(lateComingScore.toFixed(2)),
@@ -1366,28 +1337,16 @@ const getDashboardSummary = async (req, res) => {
       };
     });
 
-    performersData.sort((a, b) => {
-      if (b.performancePercentage !== a.performancePercentage) {
-        return b.performancePercentage - a.performancePercentage;
-      }
-      if (b.presentDays !== a.presentDays) {
-        return b.presentDays - a.presentDays;
-      }
-      if (b.actualWorkingHours !== a.actualWorkingHours) {
-        return b.actualWorkingHours - a.actualWorkingHours;
-      }
-      return a.lateComingDays - b.lateComingDays;
-    });
-
+    performersData.sort((a, b) =>
+      b.performancePercentage - a.performancePercentage ||
+      b.presentDays - a.presentDays ||
+      b.actualWorkingHours - a.actualWorkingHours ||
+      a.lateComingDays - b.lateComingDays
+    );
     const topPerformers = performersData.slice(0, 5);
 
-    // ─── ✅ DEPARTMENT PERFORMANCE ───
     const departmentPerformance = calculateDepartmentPerformance(
-      employees,
-      attendanceRecords,
-      allActiveShifts,
-      month,
-      year
+      employees, attendanceRecords, allActiveShifts, month, year
     );
 
     // ─── RESPONSE ───
@@ -1408,9 +1367,9 @@ const getDashboardSummary = async (req, res) => {
         masterShifts,
         assignments,
         attendance: attendanceRecords,
-        leaves,
+        leaves,                 // ✅ PURANE JAISA — saari leaves (Pending Leave Requests ke liye)
         birthdaysToday,
-        monthlyTrend,
+        monthlyTrend,           // ✅ PURANE JAISA — Monthly Attendance Trend (12 months)
         heatmapGrid,
         topPerformers,
         departmentPerformance

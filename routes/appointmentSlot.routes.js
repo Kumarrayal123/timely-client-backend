@@ -311,57 +311,67 @@ router.post("/generate", async (req, res) => {
 
 
 // =============================================
-// 4. GET ALL SLOTS (ONLY FROM DB - NO GENERATION)
+// GET ALL SLOTS (ONLY FROM DB - NO GENERATION)
+// Optimized: doctorId + dayOfWeek + status + shift filters
 // =============================================
 router.get("/", async (req, res) => {
   try {
-    const { dayOfWeek, status, shift, doctorId } = req.query;
+    const { dayOfWeek, status, shift, doctorId, date } = req.query; // ← date add kiya
 
-    // Build filter
     const filter = {};
-    if (dayOfWeek && dayOfWeek !== "All") {
-      filter.dayOfWeek = new RegExp(`^${dayOfWeek}$`, "i");
-    }
-    if (status && status !== "All") {
-      filter.status = status;
-    }
-    if (shift && shift !== "All") {
-      filter.shift = new RegExp(`^${shift}$`, "i");
-    }
-    if (doctorId) {
+
+    if (doctorId && doctorId !== "All") {
       filter.doctorId = doctorId;
     }
 
-    // Fetch slots from MongoDB only - NO GENERATION
-    // Populate doctorId with full doctor details
-    const slots = await AppointmentSlot.find(filter)
-      .sort({ startTime24: 1 })
-      .populate('doctorId', 'name email phone specialization qualification experience address consultationFee');
+    if (dayOfWeek && dayOfWeek !== "All") {
+      filter.dayOfWeek = new RegExp(`^${dayOfWeek}$`, "i");
+    }
 
-    // Apply additional filters if needed
-    let filteredSlots = slots;
+    // ✅ NEW: us date ke slots + wo slots jinki date khaali hai (weekly generic)
+    if (date) {
+      filter.$or = [
+        { date },
+        { date: "" },
+        { date: null },
+        { date: { $exists: false } },
+      ];
+    }
 
     if (status && status !== "All") {
-      filteredSlots = filteredSlots.filter((s) => s.status === status);
+      filter.status = status;
     }
+
     if (shift && shift !== "All") {
-      filteredSlots = filteredSlots.filter((s) => s.shift && s.shift.toLowerCase() === shift.toLowerCase());
+      filter.shift = new RegExp(`^${shift}$`, "i");
     }
+
+    // ✅ Safety: agar doctorId nahi aaya to bahut bada response na bheje
+    // (optional) — chaho to yahan 400 return kar sakte ho
+    // if (!doctorId) return res.status(400).json({ success:false, message:"doctorId required" });
+
+    // ✅ DB-level filtering — sirf filtered slots fetch honge
+    const slots = await AppointmentSlot.find(filter)
+      .sort({ startTime24: 1 })
+      .populate(
+        "doctorId",
+        "name email phone specialization qualification experience address consultationFee"
+      )
+      .lean(); // ✅ lean() = faster, plain JS objects
 
     return res.status(200).json({
       success: true,
-      count: filteredSlots.length,
-      slots: filteredSlots
+      count: slots.length,
+      slots,
     });
   } catch (error) {
     console.error("Error fetching appointment slots:", error);
     return res.status(500).json({
       success: false,
-      message: error.message
+      message: error.message,
     });
   }
 });
-
 
 
 // =============================================

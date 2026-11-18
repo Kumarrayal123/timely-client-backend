@@ -3213,7 +3213,29 @@ exports.getEmployeeAttendance = async (req, res) => {
     if (!employeeId)
       return res.status(400).json({ message: "Employee ID required" });
 
-    const records = await Attendance.find({ employeeId }).sort({
+    const { month, year, all } = req.query;
+    let filter = { employeeId };
+
+    // ✅ If month and year provided (and not explicitly requesting all records), filter by month
+    if (!all && month && year) {
+      const m = parseInt(month, 10);
+      const y = parseInt(year, 10);
+      if (!isNaN(m) && !isNaN(y) && m >= 1 && m <= 12) {
+        // Date range with buffer for timezone variations (IST UTC+5:30)
+        const start = new Date(Date.UTC(y, m - 1, 1, 0, 0, 0));
+        start.setHours(start.getHours() - 12);
+        const end = new Date(Date.UTC(y, m, 0, 23, 59, 59, 999));
+        end.setHours(end.getHours() + 12);
+
+        filter.$or = [
+          { checkInTime: { $gte: start, $lte: end } },
+          { date: { $gte: start, $lte: end } },
+          { createdAt: { $gte: start, $lte: end } }
+        ];
+      }
+    }
+
+    const records = await Attendance.find(filter).sort({
       checkInTime: -1,
     });
 
