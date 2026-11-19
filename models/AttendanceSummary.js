@@ -50,6 +50,8 @@ const AttendanceSummarySchema = new mongoose.Schema({
   fullDayNotWorking: { type: Number, default: 0 }, // Changed from fullDayLeaves
   totalWorkingDays: { type: Number, default: 0 },
 
+  statusUpdatedAt: { type: Date },
+
   onsiteYesDays: { type: Number, default: 0 },
   onsiteNoDays: { type: Number, default: 0 },
 

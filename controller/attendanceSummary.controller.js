@@ -11082,7 +11082,6 @@ exports.updateAttendanceDynamic = async (req, res) => {
     res.status(500).json({ success: false, message: error.message });
   }
 };
-
 exports.updatePayrollDetails = async (req, res) => {
   try {
     const { employeeId, month, calculatedSalary, extraWork, presentDays, workingDays, halfDayWorking, fullDayNotWorking, weekOffDays, holidays, paymentStatus } = req.body;
@@ -11119,7 +11118,10 @@ exports.updatePayrollDetails = async (req, res) => {
     if (fullDayNotWorking !== undefined) summary.fullDayNotWorking = fullDayNotWorking;
     if (weekOffDays !== undefined) summary.weekOffDays = weekOffDays;
     if (holidays !== undefined) summary.holidays = holidays;
-    if (paymentStatus !== undefined) summary.paymentStatus = paymentStatus;
+    if (paymentStatus !== undefined) {
+      summary.paymentStatus = paymentStatus;
+      summary.statusUpdatedAt = req.body.statusUpdatedAt ? new Date(req.body.statusUpdatedAt) : new Date();
+    }
 
     const savedSummary = await summary.save();
     res.json({ success: true, message: "Payroll details updated successfully", summary: savedSummary });
@@ -11128,7 +11130,6 @@ exports.updatePayrollDetails = async (req, res) => {
     res.status(500).json({ success: false, message: "Error updating payroll details", error: error.message });
   }
 };
-
 exports.getEditedAttendanceRecords = async (req, res) => {
   try {
     const { month, date } = req.query;
@@ -11840,10 +11841,9 @@ exports.getSummaryPageData = async (req, res) => {
   }
 };
 
-
 exports.updatePayrollStatus = async (req, res) => {
   try {
-    const { employeeId, month, paymentStatus } = req.body;
+    const { employeeId, month, paymentStatus, statusUpdatedAt } = req.body;
 
     if (!employeeId || !month || !paymentStatus) {
       return res.status(400).json({
@@ -11864,6 +11864,7 @@ exports.updatePayrollStatus = async (req, res) => {
     const cleanEmpId = String(employeeId).trim();
     const cleanMonth = String(month).trim();
     const isPaid = paymentStatus === "Paid";
+    const statusTime = statusUpdatedAt ? new Date(statusUpdatedAt) : new Date();
 
     await AttendanceSummary.updateMany(
       { 
@@ -11874,6 +11875,7 @@ exports.updatePayrollStatus = async (req, res) => {
         $set: { 
           paymentStatus,
           isProcessed: isPaid,
+          statusUpdatedAt: statusTime,
           updatedAt: new Date()
         } 
       }
@@ -11890,6 +11892,7 @@ exports.updatePayrollStatus = async (req, res) => {
           month: cleanMonth,
           paymentStatus,
           isProcessed: isPaid,
+          statusUpdatedAt: statusTime,
           updatedAt: new Date()
         } 
       },

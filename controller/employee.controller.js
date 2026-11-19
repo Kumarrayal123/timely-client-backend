@@ -4565,6 +4565,61 @@ const getEmployees = async (req, res) => {
   }
 };
 
+
+
+// ==================== GET ALL EMPLOYEES ====================
+const getEmployeesForApp = async (req, res) => {
+  try {
+    const employees = await Employee.find();
+
+    // Employee Counts
+    const totalEmployees = employees.length;
+
+    const activeEmployees = employees.filter(
+      (emp) => emp.status?.toLowerCase() === "active"
+    ).length;
+
+    const inactiveEmployees = employees.filter(
+      (emp) => emp.status?.toLowerCase() === "inactive"
+    ).length;
+
+    // Unique Departments
+    const departments = new Set(
+      employees
+        .map((emp) => emp.department?.trim().toLowerCase())
+        .filter(Boolean)
+    );
+
+    const totalDepartments = departments.size;
+
+    // Total Work Locations from Location Schema
+    const totalWorkLocations = await Location.countDocuments();
+
+    res.status(200).json({
+      success: true,
+
+      stats: {
+        totalEmployees,
+        activeEmployees,
+        inactiveEmployees,
+        totalDepartments,
+        totalWorkLocations,
+      },
+
+      employees,
+    });
+
+  } catch (error) {
+    console.error("❌ [GET-EMPLOYEES] Error:", error);
+
+    res.status(500).json({
+      message: "Server Error",
+      error: error.message,
+    });
+  }
+};
+
+
 // ==================== GET EMPLOYEE BY EMAIL ====================
 const getEmployeeByEmail = async (req, res) => {
   try {
@@ -7696,5 +7751,6 @@ module.exports = {
   getEmployeeSalarySummary,
   sendForgotPasswordOtp,
   verifyForgotPasswordOtp,
+  getEmployeesForApp
 
 };

@@ -342,7 +342,8 @@ const {
   employeeDashboard,
   getEmployeeSalarySummary,
   sendForgotPasswordOtp,
-  verifyForgotPasswordOtp
+  verifyForgotPasswordOtp,
+  getEmployeesForApp
 } = require("../controller/employee.controller");
 const { sendLetter, saveLetterDraft, getLetterById, getLettersByEmployeeId, getAllResignations, updateResignation, submitResignation, getAllLetters, getResignationByEmployeeId } = require("../controller/adminLetter.controller");
 
@@ -355,6 +356,7 @@ router.get("/anniversaries-today", getAnniversariesToday);
 router.get("/birthdays-today", getBirthdaysToday);
 router.post("/add-employee", addEmployee);
 router.get("/get-employees", getEmployees);
+router.get("/get-employeesforapp", getEmployeesForApp);
 router.get("/get-employeesforcresol", getAllEmployeesForCresol);
 router.get("/get-employee", getEmployeeByEmail);
 router.get("/get-employee-by-phone", getEmployeeByPhone);
