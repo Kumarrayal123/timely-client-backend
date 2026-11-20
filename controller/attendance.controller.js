@@ -1196,6 +1196,7 @@ const AttendanceSummary = require("../models/AttendanceSummary");
 const CompanyIP = require("../models/CompanyIP");
 const { sendToToken } = require("../services/notificationService");
 const ClaimedOT = require("../models/ClaimedOT");
+const Shift = require("../models/Shift");
 
 
 
@@ -3420,118 +3421,513 @@ exports.getTodayAttendance = async (req, res) => {
   }
 };
 
-// ---------------- Absent Today (with Filters) ----------------
-// ✅ Get Absent Employees (Supports fromDate, toDate, month)
-exports.getAbsentToday = async (req, res) => {
+
+ exports.getAbsentToday = async (req, res) => {
   try {
     const { fromDate, toDate, month } = req.query;
 
     let startDate, endDate;
 
-    // 1. Agar Month select kiya hai
+    // ─── 1. Date Range Setup ───
     if (month) {
       const [year, monthNum] = month.split('-');
       startDate = new Date(year, parseInt(monthNum) - 1, 1);
       endDate = new Date(year, parseInt(monthNum), 0, 23, 59, 59, 999);
-    } 
-    // 2. Agar Date range diya hai
-    else if (fromDate && toDate) {
+    } else if (fromDate && toDate) {
       startDate = new Date(fromDate);
       startDate.setHours(0, 0, 0, 0);
       endDate = new Date(toDate);
       endDate.setHours(23, 59, 59, 999);
-    } 
-    // 3. Default: Aaj ka din (Today)
-    else {
+    } else {
       startDate = new Date();
       startDate.setHours(0, 0, 0, 0);
       endDate = new Date();
       endDate.setHours(23, 59, 59, 999);
     }
 
-    // Jo bhi us time period me present the (check-in kiya)
+    // ─── 2. Fetch Active Employees ───
+    const activeEmployees = await Employee.find({
+      status: { $ne: "inactive" },
+    }).select("employeeId name department designation role profilePicture").lean();
+
+    const activeEmployeesCount = activeEmployees.length;
+
+    // ─── 3. Fetch Attendance in Range ───
     const attendanceRecords = await Attendance.find({
       checkInTime: { $gte: startDate, $lte: endDate },
-    }).select("employeeId checkInTime");
+    }).select("employeeId checkInTime").lean();
 
-    // Present employee IDs nikal lo
-    const presentEmployeeIds = attendanceRecords.map((rec) => rec.employeeId);
+    // Set of present combinations: "EMP_ID_YYYY-MM-DD"
+    const presentSet = new Set();
+    attendanceRecords.forEach((rec) => {
+      const dateObj = new Date(rec.checkInTime);
+      const dateStr = `${dateObj.getFullYear()}-${String(dateObj.getMonth() + 1).padStart(2, '0')}-${String(dateObj.getDate()).padStart(2, '0')}`;
+      
+      // Handle employeeId being object or string
+      const empId = typeof rec.employeeId === 'object' ? rec.employeeId?.employeeId || rec.employeeId?._id : rec.employeeId;
+      if (empId) {
+        presentSet.add(`${empId}_${dateStr}`);
+      }
+    });
 
-    // Un employees ko dhundo jo present nahi the aur active hain
-    const absentEmployees = await Employee.find({
-      employeeId: { $nin: presentEmployeeIds },
-      status: { $ne: 'inactive' }
-    }).select("employeeId name department designation role profilePicture");
+    // ─── 4. Generate Absent Records ───
+    const absentRecords = [];
+    
+    // Loop through each day in the date range
+    let currentDate = new Date(startDate);
+    
+    // Agar current month hai, toh aaj ke baad ke din mat count karo
+    const today = new Date();
+    today.setHours(23, 59, 59, 999);
+    if (currentDate <= today && endDate > today) {
+      endDate = today;
+    }
+
+    while (currentDate <= endDate) {
+      const dateStr = `${currentDate.getFullYear()}-${String(currentDate.getMonth() + 1).padStart(2, '0')}-${String(currentDate.getDate()).padStart(2, '0')}`;
+      const displayDateStr = currentDate.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }).replace(/ /g, ' '); // e.g., "29 Nov 2026"
+
+      // Har active employee ke liye check karo
+      activeEmployees.forEach((emp) => {
+        const empId = emp.employeeId;
+        const isPresent = presentSet.has(`${empId}_${dateStr}`);
+
+        if (!isPresent) {
+          absentRecords.push({
+            _id: `${emp._id}_${dateStr}`, // Unique ID for frontend mapping
+            employeeId: emp.employeeId,
+            name: emp.name,
+            department: emp.department || "N/A",
+            designation: emp.role || emp.designation || "N/A",
+            profilePicture: emp.profilePicture || null,
+            absentDate: displayDateStr,
+            rawDate: dateStr, // YYYY-MM-DD format for sorting
+          });
+        }
+      });
+
+      // Next day
+      currentDate.setDate(currentDate.getDate() + 1);
+    }
+
+    // ─── 5. Sort by Date (Descending) then Employee Name ───
+    absentRecords.sort((a, b) => {
+      if (a.rawDate !== b.rawDate) {
+        return new Date(b.rawDate) - new Date(a.rawDate); // Latest date first
+      }
+      return a.name.localeCompare(b.name);
+    });
+
+    // ─── 6. Stats Calculation ───
+    const totalAbsences = absentRecords.length;
+    
+    // Average Absent Rate (Total Absences / (Active Employees * Total Days))
+    const diffTime = Math.abs(endDate - startDate);
+    const totalDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24)) || 1;
+    const totalPossibleAttendances = activeEmployeesCount * totalDays;
+    
+    const avgAbsentRate = totalPossibleAttendances > 0 
+      ? Number(((totalAbsences / totalPossibleAttendances) * 100).toFixed(1)) 
+      : 0;
+
+    const stats = {
+      totalAbsences,
+      filteredAbsences: totalAbsences, // As no separate filters yet
+      activeEmployees: activeEmployeesCount,
+      avgAbsentRate: `${avgAbsentRate}%`,
+    };
+
+    console.log("\n========== ABSENT EMPLOYEE STATISTICS ==========");
+    console.log(`Range: ${startDate.toDateString()} to ${endDate.toDateString()}`);
+    console.log("Total Absences (Day-wise):", totalAbsences);
+    console.log("Active Employees:", activeEmployeesCount);
+    console.log("================================================\n");
 
     res.status(200).json({
       message: "Absent employees fetched successfully",
-      records: absentEmployees,
+      stats,
+      records: absentRecords,
     });
+
   } catch (err) {
     console.error("Get Absent Today Error:", err);
-    res.status(500).json({ message: "Failed to fetch absent employees", error: err.message });
+    res.status(500).json({
+      message: "Failed to fetch absent employees",
+      error: err.message,
+    });
   }
 };
 
-// ---------------- Late Attendance ----------------
+
 exports.getLateAttendance = async (req, res) => {
   try {
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
-    const todayEnd = new Date();
-    todayEnd.setHours(23, 59, 59, 999);
+    const { today, fromDate, toDate, month } = req.query;
 
-    // 1. Get all attendance for today
-    const activeAttendance = await Attendance.find({
-      checkInTime: { $gte: todayStart, $lte: todayEnd },
+    const TIME_ZONE = "Asia/Kolkata";
+    const IST_OFFSET = 330; // 5 hours 30 minutes
+
+    // ─── IST Date Helpers ───
+    const getISTParts = (date = new Date()) => {
+      const parts = new Intl.DateTimeFormat("en-GB", {
+        timeZone: TIME_ZONE,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).formatToParts(date);
+
+      const result = {};
+      parts.forEach((p) => {
+        result[p.type] = p.value;
+      });
+
+      return {
+        year: Number(result.year),
+        month: Number(result.month),
+        day: Number(result.day),
+      };
+    };
+
+    // Convert IST date/time to UTC Date
+    const istToUTC = (year, month, day, hours = 0, minutes = 0, seconds = 0, ms = 0) => {
+      return new Date(
+        Date.UTC(year, month - 1, day, hours, minutes, seconds, ms)
+        - IST_OFFSET * 60000
+      );
+    };
+
+    const parseDate = (dateString) => {
+      const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateString || "");
+
+      if (!match) return null;
+
+      const year = Number(match[1]);
+      const month = Number(match[2]);
+      const day = Number(match[3]);
+
+      const check = new Date(Date.UTC(year, month - 1, day));
+
+      if (
+        check.getUTCFullYear() !== year ||
+        check.getUTCMonth() !== month - 1 ||
+        check.getUTCDate() !== day
+      ) {
+        return null;
+      }
+
+      return { year, month, day };
+    };
+
+    // ─── 1. Date Range (Always IST) ───
+    let rangeStart;
+    let rangeEnd;
+
+    if (month) {
+      const match = /^(\d{4})-(\d{2})$/.exec(month);
+
+      if (!match) {
+        return res.status(400).json({
+          message: "Invalid month format. Use YYYY-MM",
+        });
+      }
+
+      const year = Number(match[1]);
+      const monthNum = Number(match[2]);
+
+      if (monthNum < 1 || monthNum > 12) {
+        return res.status(400).json({
+          message: "Invalid month",
+        });
+      }
+
+      rangeStart = istToUTC(year, monthNum, 1);
+
+      rangeEnd = istToUTC(
+        year,
+        monthNum + 1,
+        0,
+        23, 59, 59, 999
+      );
+
+    } else if (today === "true" || today === "1" || today === "") {
+
+      const { year, month, day } = getISTParts();
+
+      rangeStart = istToUTC(year, month, day);
+
+      rangeEnd = istToUTC(
+        year, month, day, 23, 59, 59, 999
+      );
+
+    } else if (fromDate || toDate) {
+
+      const start = parseDate(fromDate || toDate);
+      const end = parseDate(toDate || fromDate);
+
+      if (!start || !end) {
+        return res.status(400).json({
+          message: "Invalid date format. Use YYYY-MM-DD",
+        });
+      }
+
+      rangeStart = istToUTC(
+        start.year, start.month, start.day
+      );
+
+      rangeEnd = istToUTC(
+        end.year, end.month, end.day, 23, 59, 59, 999
+      );
+
+      if (rangeStart > rangeEnd) {
+        return res.status(400).json({
+          message: "fromDate cannot be greater than toDate",
+        });
+      }
+
+    } else {
+
+      const { year, month, day } = getISTParts();
+
+      rangeStart = istToUTC(year, month, day);
+
+      rangeEnd = istToUTC(
+        year, month, day, 23, 59, 59, 999
+      );
+    }
+
+    console.log("\n========== LATE ATTENDANCE ==========");
+    console.log("Server Time:", new Date().toISOString());
+    console.log("IST Time:", new Date().toLocaleString("en-IN", {
+      timeZone: TIME_ZONE
+    }));
+    console.log("Range Start:", rangeStart.toISOString());
+    console.log("Range End:", rangeEnd.toISOString());
+
+    // ─── 2. Fetch Attendance ───
+    const attendanceRecords = await Attendance.find({
+      checkInTime: {
+        $gte: rangeStart,
+        $lte: rangeEnd,
+      },
     }).lean();
 
-    // 2. Get all shifts to map employee -> startTime
-    const allShifts = await Shift.find({}).lean();
+    console.log("Attendance Records Found:", attendanceRecords.length);
 
-    // Map: employeeId -> shiftStartTime (e.g., "09:30")
-    // If multiple shifts exist for same emp, pick relevant one (assuming 1 active shift per employee for now)
+    // ─── 3. Fetch Shift Assignments ───
+    const allShifts = await Shift.find({
+      isMasterShift: false,
+      isActive: true,
+      "employeeAssignment.employeeId": {
+        $exists: true,
+      },
+    }).lean();
+
     const shiftMap = {};
-    allShifts.forEach((s) => {
-      shiftMap[s.employeeId] = s.startTime;
+
+    allShifts.forEach((shift) => {
+      const empId = shift.employeeAssignment?.employeeId;
+
+      if (empId) {
+        shiftMap[empId] = shift;
+      }
     });
 
+    console.log("Shift Assignments Found:", allShifts.length);
+
+    // ─── 4. Time Parser ───
+    const timeToMinutes = (timeStr) => {
+      if (!timeStr) return 0;
+
+      const ampmMatch = timeStr.match(
+        /(\d{1,2}):(\d{2})\s?(AM|PM)/i
+      );
+
+      if (ampmMatch) {
+        let hours = parseInt(ampmMatch[1], 10);
+        const minutes = parseInt(ampmMatch[2], 10);
+        const ampm = ampmMatch[3].toUpperCase();
+
+        if (ampm === "PM" && hours !== 12) hours += 12;
+        if (ampm === "AM" && hours === 12) hours = 0;
+
+        return hours * 60 + minutes;
+      }
+
+      const match = timeStr.match(/^(\d{1,2}):(\d{2})/);
+
+      if (match) {
+        return (
+          parseInt(match[1], 10) * 60 +
+          parseInt(match[2], 10)
+        );
+      }
+
+      return 0;
+    };
+
+    // ─── 5. IST Time Formatter ───
+    const formatISTTime = (date) => {
+      return new Intl.DateTimeFormat("en-US", {
+        timeZone: TIME_ZONE,
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: true,
+      }).format(date);
+    };
+
+    // ─── 6. Filter Late Employees ───
     const lateRecords = [];
 
-    // 3. Filter latecomers
-    for (const record of activeAttendance) {
-      const empShiftStart = shiftMap[record.employeeId];
-      if (!empShiftStart) continue; // Skip if no shift found (or handle as default 10am?)
+    for (const record of attendanceRecords) {
+      if (!record.checkInTime) continue;
 
-      // Parse shift time
-      const [h, m] = empShiftStart.split(":").map(Number);
-      const shiftDate = new Date(record.checkInTime);
-      shiftDate.setHours(h, m, 0, 0);
+      const empId =
+        typeof record.employeeId === "object"
+          ? record.employeeId?.employeeId ||
+            record.employeeId?._id
+          : record.employeeId;
 
-      // Add 5 mins grace period
-      const graceTime = new Date(shiftDate.getTime() + 5 * 60000);
+      if (!empId) continue;
 
-      if (record.checkInTime > graceTime) {
-        // Calculate raw minutes late
-        const diffMs = record.checkInTime - shiftDate;
-        const diffMins = Math.floor(diffMs / 60000);
+      const shiftAssignment = shiftMap[empId];
 
-        lateRecords.push({
-          ...record,
-          shiftStart: empShiftStart,
-          actualCheckIn: record.checkInTime,
-          lateByMinutes: diffMins,
-        });
+      let shiftStart = "09:00";
+      let shiftEnd = "18:00";
+      let shiftType = "DEFAULT";
+
+      if (
+        shiftAssignment?.timeSlots &&
+        shiftAssignment.timeSlots.length > 0
+      ) {
+        shiftStart =
+          shiftAssignment.timeSlots[0].startTime || "09:00";
+
+        shiftEnd =
+          shiftAssignment.timeSlots[0].endTime || "18:00";
+
+        shiftType = shiftAssignment.shiftType || "DEFAULT";
+      }
+
+      const checkInDate = new Date(record.checkInTime);
+
+      // Get actual IST date of attendance
+      const { year, month, day } = getISTParts(checkInDate);
+
+      const shiftStartMinutes = timeToMinutes(shiftStart);
+
+      if (shiftStartMinutes === 0) continue;
+
+      // Create shift start using IST, independent of server timezone
+      const shiftStartDate = istToUTC(
+        year,
+        month,
+        day,
+        Math.floor(shiftStartMinutes / 60),
+        shiftStartMinutes % 60
+      );
+
+      const graceMinutes = 5;
+
+      const graceDate = new Date(
+        shiftStartDate.getTime() + graceMinutes * 60000
+      );
+
+      console.log(
+        `[LATE CHECK] ${empId}`,
+        {
+          checkInIST: formatISTTime(checkInDate),
+          shiftStart,
+          graceMinutes,
+          expectedGraceTime: formatISTTime(graceDate),
+        }
+      );
+
+      if (checkInDate > graceDate) {
+
+        const diffMs =
+          checkInDate.getTime() - graceDate.getTime();
+
+        const lateByMinutes = Math.floor(diffMs / 60000);
+
+        if (lateByMinutes > 0 && lateByMinutes < 480) {
+
+          lateRecords.push({
+            ...record,
+            employeeId: empId,
+            name: record.name || "Unknown",
+            shiftStart,
+            shiftEnd,
+            shiftType,
+            graceMinutes,
+            actualCheckIn: record.checkInTime,
+            lateByMinutes,
+            expectedTime: formatISTTime(shiftStartDate),
+            actualTime: formatISTTime(checkInDate),
+          });
+        }
       }
     }
 
-    res.status(200).json({
+    // ─── 7. Sort Newest First ───
+    lateRecords.sort(
+      (a, b) =>
+        new Date(b.checkInTime) - new Date(a.checkInTime)
+    );
+
+    // ─── 8. Calculate Stats ───
+    const totalLate = lateRecords.length;
+
+    const totalLateMinutes = lateRecords.reduce(
+      (sum, rec) => sum + rec.lateByMinutes,
+      0
+    );
+
+    const avgLateMinutes =
+      totalLate > 0
+        ? Math.round(totalLateMinutes / totalLate)
+        : 0;
+
+    const mostLateEmployee =
+      lateRecords.length > 0
+        ? lateRecords.reduce((prev, current) =>
+            prev.lateByMinutes > current.lateByMinutes
+              ? prev
+              : current
+          )
+        : null;
+
+    console.log("Total Late:", totalLate);
+    console.log("Total Late Minutes:", totalLateMinutes);
+    console.log("=====================================\n");
+
+    // ─── 9. Response ───
+    return res.status(200).json({
+      stats: {
+        totalLate,
+        totalLateMinutes,
+        avgLateMinutes,
+        mostLateEmployee: mostLateEmployee
+          ? {
+              name: mostLateEmployee.name,
+              employeeId: mostLateEmployee.employeeId,
+              lateByMinutes: mostLateEmployee.lateByMinutes,
+            }
+          : null,
+      },
+
       message: "Late attendance fetched successfully",
+
       records: lateRecords,
+
+      range: {
+        from: rangeStart,
+        to: rangeEnd,
+      },
     });
+
   } catch (err) {
     console.error("Get Late Attendance Error:", err);
-    res.status(500).json({
+
+    return res.status(500).json({
       message: "Failed to fetch late attendance",
       error: err.message,
     });
@@ -4291,5 +4687,402 @@ exports.getAttendanceListPageData = async (req, res) => {
   } catch (error) {
     console.error('❌ getAttendanceListPageData error:', error);
     res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+
+
+
+// ==================== GET LATE TODAY ====================
+exports.getLateToday = async (req, res) => {
+  try {
+    console.log("\n========== GET LATE TODAY ==========");
+
+    const { fromDate, toDate, month } = req.query;
+
+    let startDate;
+    let endDate;
+
+    // Date filters
+    if (month) {
+      const [year, monthNum] = month.split("-");
+
+      startDate = new Date(
+        Number(year),
+        Number(monthNum) - 1,
+        1
+      );
+
+      endDate = new Date(
+        Number(year),
+        Number(monthNum),
+        0,
+        23,
+        59,
+        59,
+        999
+      );
+    } else if (fromDate && toDate) {
+      startDate = new Date(fromDate);
+      startDate.setHours(0, 0, 0, 0);
+
+      endDate = new Date(toDate);
+      endDate.setHours(23, 59, 59, 999);
+    } else if (fromDate) {
+      startDate = new Date(fromDate);
+      startDate.setHours(0, 0, 0, 0);
+
+      endDate = new Date(fromDate);
+      endDate.setHours(23, 59, 59, 999);
+    } else {
+      startDate = new Date();
+      startDate.setHours(0, 0, 0, 0);
+
+      endDate = new Date();
+      endDate.setHours(23, 59, 59, 999);
+    }
+
+    console.log("[DATE FILTER]", { startDate, endDate });
+
+    // Fetch active employees
+    const employees = await Employee.find({
+      status: { $ne: "inactive" }
+    }).select(
+      "employeeId name department departmentName designation role profilePicture status"
+    );
+
+    const activeEmployeeIds = new Set(
+      employees.map(emp => String(emp.employeeId || emp._id))
+    );
+
+    // Fetch attendance
+    const attendanceRecords = await Attendance.find({
+      checkInTime: {
+        $gte: startDate,
+        $lte: endDate
+      }
+    }).select("employeeId checkInTime");
+
+    // Fetch shift assignments and master shifts
+    const shiftsData = await ShiftAssignment.find();
+    const masterShifts = await MasterShift.find();
+
+    // Convert time into minutes
+    const timeToMinutes = (timeStr) => {
+      if (!timeStr) return 0;
+
+      const ampmMatch = timeStr.match(
+        /(\d{1,2}):(\d{2})\s?(AM|PM)/i
+      );
+
+      if (ampmMatch) {
+        let hours = parseInt(ampmMatch[1]);
+        const minutes = parseInt(ampmMatch[2]);
+        const ampm = ampmMatch[3].toUpperCase();
+
+        if (ampm === "PM" && hours !== 12) hours += 12;
+        if (ampm === "AM" && hours === 12) hours = 0;
+
+        return hours * 60 + minutes;
+      }
+
+      const timeMatch = timeStr.match(/(\d{1,2}):(\d{2})/);
+
+      if (timeMatch) {
+        return (
+          parseInt(timeMatch[1]) * 60 +
+          parseInt(timeMatch[2])
+        );
+      }
+
+      return 0;
+    };
+
+    // Get employee shift
+    const getEmployeeShift = (employeeId) => {
+      const shiftAssignment = shiftsData.find(s => {
+        const assignedId =
+          s.employeeAssignment?.employeeId || s.employeeId;
+
+        const assignedValue =
+          typeof assignedId === "object"
+            ? assignedId?.employeeId || assignedId?._id
+            : assignedId;
+
+        return String(assignedValue) === String(employeeId);
+      });
+
+      if (!shiftAssignment) {
+        return {
+          start: "09:00",
+          end: "18:00",
+          grace: 5,
+          isBrakeShift: false,
+          shiftType: "DEFAULT"
+        };
+      }
+
+      const shiftType =
+        shiftAssignment.shiftType ||
+        shiftAssignment.shift?.shiftType;
+
+      if (!shiftType) {
+        return {
+          start: "09:00",
+          end: "18:00",
+          grace: 5,
+          isBrakeShift: false
+        };
+      }
+
+      const masterShift = masterShifts.find(
+        shift => shift.shiftType === shiftType
+      );
+
+      if (!masterShift) {
+        const shiftTimes = {
+          A: { start: "10:00", end: "19:00" },
+          B: { start: "14:00", end: "22:00" },
+          C: { start: "18:00", end: "21:00" },
+          D: { start: "09:00", end: "18:00" },
+          E: { start: "10:00", end: "21:00" },
+          F: { start: "14:00", end: "23:00" },
+          G: { start: "09:00", end: "21:00" },
+          H: { start: "09:00", end: "21:00" },
+          I: { start: "07:00", end: "17:00" },
+          BR: { start: "07:00", end: "21:30" }
+        };
+
+        return {
+          ...(shiftTimes[shiftType] || {
+            start: "09:00",
+            end: "18:00"
+          }),
+          grace: 5,
+          isBrakeShift: shiftType === "BR",
+          shiftType
+        };
+      }
+
+      if (
+        masterShift.isBrakeShift &&
+        masterShift.timeSlots &&
+        masterShift.timeSlots.length >= 2
+      ) {
+        const firstSlot = masterShift.timeSlots[0];
+
+        const startTime = firstSlot?.timeRange
+          ? firstSlot.timeRange.split("-")[0].trim()
+          : "07:00";
+
+        return {
+          start: startTime,
+          end:
+            masterShift.timeSlots[1]?.timeRange
+              ?.split("-")[1]
+              ?.trim() || "21:30",
+          grace: masterShift.graceMinutes || 5,
+          isBrakeShift: true,
+          shiftType
+        };
+      }
+
+      if (
+        masterShift.timeSlots &&
+        masterShift.timeSlots.length > 0
+      ) {
+        const timeSlot = masterShift.timeSlots[0];
+
+        if (timeSlot.timeRange) {
+          const [start, end] = timeSlot.timeRange
+            .split("-")
+            .map(s => s.trim());
+
+          return {
+            start: start || "09:00",
+            end: end || "18:00",
+            grace: masterShift.graceMinutes || 5,
+            isBrakeShift: false,
+            shiftType
+          };
+        }
+      }
+
+      return {
+        start: "09:00",
+        end: "18:00",
+        grace: masterShift.graceMinutes || 5,
+        isBrakeShift: false,
+        shiftType
+      };
+    };
+
+    // Calculate late minutes
+    const calculateLateMinutes = (employeeId, checkInTime, shift) => {
+      if (!checkInTime || !shift?.start) return 0;
+
+      const shiftStartMinutes = timeToMinutes(shift.start);
+
+      if (shiftStartMinutes === 0) return 0;
+
+      const checkInDateTime = new Date(checkInTime);
+
+      const shiftStartDateTime = new Date(checkInDateTime);
+
+      const hours = Math.floor(shiftStartMinutes / 60);
+      const minutes = shiftStartMinutes % 60;
+
+      shiftStartDateTime.setHours(hours, minutes, 0, 0);
+
+      const graceDateTime = new Date(shiftStartDateTime);
+
+      graceDateTime.setMinutes(
+        graceDateTime.getMinutes() + (shift.grace || 5)
+      );
+
+      if (checkInDateTime > graceDateTime) {
+        return Math.floor(
+          (checkInDateTime - graceDateTime) / (1000 * 60)
+        );
+      }
+
+      return 0;
+    };
+
+    // Format shift time
+    const formatTimeForDisplay = (timeStr) => {
+      if (!timeStr) return "-";
+
+      if (/[AP]M/i.test(timeStr)) {
+        return timeStr;
+      }
+
+      const minutes = timeToMinutes(timeStr);
+
+      const hours = Math.floor(minutes / 60);
+      const mins = minutes % 60;
+
+      const ampm = hours >= 12 ? "PM" : "AM";
+      const hour12 = hours % 12 || 12;
+
+      return `${hour12}:${mins.toString().padStart(2, "0")} ${ampm}`;
+    };
+
+    // Process late records
+    const lateRecords = [];
+
+    attendanceRecords.forEach(record => {
+      if (!record.checkInTime) return;
+
+      const employeeId =
+        typeof record.employeeId === "object"
+          ? record.employeeId?.employeeId || record.employeeId?._id
+          : record.employeeId;
+
+      if (!employeeId) return;
+
+      const id = String(employeeId);
+
+      if (!activeEmployeeIds.has(id)) return;
+
+      const employee = employees.find(
+        emp =>
+          String(emp.employeeId) === id ||
+          String(emp._id) === id
+      );
+
+      if (!employee) return;
+
+      const shift = getEmployeeShift(id);
+
+      const lateMinutes = calculateLateMinutes(
+        id,
+        record.checkInTime,
+        shift
+      );
+
+      if (lateMinutes > 0 && lateMinutes < 480) {
+        const checkInDate = new Date(record.checkInTime);
+
+        lateRecords.push({
+          _id: record._id,
+          employeeId: id,
+          employeeName: employee.name || "Unknown",
+          department:
+            employee.department ||
+            employee.departmentName ||
+            "N/A",
+          designation:
+            employee.designation ||
+            employee.role ||
+            "N/A",
+          shiftStart: shift.start || "Not set",
+          checkInTime: record.checkInTime,
+          lateByMinutes: lateMinutes,
+          shiftType: shift.shiftType || "Unknown",
+          isBrakeShift: shift.isBrakeShift || false,
+          expectedTime: formatTimeForDisplay(shift.start),
+          actualTime: checkInDate.toLocaleTimeString("en-IN", {
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: true
+          }),
+          date: checkInDate.toLocaleDateString("en-IN", {
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit"
+          }),
+          checkInTimeFull: record.checkInTime,
+          profilePicture: employee.profilePicture || null
+        });
+      }
+    });
+
+    // Sort latest first
+    lateRecords.sort(
+      (a, b) =>
+        new Date(b.checkInTimeFull) -
+        new Date(a.checkInTimeFull)
+    );
+
+    // Statistics
+    const totalLate = lateRecords.length;
+
+    const uniqueLateEmployees = new Set(
+      lateRecords.map(record => record.employeeId)
+    ).size;
+
+    const activeEmployees = employees.length;
+
+    const avgLateRate =
+      activeEmployees > 0
+        ? Number(
+            ((uniqueLateEmployees / activeEmployees) * 100).toFixed(2)
+          )
+        : 0;
+
+    console.log("[LATE RECORDS]", totalLate);
+    console.log("[ACTIVE EMPLOYEES]", activeEmployees);
+
+    return res.status(200).json({
+      message: "Late attendance fetched successfully",
+
+      stats: {
+        totalLate,
+        filteredLate: totalLate,
+        activeEmployees,
+        avgLateRate
+      },
+
+      records: lateRecords
+    });
+
+  } catch (error) {
+    console.error("Get Late Today Error:", error);
+
+    return res.status(500).json({
+      message: "Failed to fetch late attendance",
+      error: error.message
+    });
   }
 };

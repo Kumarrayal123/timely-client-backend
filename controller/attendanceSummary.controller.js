@@ -12704,3 +12704,572 @@ exports.deleteAttendanceBackup = async (req, res) => {
     return res.status(500).json({ success: false, message: error.message });
   }
 };
+
+
+
+
+exports.getSingleEmployeePayrollData = async (req, res) => {
+  try {
+    const { month, employeeId, employeeObjectId } = req.query;
+
+    // ---------- 1. Validate month ----------
+    if (!month || !month.match(/^\d{4}-\d{2}$/)) {
+      return res.status(400).json({
+        success: false,
+        message: "Valid month required (YYYY-MM)",
+      });
+    }
+    if (!employeeId && !employeeObjectId) {
+      return res.status(400).json({
+        success: false,
+        message: "employeeId or employeeObjectId required",
+      });
+    }
+
+    const [year, monthNum] = month.split("-").map(Number);
+    const startDate = new Date(year, monthNum - 1, 1);
+    const endDate = new Date(year, monthNum, 0, 23, 59, 59, 999);
+    const daysInMonth = new Date(year, monthNum, 0).getDate();
+
+    // ---------- 2. Models ----------
+    const Employee = require("../models/Employee");
+    const Attendance = require("../models/Attendance");
+    const Leave = require("../models/Leave");
+    const Holiday = require("../models/Holiday");
+    const AttendanceSummary = require("../models/AttendanceSummary");
+    const WeekOff = require("../models/WeekOff");
+
+    // ---------- 3. Find employee ----------
+    let employeeQuery;
+    if (employeeObjectId) {
+      employeeQuery = Employee.findById(employeeObjectId);
+    } else {
+      const trimmed = String(employeeId).trim();
+      employeeQuery = Employee.findOne({
+        $or: [
+          { employeeId: trimmed },
+          { employeeId: Number(trimmed) },
+        ],
+      });
+    }
+    const employee = await employeeQuery.lean();
+    if (!employee) {
+      return res.status(404).json({ success: false, message: "Employee not found" });
+    }
+
+    const empIdStr = String(employee.employeeId);
+
+    // ---------- 4. Parallel fetch ----------
+    const [attendanceRecords, leaves, allHolidays, summaries, compOffs, weekOffRecords] =
+      await Promise.all([
+        Attendance.find({
+          employeeId: empIdStr,
+          checkInTime: { $gte: startDate, $lte: endDate },
+        }).lean(),
+
+        Leave.find({
+          employeeId: empIdStr,
+          status: "approved",
+          $or: [
+            { startDate: { $regex: `^${month}` } },
+            { endDate: { $regex: `^${month}` } },
+          ],
+        }).lean(),
+
+        Holiday.find({ isActive: { $ne: false } }).lean(),
+
+        AttendanceSummary.find({ month, employeeId: empIdStr }).lean(),
+
+        (async () => {
+          try {
+            const CompOff = require("../models/CompOff");
+            return await CompOff.find({
+              employeeId: empIdStr,
+              status: "approved",
+              workDate: { $regex: `^${month}` },
+            }).lean();
+          } catch (e) {
+            return [];
+          }
+        })(),
+
+        WeekOff.find().sort({ createdAt: -1 }).lean(),
+      ]);
+
+    // ---------- 5. Department-wise holiday filter ----------
+    const empDept = (employee.department || "").trim().toLowerCase();
+    const myHolidays = allHolidays.filter((h) => {
+      let depts = [];
+      if (Array.isArray(h.departments) && h.departments.length > 0) {
+        depts = h.departments;
+      } else if (h.department && typeof h.department === "string") {
+        const depStr = h.department.trim();
+        if (depStr.toLowerCase() !== "all" && depStr.toLowerCase() !== "all departments") {
+          depts = depStr.split(",").map((d) => d.trim()).filter(Boolean);
+        }
+      }
+      if (depts.length === 0) return true;
+      if (depts.some((d) => ["all", "all departments"].includes(d.toLowerCase()))) return true;
+      if (!empDept) return true;
+      return depts.some((d) => d.toLowerCase().trim() === empDept);
+    });
+
+    // ============================================================================
+    // 🚀 WEEK OFF DATES CALCULATION (bulk-payroll jaisa)
+    // ============================================================================
+    const WEEK_DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const DAY_MAP = { Sunday: 0, Monday: 1, Tuesday: 2, Wednesday: 3, Thursday: 4, Friday: 5, Saturday: 6 };
+
+    const resolveDayName = (dayName) => {
+      if (!dayName) return "";
+      if (dayName.length === 3) return WEEK_DAYS.find((d) => d.startsWith(dayName)) || dayName;
+      return dayName;
+    };
+
+    const generateWeeklyDates = (yearVal, monthVal, dayName) => {
+      const daysInM = new Date(yearVal, monthVal, 0).getDate();
+      const targetDay = DAY_MAP[resolveDayName(dayName)];
+      if (targetDay === undefined) return [];
+      const dates = [];
+      for (let day = 1; day <= daysInM; day++) {
+        const d = new Date(yearVal, monthVal - 1, day);
+        if (d.getDay() === targetDay) {
+          dates.push(`${yearVal}-${String(monthVal).padStart(2, "0")}-${String(day).padStart(2, "0")}`);
+        }
+      }
+      return dates;
+    };
+
+    const calculateWeekOffDatesFromRecord = (record, targetMonth) => {
+      const [y, m] = targetMonth.split("-").map(Number);
+      const daysInM = new Date(y, m, 0).getDate();
+      const dates = [];
+      const pushDate = (day) => {
+        if (day >= 1 && day <= daysInM) {
+          dates.push(`${y}-${String(m).padStart(2, "0")}-${String(day).padStart(2, "0")}`);
+        }
+      };
+      const hasSpecificMonths =
+        Array.isArray(record.selectedMonths) && record.selectedMonths.length > 0;
+      if (hasSpecificMonths && !record.selectedMonths.includes(targetMonth)) {
+        if (Array.isArray(record.specificDates)) {
+          return record.specificDates.filter((d) => d.startsWith(targetMonth));
+        }
+        return [];
+      }
+      const selectionMode = record.selectionMode || "weekly";
+      if (selectionMode === "weekly" && Array.isArray(record.weekOffDays)) {
+        record.weekOffDays.forEach((dayName) => {
+          const targetDay = DAY_MAP[resolveDayName(dayName)];
+          if (targetDay === undefined) return;
+          for (let day = 1; day <= daysInM; day++) {
+            const d = new Date(y, m - 1, day);
+            if (d.getDay() === targetDay) pushDate(day);
+          }
+        });
+      }
+      if (selectionMode === "weekwise" && Array.isArray(record.weekwiseSelection)) {
+        record.weekwiseSelection.forEach(({ week, day }) => {
+          const targetDay = DAY_MAP[resolveDayName(day)];
+          if (targetDay === undefined) return;
+          const firstDayOfMonth = new Date(y, m - 1, 1);
+          const offset = (targetDay - firstDayOfMonth.getDay() + 7) % 7;
+          pushDate(1 + offset + (week - 1) * 7);
+        });
+      }
+      if (selectionMode === "monthly" && Array.isArray(record.monthlyPattern)) {
+        record.monthlyPattern.forEach(({ occurrence, day }) => {
+          const targetDay = DAY_MAP[resolveDayName(day)];
+          if (targetDay === undefined) return;
+          const matching = [];
+          for (let d = 1; d <= daysInM; d++) {
+            if (new Date(y, m - 1, d).getDay() === targetDay) matching.push(d);
+          }
+          const occMap = { "1st": 1, "2nd": 2, "3rd": 3, "4th": 4, last: -1 };
+          const occ = occMap[occurrence];
+          if (occ === -1) pushDate(matching[matching.length - 1]);
+          else if (occ && matching[occ - 1]) pushDate(matching[occ - 1]);
+        });
+      }
+      if (Array.isArray(record.specificDates)) {
+        record.specificDates.forEach((d) => { if (d.startsWith(targetMonth)) dates.push(d); });
+      }
+      return Array.from(new Set(dates)).sort();
+    };
+
+    const fallbackWeekOffDay = employee.weekOffDay || "Sunday";
+    const specific = weekOffRecords.find(
+      (rec) => !rec.selectAllEmployees &&
+        rec.selectedEmployees?.some((e) => String(e.employeeId) === empIdStr)
+    );
+    const record = specific || weekOffRecords.find((rec) => rec.selectAllEmployees === true);
+
+    let weekOffDates = [];
+    if (record) weekOffDates = calculateWeekOffDatesFromRecord(record, month);
+    if (!weekOffDates || weekOffDates.length === 0) {
+      weekOffDates = generateWeeklyDates(year, monthNum, fallbackWeekOffDay);
+    }
+
+    // ============================================================================
+    // 🚀 SALARY CALCULATION (payroll jaisa)
+    // ============================================================================
+    const formatDateLocal = (date) => {
+      const d = new Date(date);
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    };
+
+    const shiftHours = employee.shiftHours || 8;
+    const weekOffPerMonth = employee.weekOffPerMonth || 4;
+    const weekOffDateSet = new Set(weekOffDates);
+
+    // attendance map
+    const attendanceMap = new Map();
+    attendanceRecords.forEach((record) => {
+      if (!record.date && !record.checkInTime) return;
+      const dateKey = formatDateLocal(record.date || record.checkInTime);
+      let hours = 0;
+      if (record.totalHours && parseFloat(record.totalHours) > 0) hours = parseFloat(record.totalHours);
+      else if (record.workingHours && parseFloat(record.workingHours) > 0) hours = parseFloat(record.workingHours);
+      else if (record.checkInTime && record.checkOutTime) {
+        hours = (new Date(record.checkOutTime) - new Date(record.checkInTime)) / (1000 * 60 * 60);
+      }
+      if (hours > 0) attendanceMap.set(dateKey, (attendanceMap.get(dateKey) || 0) + hours);
+    });
+
+    // leaves by date
+    const leaveDateSet = new Set();
+    leaves.forEach((l) => {
+      const s = new Date(l.startDate);
+      const e = new Date(l.endDate);
+      for (let d = new Date(s); d <= e; d.setDate(d.getDate() + 1)) {
+        leaveDateSet.add(formatDateLocal(d));
+      }
+    });
+
+    const isLeaveDay = (date) => leaveDateSet.has(formatDateLocal(date));
+
+    // holidays (dept-filtered, range expand)
+    const holidayDateSet = new Set();
+    myHolidays.forEach((h) => {
+      if (!h.fromDate || !h.toDate) return;
+      const s = new Date(h.fromDate + "T00:00:00");
+      const e = new Date(h.toDate + "T00:00:00");
+      for (let d = new Date(s); d <= e; d.setDate(d.getDate() + 1)) {
+        const key = formatDateLocal(d);
+        if (key.startsWith(month)) holidayDateSet.add(key);
+      }
+    });
+
+    // weekoff split
+    const allWeekOffDates = [];
+    const firstDay = new Date(year, monthNum - 1, 1);
+    const lastDay = new Date(year, monthNum, 0);
+    for (let d = new Date(firstDay); d <= lastDay; d.setDate(d.getDate() + 1)) {
+      const dateKey = formatDateLocal(d);
+      if (weekOffDateSet.has(dateKey)) allWeekOffDates.push(dateKey);
+    }
+
+    const usedWeekOffDates = [];
+    const workedOnWeekOffDates = [];
+    allWeekOffDates.forEach((dateKey) => {
+      const hoursWorked = attendanceMap.get(dateKey);
+      if (isLeaveDay(new Date(dateKey + "T00:00:00"))) usedWeekOffDates.push(dateKey);
+      else if (hoursWorked !== undefined && hoursWorked > 0) workedOnWeekOffDates.push(dateKey);
+      else usedWeekOffDates.push(dateKey);
+    });
+
+    // daily loop
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    let presentDays = 0, halfDays = 0, leavesCount = 0, totalWorkingDays = 0;
+    const presentDates = [], halfDayDates = [], leaveDatesArr = [];
+
+    for (let d = new Date(firstDay); d <= lastDay; d.setDate(d.getDate() + 1)) {
+      const dateKey = formatDateLocal(d);
+      const checkDate = new Date(d);
+      checkDate.setHours(0, 0, 0, 0);
+      if (checkDate > today) continue;
+
+      if (isLeaveDay(d)) {
+        leavesCount++;
+        leaveDatesArr.push(dateKey);
+        continue;
+      }
+      const hoursWorked = attendanceMap.get(dateKey);
+      if (hoursWorked !== undefined && hoursWorked > 0) {
+        if (hoursWorked >= shiftHours * 0.8) {
+          presentDays++;
+          presentDates.push(dateKey);
+          totalWorkingDays += 1;
+        } else if (hoursWorked >= shiftHours * 0.4) {
+          halfDays += 0.5;
+          halfDayDates.push(dateKey);
+          totalWorkingDays += 0.5;
+        }
+      }
+    }
+
+    let earnedWeekOffs = Math.floor(totalWorkingDays / 5);
+    earnedWeekOffs = Math.min(earnedWeekOffs, weekOffPerMonth);
+    const rawUsedWeekOffs = usedWeekOffDates.length;
+    const usedWeekOffs = Math.min(rawUsedWeekOffs, earnedWeekOffs);
+    const unearnedAbsentDays = Math.max(0, rawUsedWeekOffs - earnedWeekOffs);
+    const workedOnWeekOff = workedOnWeekOffDates.length;
+    const carryForwardWeekOffs = workedOnWeekOff;
+
+    // weekly breakdown
+    const weeklyBreakdown = [];
+    let currentWeekStart = new Date(firstDay);
+    while (currentWeekStart.getDay() !== 1) currentWeekStart.setDate(currentWeekStart.getDate() - 1);
+    let weekNumber = 1;
+    while (currentWeekStart <= lastDay) {
+      const weekEnd = new Date(currentWeekStart);
+      weekEnd.setDate(weekEnd.getDate() + 6);
+      let weekPresent = 0, weekHalf = 0, weekLeaves = 0, weekOffsUsed = 0, weekOffsWorked = 0, daysInMonthInThisWeek = 0;
+      for (let d = new Date(currentWeekStart); d <= weekEnd; d.setDate(d.getDate() + 1)) {
+        if (d < firstDay || d > lastDay) continue;
+        daysInMonthInThisWeek++;
+        const dateKey = formatDateLocal(d);
+        if (weekOffDateSet.has(dateKey)) {
+          if (workedOnWeekOffDates.includes(dateKey)) weekOffsWorked++;
+          else weekOffsUsed++;
+          continue;
+        }
+        if (isLeaveDay(d)) { weekLeaves++; continue; }
+        const hoursWorked = attendanceMap.get(dateKey);
+        if (hoursWorked !== undefined && hoursWorked > 0) {
+          if (hoursWorked >= shiftHours * 0.8) weekPresent++;
+          else if (hoursWorked >= shiftHours * 0.4) weekHalf += 0.5;
+        }
+      }
+      weeklyBreakdown.push({
+        weekNumber,
+        daysInMonth: daysInMonthInThisWeek,
+        presentDays: weekPresent,
+        halfDays: weekHalf,
+        leaves: weekLeaves,
+        weekOffDays: weekOffsUsed,
+        effectiveWorkingDays: Math.round((weekPresent + weekHalf + weekLeaves) * 10) / 10,
+        isEligibleForWeekoff: (weekPresent + weekHalf) > 0,
+      });
+      currentWeekStart.setDate(currentWeekStart.getDate() + 7);
+      weekNumber++;
+    }
+
+    // salary
+    let salaryForMonth = employee.salaryPerMonth || 0;
+    let originalSalary = employee.originalSalary || employee.salaryPerMonth;
+    if (employee.salaryIncrements && employee.salaryIncrements.length > 0) {
+      const targetDate = new Date(year, monthNum - 1, 15);
+      let applicableSalary = employee.originalSalary || employee.salaryPerMonth;
+      employee.salaryIncrements.forEach((inc) => {
+        const effDate = new Date(inc.effectiveFrom);
+        if (effDate <= targetDate && inc.newSalary) applicableSalary = inc.newSalary;
+      });
+      salaryForMonth = applicableSalary;
+    }
+    const dailyRate = salaryForMonth > 0 ? salaryForMonth / daysInMonth : 0;
+
+    // holidays that actually count (not worked, not weekoff, not leave)
+    let holidayCount = 0;
+    holidayDateSet.forEach((dateKey) => {
+      if (attendanceMap.has(dateKey) && attendanceMap.get(dateKey) > 0) return;
+      if (weekOffDateSet.has(dateKey)) return;
+      if (leaveDateSet.has(dateKey)) return;
+      const checkDate = new Date(dateKey + "T00:00:00");
+      if (checkDate > today) return;
+      holidayCount++;
+    });
+
+    // compoffs
+    const compOffDays = compOffs.reduce((s, c) => s + (c.count || 1), 0);
+    const compOffAmount = compOffDays * dailyRate;
+
+    const payablePresentDays = presentDays + halfDays * 0.5;
+    const effectivePaidDays = Math.min(
+      payablePresentDays + usedWeekOffs + compOffDays + holidayCount,
+      daysInMonth
+    );
+
+    let baseCalculatedSalary = 0;
+    if (salaryForMonth > 0 && daysInMonth > 0) {
+      if (presentDays === 0 && halfDays === 0 && usedWeekOffs === 0 && compOffDays === 0 && holidayCount === 0) {
+        baseCalculatedSalary = 0;
+      } else {
+        baseCalculatedSalary = Math.round(effectivePaidDays * dailyRate);
+      }
+    }
+
+    // OT (raw)
+    let totalOTHours = 0;
+    attendanceRecords.forEach((record) => {
+      let hoursWorked = 0;
+      if (record.hours) hoursWorked = parseFloat(record.hours);
+      else if (record.totalHours) hoursWorked = parseFloat(record.totalHours);
+      else if (record.checkInTime && record.checkOutTime) {
+        hoursWorked = (new Date(record.checkOutTime) - new Date(record.checkInTime)) / (1000 * 60 * 60);
+      }
+      if (hoursWorked > shiftHours) totalOTHours += hoursWorked - shiftHours;
+    });
+    totalOTHours = Number(totalOTHours.toFixed(2));
+    const formattedOTHours = `${Math.floor(totalOTHours)}h ${Math.round((totalOTHours - Math.floor(totalOTHours)) * 60)}m`;
+
+    // approved OT from claims
+    let approvedOTAmount = 0, approvedOTHours = 0;
+    try {
+      const EmployeeModel = require("../models/Employee");
+      // Placeholder — agar aapke paas OT claim collection hai to yaha query karo
+      // const otClaims = await OvertimeClaim.find({ employeeId: empIdStr, status: 'approved', date: { $gte: startDate, $lte: endDate } }).lean();
+    } catch (e) {}
+
+    const finalOTAmount = 0; // approvedOTAmount; — yaha apply karo
+
+    const finalPay = Math.max(0, Math.round(baseCalculatedSalary + finalOTAmount));
+
+    // leaves breakdown
+    const leavesBreakdown = { CL: 0, SL: 0, EL: 0, COFF: 0, LOP: 0, Other: 0, leaveDetails: [] };
+    leaves.forEach((l) => {
+      const lType = (l.leaveType || "Other").toLowerCase();
+      const s = new Date(l.startDate);
+      const e = new Date(l.endDate);
+      let days = Math.ceil(Math.abs(e - s) / (1000 * 60 * 60 * 24)) + 1;
+      const typeMap = {
+        "casual": "CL", "casual leave": "CL",
+        "sick": "SL", "sick leave": "SL",
+        "earned": "EL", "earned leave": "EL",
+        "comp off": "COFF", "comp": "COFF",
+      };
+      const key = typeMap[lType] || "Other";
+      leavesBreakdown[key] += days;
+      leavesBreakdown.leaveDetails.push({
+        type: l.leaveType || "Other",
+        startDate: l.startDate,
+        endDate: l.endDate,
+        days,
+        reason: l.reason || "",
+        status: l.status || "pending",
+      });
+    });
+
+    // month flags
+    const todayMonth = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}`;
+    const isHistoricalMonth = month < todayMonth;
+    const isCurrentMonth = month === todayMonth;
+    const canDownload = isHistoricalMonth || (isCurrentMonth && today.getDate() >= daysInMonth);
+    const includeWeekOffInSalary = isHistoricalMonth || (isCurrentMonth && today.getDate() >= 26);
+
+    const monthNames = ["January","February","March","April","May","June","July","August","September","October","November","December"];
+    const monthFormatted = `${monthNames[monthNum - 1]} ${year}`;
+
+    // ---------- 6. Build single record (exact response shape) ----------
+    const recordData = {
+      month,
+      monthFormatted,
+      monthDays: daysInMonth,
+
+      presentDays,
+      halfDays,
+      halfDayWorking: halfDays,
+      totalWorkingDays,
+      workingDays: totalWorkingDays,
+      fullDayNotWorking: 0,
+      overTimeHours: totalOTHours,
+      overTimeHoursFormatted: formattedOTHours,
+
+      weekOffs: usedWeekOffs,
+      earnedWeekOffs,
+      defaultWeekOffs: weekOffPerMonth,
+      targetWeekOffCount: weekOffPerMonth,
+      totalWeekOffDays: allWeekOffDates.length,
+      weekOffDates,
+      weekOffDay: employee.weekOffDay || "Sunday",
+      weeklyBreakdown,
+
+      salaryPerMonth: salaryForMonth,
+      originalSalary,
+      salaryPerDay: dailyRate.toFixed(2),
+      dailyRate: dailyRate.toFixed(2),
+      calculatedSalary: baseCalculatedSalary,
+      baseCalculatedSalary,
+      finalPay,
+      finalOTAmount,
+      otAmount: finalOTAmount,
+      hasApprovedOT: approvedOTAmount > 0,
+      approvedOTAmount,
+      approvedOTHours,
+
+      holidayCount,
+      holidayDays: holidayCount,
+      holidayPay: Math.round(holidayCount * dailyRate),
+      holidayDates: Array.from(holidayDateSet).sort(),
+
+      compOffEarned: compOffDays,
+      compOffUsed: 0,
+      compOffBalance: compOffDays,
+      totalLeaves: leavesCount,
+      lopDays: unearnedAbsentDays,
+      leavesBreakdown,
+
+      expectedWorkingDays: totalWorkingDays,
+      payablePresentDays,
+      carryForwardDays: carryForwardWeekOffs,
+
+      includeWeekOffInSalary,
+      isHistoricalMonth,
+      isCurrentMonth,
+      canDownload,
+
+      incrementDetails: null,
+
+      employeeId: employee.employeeId,
+      name: employee.name,
+      department: employee.department,
+      designation: employee.designation || employee.role,
+      role: employee.role || employee.designation,
+      shiftHours,
+      joiningDate: employee.joinDate || employee.joiningDate || "",
+      location: employee.location || "",
+      bankAccount: employee.bankAccount || employee.bankAccountNo || "",
+      bankName: employee.bankName || "",
+      panNo: employee.panCard || employee.panNumber || "",
+      pfNo: employee.pfNumber || employee.pfNo || "",
+      uanNo: employee.uanNumber || employee.uanNo || "",
+      esicNo: employee.esicNumber || employee.esicNo || "",
+      branch: employee.branch || "",
+      basicPay: employee.basicPay || 0,
+      hra: employee.hra || 0,
+      conveyanceAllowance: employee.conveyanceAllowance || 0,
+      medicalAllowance: employee.medicalAllowance || 0,
+      performanceAllowance: employee.performanceAllowance || 0,
+      specialAllowance: employee.specialAllowance || 0,
+      gmcAmount: employee.gmc || employee.gmcAmount || 0,
+      ptax: employee.ptax || employee.profTax || 0,
+      otherDeductions: employee.otherDeductions || 0,
+    };
+
+    // ---------- 7. Stats ----------
+    const stats = {
+      totalRecords: 1,
+      totalNetPay: recordData.finalPay,
+      payslipsAvailable: recordData.canDownload ? 1 : 0,
+      avgSalary: recordData.finalPay,
+      totalHolidayPay: recordData.holidayPay,
+    };
+
+    return res.json({
+      success: true,
+      employee: {
+        _id: employee._id,
+        employeeId: employee.employeeId,
+        name: employee.name,
+        department: employee.department,
+        designation: employee.designation || employee.role,
+      },
+      stats,
+      data: [recordData],
+    });
+  } catch (error) {
+    console.error("❌ Single payroll error:", error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};

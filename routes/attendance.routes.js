@@ -126,7 +126,7 @@ router.get("/myattendanceforapp/:employeeId", attendanceController.getMyAttendan
 // Admin routes
 router.get("/allattendance", attendanceController.getAllAttendance);
 router.get("/today", attendanceController.getTodayAttendance);
-router.get("/lateattendance", attendanceController.getLateAttendance);
+router.get("/latetoday", attendanceController.getLateAttendance);
 router.get("/absenttoday", attendanceController.getAbsentToday);
 router.get("/summary", attendanceController.getAttendanceSummary);
 router.put("/update", attendanceController.updateAttendance);

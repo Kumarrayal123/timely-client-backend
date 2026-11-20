@@ -348,22 +348,58 @@ exports.addLeave = async (req, res) => {
   }
 };
 
-// ✅ Get all leaves
+
+// ✅ Get all leaves (Exclude Inactive Employees)
 exports.getLeaves = async (req, res) => {
   try {
     const { status, employeeId } = req.query;
 
     let filter = {};
+
     if (status) filter.status = status;
     if (employeeId) filter.employeeId = employeeId;
 
     console.log("🔍 Leaves Filter:", filter);
 
-    const leaves = await Leave.find(filter).sort({ createdAt: -1 });
-    res.json(leaves);
+    // 1. Get all active employees
+    const activeEmployees = await Employee.find({
+      status: { $ne: "inactive" }
+    }).select("employeeId");
+
+    // 2. Get active employee IDs
+    const activeEmployeeIds = activeEmployees.map(
+      (emp) => emp.employeeId
+    );
+
+    console.log("✅ Active Employee IDs:", activeEmployeeIds);
+
+    // 3. Fetch leaves only for active employees
+    filter.employeeId = {
+      $in: activeEmployeeIds
+    };
+
+    // Preserve employeeId filter if provided
+    if (employeeId) {
+      filter.employeeId = {
+        $in: activeEmployeeIds,
+        $eq: employeeId
+      };
+    }
+
+    const leaves = await Leave.find(filter).sort({
+      createdAt: -1
+    });
+
+    console.log("📋 Total Leaves Found:", leaves.length);
+
+    return res.status(200).json(leaves);
+
   } catch (error) {
     console.error("❌ Error fetching leaves:", error);
-    res.status(500).json({ message: error.message });
+
+    return res.status(500).json({
+      message: error.message
+    });
   }
 };
 
