@@ -10,12 +10,13 @@ const {
   addOffer,
   deleteOffer
 } = require('../controller/referralContactController');
+const upload = require('../middleware/uploadPaymentQr'); // ✅ Multer
 
 // GET all referral contacts
 router.get('/getallreferralcontacts', getAllReferralContacts);
 
 // POST add referral contact
-router.post('/addreferralcontact', addReferralContact);
+router.post('/addreferralcontact', upload.single('paymentQrImage'), addReferralContact);
 
 // PUT update referral contact
 router.put('/updatereferralcontact/:id', updateReferralContact);

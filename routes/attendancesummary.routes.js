@@ -58,7 +58,8 @@ const {
     getAttendanceBackups,
   restoreAttendanceBackup,
   deleteAttendanceBackup,
-  getSingleEmployeePayrollData
+  getSingleEmployeePayrollData,
+  downloadInvoicePDF
 } = require("../controller/attendanceSummary.controller");
 
 // 📊 Attendance Summary Routes
@@ -104,5 +105,7 @@ router.post("/restore-backup", restoreAttendanceBackup);
 router.delete("/backups/:batchId", deleteAttendanceBackup);
 
 router.get("/single-payroll", getSingleEmployeePayrollData);
+
+router.get("/download-invoice/:employeeId", downloadInvoicePDF);
 
 module.exports = router;

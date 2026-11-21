@@ -4341,6 +4341,8 @@ const path = require("path");
 const fs = require("fs");
 const NodeGeocoder = require("node-geocoder");
 const nodemailer = require('nodemailer');
+const Admin = require("../models/Admin");
+const jwt = require("jsonwebtoken");
 
 
 
@@ -4650,7 +4652,7 @@ const loginEmployee = async (req, res) => {
   try {
     const { email, employeeId, password, latitude, longitude, fcmToken } = req.body;
 
-    console.log("📥 [LOGIN] Payload:", {
+    console.log("📥 [LOGIN] Login Payload:", {
       email: email || null,
       employeeId: employeeId || null,
       latitude,
@@ -4658,209 +4660,237 @@ const loginEmployee = async (req, res) => {
       fcmToken: fcmToken ? `${fcmToken.substring(0, 20)}...` : null,
     });
 
-    if (!email && !employeeId) {
+    if ((!email && !employeeId) || !password) {
       return res.status(400).json({
         success: false,
-        message: "Email or Employee ID is required"
+        message: "Email/Employee ID and password are required",
       });
     }
 
-    if (latitude === undefined || longitude === undefined) {
-      return res.status(400).json({
-        success: false,
-        message: "Latitude and Longitude are required"
-      });
-    }
+    // ========================================
+    // 👨‍💼 FIRST CHECK EMPLOYEE LOGIN
+    // ========================================
 
     const query = email ? { email } : { employeeId };
     const employee = await Employee.findOne(query);
 
-    if (!employee) {
-      return res.status(404).json({
-        success: false,
-        message: "Invalid Email or Employee ID"
-      });
-    }
+    if (employee && employee.password === password) {
 
-    if (employee.password !== password) {
-      return res.status(401).json({
-        success: false,
-        message: "Invalid password"
-      });
-    }
+      console.log("✅ [LOGIN] Employee credentials verified:", employee.employeeId);
 
-    console.log("✅ [LOGIN] Credentials verified:", employee.employeeId);
+      // EMPLOYEE STATUS CHECK
+      if (employee.status?.toLowerCase() !== "active") {
+        console.log("🚫 [LOGIN] Inactive employee:", employee.employeeId);
 
-    // ========================================
-    // 🚫 EMPLOYEE ACCOUNT STATUS CHECK
-    // ========================================
-    if (employee.status?.toLowerCase() !== "active") {
-      console.log("🚫 [LOGIN] Inactive employee account:", employee.employeeId);
-
-      return res.status(403).json({
-        success: false,
-        message: "Your account is currently inactive. Please contact the Management Team to get your account activated before logging in.",
-        accountStatus: employee.status || "inactive"
-      });
-    }
-
-    console.log("✅ [LOGIN] Employee account is ACTIVE");
-
-    // ========================================
-    // 📍 LOCATION UPDATE
-    // ========================================
-    const address = await getAddressFromCoords(latitude, longitude);
-
-    employee.latitude = latitude;
-    employee.longitude = longitude;
-    employee.address = address;
-
-    employee.lastLoginLocation = {
-      latitude,
-      longitude,
-      timestamp: new Date(),
-      address,
-    };
-
-    // ========================================
-    // 🔥 FCM TOKEN UPDATE
-    // ========================================
-    console.log("🔔 [FCM] State before:", {
-      incomingToken: fcmToken ? "YES" : "NO",
-      flagStored: employee.isFcmTokenStored,
-      existingToken: employee.fcmToken
-        ? `${employee.fcmToken.substring(0, 20)}...`
-        : null,
-    });
-
-    let tokenChanged = false;
-
-    if (fcmToken && fcmToken !== employee.fcmToken) {
-      employee.fcmToken = fcmToken;
-      employee.fcmUpdatedAt = new Date();
-      employee.isFcmTokenStored = true;
-      tokenChanged = true;
-
-      console.log("✅ [FCM] Token STORED/UPDATED");
-    } else if (fcmToken && fcmToken === employee.fcmToken) {
-      console.log("🔒 [FCM] Same token — no change");
-    } else {
-      console.log("⚠️ [FCM] No incoming token — using existing if available");
-    }
-
-    await employee.save();
-    console.log("💾 [LOGIN] Employee saved");
-
-    // ========================================
-    // 📤 PUSH NOTIFICATION
-    // ========================================
-    const pushNotification = {
-      attempted: false,
-      sent: false,
-      tokenUsed: null,
-      title: null,
-      body: null,
-      messageId: null,
-      error: null,
-      reason: null,
-    };
-
-    const tokenToUse = employee.fcmToken;
-
-    if (tokenToUse) {
-      const title = "Login Successful";
-      const body = `Welcome back, ${employee.name}! You are logged in successfully.`;
-
-      pushNotification.attempted = true;
-      pushNotification.tokenUsed = `${tokenToUse.substring(0, 20)}...`;
-      pushNotification.title = title;
-      pushNotification.body = body;
-
-      console.log("📤 [FCM] Sending push to:", pushNotification.tokenUsed);
-
-      try {
-        const result = await sendToToken({
-          token: tokenToUse,
-          title,
-          body,
-          data: {
-            type: "LOGIN_SUCCESS",
-            employeeId: String(employee.employeeId),
-            timestamp: new Date().toISOString(),
-          },
+        return res.status(403).json({
+          success: false,
+          message: "Your account is currently inactive. Please contact the Management Team to get your account activated before logging in.",
+          accountStatus: employee.status || "inactive",
         });
-
-        if (result.success) {
-          pushNotification.sent = true;
-          pushNotification.messageId = result.messageId;
-
-          console.log("✅ [FCM] PUSH SENT. MessageId:", result.messageId);
-        } else {
-          pushNotification.error = result.error;
-          pushNotification.reason = result.code || "send_failed";
-
-          console.error("❌ [FCM] PUSH FAILED. Code:", result.code);
-
-          // Clear invalid FCM token
-          if (
-            result.code === "messaging/registration-token-not-registered" ||
-            result.error === "NotRegistered" ||
-            result.code === "messaging/invalid-registration-token"
-          ) {
-            console.log("🧹 [FCM] Invalid token — clearing from DB");
-
-            employee.fcmToken = null;
-            employee.isFcmTokenStored = false;
-            employee.fcmUpdatedAt = new Date();
-
-            await employee.save();
-
-            pushNotification.reason = "invalid_token_cleared";
-
-            console.log("🧹 [FCM] Token cleared");
-          }
-        }
-      } catch (e) {
-        pushNotification.error = e.message;
-        pushNotification.reason = "exception";
-
-        console.error("❌ [FCM] PUSH EXCEPTION:", e.message);
       }
-    } else {
-      pushNotification.reason = "no_token_available";
-      console.log("⚠️ [FCM] No token to push to");
+
+      // LOCATION REQUIRED FOR EMPLOYEE
+      if (latitude === undefined || longitude === undefined) {
+        return res.status(400).json({
+          success: false,
+          message: "Latitude and Longitude are required",
+        });
+      }
+
+      // LOCATION UPDATE
+      const address = await getAddressFromCoords(latitude, longitude);
+
+      employee.latitude = latitude;
+      employee.longitude = longitude;
+      employee.address = address;
+
+      employee.lastLoginLocation = {
+        latitude,
+        longitude,
+        timestamp: new Date(),
+        address,
+      };
+
+      // FCM TOKEN UPDATE
+      console.log("🔔 [FCM] State before:", {
+        incomingToken: fcmToken ? "YES" : "NO",
+        flagStored: employee.isFcmTokenStored,
+        existingToken: employee.fcmToken
+          ? `${employee.fcmToken.substring(0, 20)}...`
+          : null,
+      });
+
+      if (fcmToken && fcmToken !== employee.fcmToken) {
+        employee.fcmToken = fcmToken;
+        employee.fcmUpdatedAt = new Date();
+        employee.isFcmTokenStored = true;
+
+        console.log("✅ [FCM] Token STORED/UPDATED");
+      } else if (fcmToken && fcmToken === employee.fcmToken) {
+        console.log("🔒 [FCM] Same token — no change");
+      } else {
+        console.log("⚠️ [FCM] No incoming token");
+      }
+
+      await employee.save();
+
+      console.log("💾 [LOGIN] Employee saved");
+
+      // PUSH NOTIFICATION
+      const pushNotification = {
+        attempted: false,
+        sent: false,
+        tokenUsed: null,
+        title: null,
+        body: null,
+        messageId: null,
+        error: null,
+        reason: null,
+      };
+
+      const tokenToUse = employee.fcmToken;
+
+      if (tokenToUse) {
+        const title = "Login Successful";
+        const body = `Welcome back, ${employee.name}! You are logged in successfully.`;
+
+        pushNotification.attempted = true;
+        pushNotification.tokenUsed = `${tokenToUse.substring(0, 20)}...`;
+        pushNotification.title = title;
+        pushNotification.body = body;
+
+        console.log("📤 [FCM] Sending push to:", pushNotification.tokenUsed);
+
+        try {
+          const result = await sendToToken({
+            token: tokenToUse,
+            title,
+            body,
+            data: {
+              type: "LOGIN_SUCCESS",
+              employeeId: String(employee.employeeId),
+              timestamp: new Date().toISOString(),
+            },
+          });
+
+          if (result.success) {
+            pushNotification.sent = true;
+            pushNotification.messageId = result.messageId;
+
+            console.log("✅ [FCM] PUSH SENT:", result.messageId);
+          } else {
+            pushNotification.error = result.error;
+            pushNotification.reason = result.code || "send_failed";
+
+            console.error("❌ [FCM] PUSH FAILED:", result.code);
+
+            if (
+              result.code === "messaging/registration-token-not-registered" ||
+              result.error === "NotRegistered" ||
+              result.code === "messaging/invalid-registration-token"
+            ) {
+              console.log("🧹 [FCM] Invalid token — clearing");
+
+              employee.fcmToken = null;
+              employee.isFcmTokenStored = false;
+              employee.fcmUpdatedAt = new Date();
+
+              await employee.save();
+
+              pushNotification.reason = "invalid_token_cleared";
+            }
+          }
+        } catch (e) {
+          pushNotification.error = e.message;
+          pushNotification.reason = "exception";
+
+          console.error("❌ [FCM] PUSH EXCEPTION:", e.message);
+        }
+      } else {
+        pushNotification.reason = "no_token_available";
+      }
+
+      console.log(
+        "📨 [LOGIN] Push Notification:",
+        JSON.stringify(pushNotification)
+      );
+
+      console.log("========================================\n");
+
+      return res.status(200).json({
+        success: true,
+        message: "Login successful",
+        loginType: "employee",
+        pushNotification,
+
+        employee: {
+          id: employee._id,
+          name: employee.name,
+          email: employee.email,
+          role: employee.role,
+          department: employee.department,
+          employeeId: employee.employeeId,
+          joinDate: employee.joinDate,
+          permissions: employee.permissions || [],
+          latitude: employee.latitude,
+          longitude: employee.longitude,
+          address: employee.address,
+          lastLoginLocation: employee.lastLoginLocation,
+          lastCheckInLocation: employee.lastCheckInLocation,
+          lastCheckOutLocation: employee.lastCheckOutLocation,
+          isAllowedImageCapturedAttendance: employee.isAllowedImageCapturedAttendance,
+          isFcmTokenStored: employee.isFcmTokenStored,
+        },
+      });
     }
 
-    console.log(
-      "📨 [LOGIN] Response pushNotification:",
-      JSON.stringify(pushNotification)
-    );
+    // ========================================
+    // 👑 IF EMPLOYEE NOT FOUND / PASSWORD WRONG
+    // CHECK ADMIN LOGIN
+    // ========================================
 
+    console.log("⚠️ [LOGIN] Employee credentials not matched. Checking Admin...");
+
+    if (email) {
+      const admin = await Admin.findOne({ email, password });
+
+      if (admin) {
+        console.log("✅ [LOGIN] Admin credentials verified:", admin.email);
+
+        const token = jwt.sign(
+          {
+            id: admin._id,
+            role: admin.role,
+          },
+          process.env.JWT_SECRET,
+          {
+            expiresIn: "1d",
+          }
+        );
+
+        console.log("🎉 [LOGIN] Admin login successful");
+        console.log("========================================\n");
+
+        return res.status(200).json({
+          success: true,
+          message: "Login successful",
+          loginType: "admin",
+          admin,
+          token,
+        });
+      }
+    }
+
+    // ========================================
+    // ❌ BOTH LOGIN FAILED
+    // ========================================
+
+    console.log("❌ [LOGIN] Invalid Employee/Admin credentials");
     console.log("========================================\n");
 
-    return res.json({
-      success: true,
-      message: "Login successful",
-      pushNotification,
-
-      employee: {
-        id: employee._id,
-        name: employee.name,
-        email: employee.email,
-        role: employee.role,
-        department: employee.department,
-        employeeId: employee.employeeId,
-        joinDate: employee.joinDate,
-        permissions: employee.permissions || [],
-        latitude: employee.latitude,
-        longitude: employee.longitude,
-        address: employee.address,
-        lastLoginLocation: employee.lastLoginLocation,
-        lastCheckInLocation: employee.lastCheckInLocation,
-        lastCheckOutLocation: employee.lastCheckOutLocation,
-        isAllowedImageCapturedAttendance: employee.isAllowedImageCapturedAttendance,
-        isFcmTokenStored: employee.isFcmTokenStored,
-      },
+    return res.status(401).json({
+      success: false,
+      message: "Invalid email, Employee ID or password",
     });
 
   } catch (error) {
@@ -4870,10 +4900,11 @@ const loginEmployee = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Server Error",
-      error: error.message
+      error: error.message,
     });
   }
 };
+
 
 
 // ==================== ASSIGN LOCATION ====================

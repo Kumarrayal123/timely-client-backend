@@ -53,6 +53,9 @@ const ReferralContactSchema = new mongoose.Schema(
     discountPharmacy: { type: Number, default: 0 },
     discountPharmacyType: { type: String, enum: ['%', '₹'], default: '%' },
 
+
+        paymentQrImage: { type: String, default: "" },
+
     // ===== Offers Array (Discounts will be stored here) =====
     offers: [
       {

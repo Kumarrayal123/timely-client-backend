@@ -11164,6 +11164,8 @@ exports.getEditedAttendanceRecords = async (req, res) => {
 // ============================================================================
 // 🚀 BULK PAYROLL DATA API
 // ============================================================================
+
+
 exports.getBulkPayrollData = async (req, res) => {
   try {
     const { month } = req.query;
@@ -11182,9 +11184,9 @@ exports.getBulkPayrollData = async (req, res) => {
     const Leave = require("../models/Leave");
     const Holiday = require("../models/Holiday");
     const AttendanceSummary = require("../models/AttendanceSummary");
-    const WeekOff = require("../models/WeekOff"); // ✅ WeekOff model
+    const WeekOff = require("../models/WeekOff");
 
-    // Parallel fetch — WeekOff records bhi include
+    // Parallel fetch
     const [employees, attendanceRecords, leaves, holidays, summaries, compOffs, weekOffRecords] = await Promise.all([
       Employee.find({}).lean(),
       Attendance.find({ checkInTime: { $gte: startDate, $lte: endDate } }).lean(),
@@ -11214,27 +11216,19 @@ exports.getBulkPayrollData = async (req, res) => {
           return [];
         }
       })(),
-      // ✅ WeekOff records fetch (latest first — getMyWeekOff jaisa)
       WeekOff.find().sort({ createdAt: -1 }).lean()
     ]);
 
-    // ============================================================================
-    // 🚀 WEEK OFF DATES CALCULATION
-    // Employee ke liye best matching WeekOff record dhundo → dates calculate karo
-    // Fallback: employee.weekOffDay (default Sunday)
-    // ============================================================================
+    // Week Off Dates Calculation
     const WEEK_DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
     const DAY_MAP = { Sunday: 0, Monday: 1, Tuesday: 2, Wednesday: 3, Thursday: 4, Friday: 5, Saturday: 6 };
 
     const resolveDayName = (dayName) => {
       if (!dayName) return "";
-      if (dayName.length === 3) {
-        return WEEK_DAYS.find((d) => d.startsWith(dayName)) || dayName;
-      }
+      if (dayName.length === 3) return WEEK_DAYS.find((d) => d.startsWith(dayName)) || dayName;
       return dayName;
     };
 
-    // Helper: Weekly dates generate karo
     const generateWeeklyDates = (yearVal, monthVal, dayName) => {
       const daysInM = new Date(yearVal, monthVal, 0).getDate();
       const targetDay = DAY_MAP[resolveDayName(dayName)];
@@ -11249,22 +11243,17 @@ exports.getBulkPayrollData = async (req, res) => {
       return dates;
     };
 
-    // Helper: WeekOff record se dates calculate karo (getMyWeekOff jaisa exact logic)
     const calculateWeekOffDatesFromRecord = (record, targetMonth) => {
       const [y, m] = targetMonth.split("-").map(Number);
       const daysInM = new Date(y, m, 0).getDate();
       const dates = [];
-
       const pushDate = (day) => {
         if (day >= 1 && day <= daysInM) {
           dates.push(`${y}-${String(m).padStart(2, "0")}-${String(day).padStart(2, "0")}`);
         }
       };
 
-      const hasSpecificMonths =
-        Array.isArray(record.selectedMonths) && record.selectedMonths.length > 0;
-
-      // Agar specific months hain aur target month unme nahi
+      const hasSpecificMonths = Array.isArray(record.selectedMonths) && record.selectedMonths.length > 0;
       if (hasSpecificMonths && !record.selectedMonths.includes(targetMonth)) {
         if (Array.isArray(record.specificDates)) {
           return record.specificDates.filter((d) => d.startsWith(targetMonth));
@@ -11273,8 +11262,6 @@ exports.getBulkPayrollData = async (req, res) => {
       }
 
       const selectionMode = record.selectionMode || "weekly";
-
-      // Weekly
       if (selectionMode === "weekly" && Array.isArray(record.weekOffDays)) {
         record.weekOffDays.forEach((dayName) => {
           const targetDay = DAY_MAP[resolveDayName(dayName)];
@@ -11285,8 +11272,6 @@ exports.getBulkPayrollData = async (req, res) => {
           }
         });
       }
-
-      // Weekwise
       if (selectionMode === "weekwise" && Array.isArray(record.weekwiseSelection)) {
         record.weekwiseSelection.forEach(({ week, day }) => {
           const targetDay = DAY_MAP[resolveDayName(day)];
@@ -11296,8 +11281,6 @@ exports.getBulkPayrollData = async (req, res) => {
           pushDate(1 + offset + (week - 1) * 7);
         });
       }
-
-      // Monthly
       if (selectionMode === "monthly" && Array.isArray(record.monthlyPattern)) {
         record.monthlyPattern.forEach(({ occurrence, day }) => {
           const targetDay = DAY_MAP[resolveDayName(day)];
@@ -11312,14 +11295,9 @@ exports.getBulkPayrollData = async (req, res) => {
           else if (occ && matching[occ - 1]) pushDate(matching[occ - 1]);
         });
       }
-
-      // Specific Dates
       if (Array.isArray(record.specificDates)) {
-        record.specificDates.forEach((d) => {
-          if (d.startsWith(targetMonth)) dates.push(d);
-        });
+        record.specificDates.forEach((d) => { if (d.startsWith(targetMonth)) dates.push(d); });
       }
-
       return Array.from(new Set(dates)).sort();
     };
 
@@ -11328,31 +11306,22 @@ exports.getBulkPayrollData = async (req, res) => {
     employees.forEach(emp => {
       const empId = String(emp.employeeId);
       const fallbackWeekOffDay = emp.weekOffDay || "Sunday";
-
-      // Specific employee ka record dhundo, warna "selectAllEmployees" wala
       const specific = weekOffRecords.find((rec) =>
         !rec.selectAllEmployees &&
         rec.selectedEmployees?.some((e) => String(e.employeeId) === empId)
       );
       const record = specific || weekOffRecords.find((rec) => rec.selectAllEmployees === true);
-
       let dates = [];
-
       if (record) {
         dates = calculateWeekOffDatesFromRecord(record, month);
       }
-
-      // ✅ Fallback: Agar record nahi mila ya koi date nahi mili → default Sunday
       if (!dates || dates.length === 0) {
         dates = generateWeeklyDates(year, monthNum, fallbackWeekOffDay);
       }
-
       weekOffDatesMap[emp.employeeId] = dates;
     });
 
-    // ============================================================================
-    // 🚀 Group data by employee
-    // ============================================================================
+    // Group data
     const attendanceByEmployee = {};
     attendanceRecords.forEach(rec => {
       if (!rec.employeeId) return;
@@ -11386,44 +11355,358 @@ exports.getBulkPayrollData = async (req, res) => {
       }
     });
 
+    // Cards Calculation
+    const now = new Date();
+    const isHistorical = year < now.getFullYear() || (year === now.getFullYear() && monthNum < now.getMonth() + 1);
+
+    const leavesMapForCards = {};
+    const startOfMonth = new Date(year, monthNum - 1, 1);
+    const endOfMonth = new Date(year, monthNum, 0, 23, 59, 59);
+
+    leaves.forEach((leave) => {
+      const empId = leave.employeeId;
+      if (!empId) return;
+      const ls = new Date(leave.startDate);
+      const le = new Date(leave.endDate);
+      const os = new Date(Math.max(ls, startOfMonth));
+      const oe = new Date(Math.min(le, endOfMonth));
+
+      if (!leavesMapForCards[empId]) leavesMapForCards[empId] = { leaveDetails: [] };
+
+      const safe = new Date(startOfMonth);
+      safe.setDate(safe.getDate() - 6);
+      if (new Date(Math.max(ls, safe)) <= oe) {
+        leavesMapForCards[empId].leaveDetails.push({
+          startDate: leave.startDate,
+          endDate: leave.endDate,
+        });
+      }
+    });
+
+    const formatDateLocal = (date) => {
+      const d = new Date(date);
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    };
+
+    const employeesForMonth = employees.filter((emp) => {
+      const jdRaw = emp.joinDate || emp.joiningDate;
+      if (!jdRaw) return true;
+      const jd = new Date(jdRaw);
+      if (isNaN(jd.getTime())) return true;
+      return !(jd.getFullYear() > year || (jd.getFullYear() === year && jd.getMonth() + 1 > monthNum));
+    });
+
+    const cardRecords = [];
+
+    employeesForMonth.forEach((emp) => {
+      const cleanId = String(emp.employeeId || "").trim();
+      const upperId = cleanId.toUpperCase();
+      const summary = summaryMap[emp.employeeId] || summaryMap[cleanId] || summaryMap[upperId] || {};
+
+      const attendanceForEmployee = attendanceByEmployee[emp.employeeId] || [];
+      const weekOffDates = weekOffDatesMap[emp.employeeId] || [];
+      const weekOffSet = new Set(weekOffDates);
+
+      const attendanceMap = new Map();
+      attendanceForEmployee.forEach((r) => {
+        const dk = formatDateLocal(r.date || r.checkInTime);
+        let h = 0;
+        if (r.totalHours && parseFloat(r.totalHours) > 0) h = parseFloat(r.totalHours);
+        else if (r.workingHours && parseFloat(r.workingHours) > 0) h = parseFloat(r.workingHours);
+        else if (r.checkInTime && r.checkOutTime) h = (new Date(r.checkOutTime) - new Date(r.checkInTime)) / 3600000;
+        if (h > 0) attendanceMap.set(dk, (attendanceMap.get(dk) || 0) + h);
+      });
+
+      const leaveDatesSet = new Set();
+      (leavesMapForCards[emp.employeeId]?.leaveDetails || []).forEach((lv) => {
+        for (let d = new Date(lv.startDate); d <= new Date(lv.endDate); d.setDate(d.getDate() + 1))
+          leaveDatesSet.add(formatDateLocal(d));
+      });
+
+      const shiftHours = emp.shiftHours || 8;
+      let presentDays = 0, halfDays = 0;
+      const firstDay = new Date(year, monthNum - 1, 1);
+      const lastDay = new Date(year, monthNum, 0);
+      const todayZero = new Date(); todayZero.setHours(0, 0, 0, 0);
+
+      for (let d = new Date(firstDay); d <= lastDay; d.setDate(d.getDate() + 1)) {
+        const dk = formatDateLocal(d);
+        if (new Date(dk + "T00:00:00") > todayZero) continue;
+        if (leaveDatesSet.has(dk)) continue;
+        const hrs = attendanceMap.get(dk);
+        if (hrs !== undefined && hrs > 0) {
+          if (hrs >= shiftHours * 0.8) presentDays++;
+          else if (hrs >= shiftHours * 0.4) halfDays += 0.5;
+        }
+      }
+
+      let totalOTHours = summary.overTimeHours || 0;
+      if (!totalOTHours) {
+        attendanceForEmployee.forEach((r) => {
+          let h = parseFloat(r.hours || r.totalHours || 0);
+          if (!h && r.checkInTime && r.checkOutTime) h = (new Date(r.checkOutTime) - new Date(r.checkInTime)) / 3600000;
+          if (h > shiftHours) totalOTHours += h - shiftHours;
+        });
+      }
+      totalOTHours = Number(totalOTHours.toFixed(2));
+
+      const employeeCompOffs = compOffsByEmployee[emp.employeeId] || [];
+      const totalCompOffDays = employeeCompOffs.reduce((s, co) => s + (co.count || 1), 0);
+
+      let usedWeekOffs = 0;
+      weekOffDates.forEach((dk) => {
+        const hrs = attendanceMap.get(dk);
+        if (leaveDatesSet.has(dk)) usedWeekOffs++;
+        else if (hrs === undefined || hrs === 0) usedWeekOffs++;
+      });
+
+      let holidayCount = 0;
+      const monthPrefix = `${year}-${String(monthNum).padStart(2, "0")}`;
+      (holidays || []).forEach((h) => {
+        if (h.isActive === false) return;
+        let depts = [];
+        if (Array.isArray(h.departments) && h.departments.length > 0) depts = h.departments;
+        else if (h.department && h.department !== "All" && h.department !== "All Departments") depts = h.department.split(",").map((d) => d.trim()).filter(Boolean);
+        
+        const applies = depts.length === 0 || depts.some(d => d.toLowerCase() === "all" || d.toLowerCase() === "all departments") || (emp.department && depts.some(d => d.toLowerCase().trim() === emp.department.toLowerCase().trim()));
+        
+        if (!applies) return;
+        if (!h.fromDate || !h.toDate) return;
+        for (let d = new Date(h.fromDate + "T00:00:00"); d <= new Date(h.toDate + "T00:00:00"); d.setDate(d.getDate() + 1)) {
+          const dk = formatDateLocal(d);
+          if (!dk.startsWith(monthPrefix)) continue;
+          if (new Date(dk + "T00:00:00") > todayZero) continue;
+          if (attendanceMap.has(dk) && attendanceMap.get(dk) > 0) continue;
+          if (weekOffSet.has(dk)) continue;
+          if (leaveDatesSet.has(dk)) continue;
+          holidayCount++;
+        }
+      });
+
+      const salaryForMonth = emp.salaryPerMonth || 0;
+      const dailyRate = daysInMonth > 0 ? salaryForMonth / daysInMonth : 0;
+      const payablePresentDays = presentDays + halfDays * 0.5;
+
+      const paidDaysRaw = payablePresentDays + usedWeekOffs + totalCompOffDays + holidayCount;
+      const paidDays = Math.min(paidDaysRaw, daysInMonth);
+      const calculatedSalary = Math.round(paidDays * dailyRate);
+
+      const otMultiplier = 2;
+      const otRatePerHour = shiftHours > 0 ? dailyRate / shiftHours : 0;
+      const otAmount = Math.round(totalOTHours * otRatePerHour * otMultiplier);
+
+      const gmcAmount = emp.gmc || emp.gmcAmount || 0;
+      const profTax = emp.ptax || emp.profTax || 0;
+      const otherDeductions = emp.otherDeductions || 0;
+      const lopDays = Math.max(0, daysInMonth - paidDays);
+      const lopAmount = Math.round(lopDays * dailyRate);
+      const halfDayDeduction = Math.round(halfDays * 0.5 * dailyRate);
+      const deductions = lopAmount + halfDayDeduction + gmcAmount + profTax + otherDeductions;
+
+      const finalPay = Math.max(0, calculatedSalary + otAmount);
+      const paymentStatus = summary.paymentStatus || (isHistorical ? "Paid" : "Pending");
+
+      // 👇 INVOICE URL YAHAN ADD KAR DIYA HAI 👇
+      const invoiceUrl = `${req.protocol}://${req.get('host')}/api/attendancesummary/download-invoice/${emp.employeeId}?month=${month}`;
+
+      cardRecords.push({
+        employeeId: emp.employeeId,
+        name: emp.name,
+        department: emp.department || "Other",
+        designation: summary.role || emp.role || emp.designation || "",
+        presentDays,
+        halfDayWorking: halfDays,
+        totalOtHours: totalOTHours, 
+        otAmount,
+        calculatedSalary,
+        finalPay,
+        salaryPerMonth: salaryForMonth,
+        basicPay: emp.basicPay || 0,
+        hra: emp.hra || 0,
+        conveyanceAllowance: emp.conveyanceAllowance || 0,
+        medicalAllowance: emp.medicalAllowance || 0,
+        performanceAllowance: emp.performanceAllowance || 0,
+        specialAllowance: emp.specialAllowance || 0,
+        holidayAmount: Math.round(holidayCount * dailyRate),
+        holidayCount,
+        compOffDays: totalCompOffDays,
+        compOffAmount: Math.round(totalCompOffDays * dailyRate),
+        lopDays,
+        lopAmount,
+        halfDayDeduction,
+        gmcAmount,
+        profTax,
+        otherDeductions,
+        manualDeduction: 0,
+        deductions,
+        weekOffs: usedWeekOffs,
+        paymentStatus,
+        isProcessed: paymentStatus === "Paid",
+        isInactive: emp.isActive === false || (emp.status && emp.status.toLowerCase() !== "active"),
+        invoiceUrl: invoiceUrl, // 👈 YE LINE YAHAN HAI
+      });
+    });
+
+    const buildCardStats = (recordsList) => {
+      // ... (Ye function waisa hi rahega, isme koi change nahi hai)
+      const totalEmployees = recordsList.length;
+      const activeList = recordsList.filter((r) => !r.isInactive);
+      const inactiveList = recordsList.filter((r) => r.isInactive);
+      
+      const processedList = activeList.filter((r) => r.paymentStatus === "Paid");
+      const pendingList = activeList.filter((r) => r.paymentStatus === "Pending");
+
+      const totalGrossPayroll = activeList.reduce((s, e) => s + e.finalPay, 0);
+      const totalNetPay = processedList.reduce((s, e) => s + e.finalPay, 0);
+      const totalPendingAmount = pendingList.reduce((s, e) => s + e.finalPay, 0);
+      const totalDeductions = activeList.reduce((s, e) => s + e.deductions, 0);
+
+      const completed = processedList.length;
+      const notStartedList = activeList.filter(
+        (e) => e.paymentStatus !== "Paid" && ((e.finalPay || 0) === 0 || (e.presentDays || 0) === 0)
+      );
+      const delayedList = activeList.filter(
+        (e) => e.paymentStatus !== "Paid" && !notStartedList.includes(e) && ((e.manualDeduction || 0) > 0 || (e.lopDays || 0) >= 5)
+      );
+      const inProgressList = activeList.filter(
+        (e) => e.paymentStatus !== "Paid" && !notStartedList.includes(e) && !delayedList.includes(e)
+      );
+
+      const c = completed, ip = inProgressList.length, d = delayedList.length, ns = notStartedList.length;
+      const pct = (n) => (activeList.length > 0 ? ((n / activeList.length) * 100).toFixed(1) : "0.0");
+
+      const donutData = [
+        { name: "Salary Paid", value: c, color: "#10b981", pct: pct(c) },
+        { name: "Salary Pending", value: ip, color: "#f59e0b", pct: pct(ip) },
+        { name: "With Deductions", value: d, color: "#ef4444", pct: pct(d) },
+        { name: "On Hold", value: ns, color: "#3b82f6", pct: pct(ns) },
+      ].filter((x) => x.value > 0);
+
+      const statusAnalytics = {
+        total: activeList.length,
+        completed: c, completedPct: pct(c),
+        inProgress: ip, inProgressPct: pct(ip),
+        delayed: d, delayedPct: pct(d),
+        notStarted: ns, notStartedPct: pct(ns),
+        donutData: donutData.length > 0 ? donutData : [{ name: "Salary Pending", value: activeList.length, color: "#f59e0b", pct: "100.0" }],
+      };
+
+      const deptMap = {};
+      activeList.forEach((emp) => {
+        const dept = emp.department || "General";
+        if (!deptMap[dept]) deptMap[dept] = { name: dept, budget: 0, spent: 0, count: 0, paidCount: 0 };
+        deptMap[dept].budget += emp.finalPay || 0;
+        deptMap[dept].count += 1;
+        if (emp.paymentStatus === "Paid") {
+          deptMap[dept].spent += emp.finalPay || 0;
+          deptMap[dept].paidCount += 1;
+        }
+      });
+
+      const departmentBarData = Object.values(deptMap).sort((a, b) => b.budget - a.budget).slice(0, 6);
+      const progressItems = Object.values(deptMap)
+        .sort((a, b) => b.budget - a.budget)
+        .slice(0, 8)
+        .map((d2) => ({
+          name: d2.name,
+          progress: d2.budget > 0
+            ? Math.min(100, Math.round((d2.spent / d2.budget) * 100))
+            : d2.paidCount === d2.count && d2.count > 0 ? 100 : 0,
+        }));
+
+      const totals = {
+        totalBasic: activeList.reduce((s, e) => s + e.basicPay, 0),
+        totalHra: activeList.reduce((s, e) => s + e.hra, 0),
+        totalConveyance: activeList.reduce((s, e) => s + e.conveyanceAllowance, 0),
+        totalMedical: activeList.reduce((s, e) => s + e.medicalAllowance, 0),
+        totalPerformance: activeList.reduce((s, e) => s + e.performanceAllowance, 0),
+        totalSpecial: activeList.reduce((s, e) => s + e.specialAllowance, 0),
+        totalHolidayAmount: activeList.reduce((s, e) => s + e.holidayAmount, 0),
+        totalOT: activeList.reduce((s, e) => s + e.otAmount, 0),
+        totalCompOffDays: activeList.reduce((s, e) => s + e.compOffDays, 0),
+        totalCompOffAmount: activeList.reduce((s, e) => s + e.compOffAmount, 0),
+        totalLOP: activeList.reduce((s, e) => s + e.lopAmount, 0),
+        totalHalfDayDed: activeList.reduce((s, e) => s + e.halfDayDeduction, 0),
+        totalGMC: activeList.reduce((s, e) => s + e.gmcAmount, 0),
+        totalProfTax: activeList.reduce((s, e) => s + e.profTax, 0),
+        totalOtherDed: activeList.reduce((s, e) => s + e.otherDeductions, 0),
+        totalManualDeduction: activeList.reduce((s, e) => s + e.manualDeduction, 0),
+        totalPresentDays: activeList.reduce((s, e) => s + e.presentDays, 0),
+        totalOTHours: activeList.reduce((s, e) => s + e.totalOtHours, 0),
+      };
+
+      return {
+        totalEmployees,
+        activeEmployees: activeList.length,
+        inactiveEmployees: inactiveList.length,
+        processedCount: processedList.length,
+        pendingCount: pendingList.length,
+        totalGrossPayroll,
+        totalNetPay,
+        totalPendingAmount,
+        totalDeductions,
+        totalAssignedSalary: recordsList.reduce((s, e) => s + (e.salaryPerMonth || 0), 0),
+        budgetUtilization: totalGrossPayroll > 0 ? ((totalNetPay / totalGrossPayroll) * 100).toFixed(1) : "0.0",
+        statusAnalytics,
+        departmentBarData,
+        progressItems,
+        totals,
+      };
+    };
+
+    const dashboardCards = buildCardStats(cardRecords.filter(r => !r.isInactive)); 
+    const payrollPageCards = buildCardStats(cardRecords); 
+
     res.json({
       success: true,
       month,
       daysInMonth,
       data: {
-        employees: employees.map(emp => ({
-          _id: emp._id,
-          employeeId: emp.employeeId,
-          name: emp.name,
-          department: emp.department || "",
-          role: emp.role || emp.designation || "",
-          designation: emp.designation || emp.role || "",
-          joinDate: emp.joinDate || emp.joiningDate || "",
-          salaryPerMonth: emp.salaryPerMonth || 0,
-          originalSalary: emp.originalSalary || emp.salaryPerMonth || 0,
-          shiftHours: emp.shiftHours || 9,
-          weekOffDay: emp.weekOffDay || "Sunday",
-          weekOffPerMonth: emp.weekOffPerMonth || 4,
-          weekOffType: emp.weekOffType || "0+4",
-          bankAccount: emp.bankAccount || emp.bankAccountNo || "",
-          panCard: emp.panCard || emp.panNumber || "",
-          pfNo: emp.pfNumber || emp.pfNo || "",
-          uanNo: emp.uanNumber || emp.uanNo || "",
-          esicNo: emp.esicNumber || emp.esicNo || "",
-          branch: emp.branch || "",
-          basicPay: emp.basicPay || 0,
-          hra: emp.hra || 0,
-          conveyanceAllowance: emp.conveyanceAllowance || 0,
-          medicalAllowance: emp.medicalAllowance || 0,
-          performanceAllowance: emp.performanceAllowance || 0,
-          specialAllowance: emp.specialAllowance || 0,
-          gmc: emp.gmc || emp.gmcAmount || 0,
-          profTax: emp.ptax || emp.profTax || 0,
-          otherDeductions: emp.otherDeductions || 0,
-          status: emp.status || "active",
-          isActive: emp.isActive !== false,
-          salaryIncrements: emp.salaryIncrements || []
-        })),
+        employees: employees.map(emp => {
+          // Har employee ke liye uski summary nikalna
+          const cleanId = String(emp.employeeId || "").trim();
+          const upperId = cleanId.toUpperCase();
+          const summary = summaryMap[emp.employeeId] || summaryMap[cleanId] || summaryMap[upperId] || {};
+
+          // 👇 INVOICE URL YAHAN BHI ADD KAR DIYA HAI (Taaki frontend list me easily mil sake) 👇
+          const invoiceUrl = `${req.protocol}://${req.get('host')}/api/attendancesummary/download-invoice/${emp.employeeId}?month=${month}`;
+
+          return {
+            _id: emp._id,
+            employeeId: emp.employeeId,
+            name: emp.name,
+            department: emp.department || "",
+            role: emp.role || emp.designation || "",
+            designation: emp.designation || emp.role || "",
+            joinDate: emp.joinDate || emp.joiningDate || "",
+            salaryPerMonth: emp.salaryPerMonth || 0,
+            originalSalary: emp.originalSalary || emp.salaryPerMonth || 0,
+            shiftHours: emp.shiftHours || 9,
+            weekOffDay: emp.weekOffDay || "Sunday",
+            weekOffPerMonth: emp.weekOffPerMonth || 4,
+            weekOffType: emp.weekOffType || "0+4",
+            bankAccount: emp.bankAccount || emp.bankAccountNo || "",
+            panCard: emp.panCard || emp.panNumber || "",
+            pfNo: emp.pfNumber || emp.pfNo || "",
+            uanNo: emp.uanNumber || emp.uanNo || "",
+            esicNo: emp.esicNumber || emp.esicNo || "",
+            branch: emp.branch || "",
+            basicPay: emp.basicPay || 0,
+            hra: emp.hra || 0,
+            conveyanceAllowance: emp.conveyanceAllowance || 0,
+            medicalAllowance: emp.medicalAllowance || 0,
+            performanceAllowance: emp.performanceAllowance || 0,
+            specialAllowance: emp.specialAllowance || 0,
+            gmc: emp.gmc || emp.gmcAmount || 0,
+            profTax: emp.ptax || emp.profTax || 0,
+            otherDeductions: emp.otherDeductions || 0,
+            status: emp.status || "active",
+            isActive: emp.isActive !== false,
+            salaryIncrements: emp.salaryIncrements || [],
+            paymentStatus: summary.paymentStatus || (isHistorical ? "Paid" : "Pending"),
+            invoiceUrl: invoiceUrl, // 👈 FRONTEND KE LIYE YAHAN BHI ADD KAR DIYA
+          };
+        }),
         attendanceByEmployee,
         leavesByEmployee,
         compOffsByEmployee,
@@ -11431,6 +11714,10 @@ exports.getBulkPayrollData = async (req, res) => {
         summaryMap,
         holidays,
         shifts: []
+      },
+      cards: {
+        dashboard: dashboardCards, 
+        payrollPage: payrollPageCards, 
       }
     });
 
@@ -13161,6 +13448,9 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
     const monthNames = ["January","February","March","April","May","June","July","August","September","October","November","December"];
     const monthFormatted = `${monthNames[monthNum - 1]} ${year}`;
 
+    // 👇 YAHAN INVOICE URL ADD KAR DIYA HAI 👇
+    const invoiceUrl = `${req.protocol}://${req.get('host')}/api/attendancesummary/download-invoice/${employee.employeeId}?month=${month}`;
+
     // ---------- 6. Build single record (exact response shape) ----------
     const recordData = {
       month,
@@ -13218,6 +13508,8 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
       isHistoricalMonth,
       isCurrentMonth,
       canDownload,
+      
+      invoiceUrl: invoiceUrl, // 👈 YE LINE ADD KARI HAI
 
       incrementDetails: null,
 
@@ -13270,6 +13562,80 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
     });
   } catch (error) {
     console.error("❌ Single payroll error:", error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+
+
+
+// ============================================================================
+// 🚀 DOWNLOAD INVOICE PDF API
+// GET /attendancesummary/download-invoice/:employeeId?month=YYYY-MM
+// ============================================================================
+const { generateInvoiceHTML } = require("../utils/payslipStorage"); // Apna path sahi check karna (jaise ../utils/ ya ../helpers/)
+
+exports.downloadInvoicePDF = async (req, res) => {
+  try {
+    const { employeeId } = req.params;
+    const { month } = req.query;
+
+    if (!month || !month.match(/^\d{4}-\d{2}$/)) {
+      return res.status(400).json({ success: false, message: "Valid month required (YYYY-MM)" });
+    }
+
+    // 1. Single payroll data nikaalo
+    const mockReq = {
+      query: { month, employeeId: employeeId },
+      protocol: req.protocol,
+      get: req.get.bind(req),
+    };
+
+    let recordData = null;
+    const mockRes = {
+      json: (data) => { recordData = data.data[0]; },
+      status: (code) => ({
+        json: (err) => { throw new Error(err.message); },
+      }),
+    };
+
+    await exports.getSingleEmployeePayrollData(mockReq, mockRes);
+
+    if (!recordData) {
+      return res.status(404).json({ success: false, message: "Payroll data not found" });
+    }
+
+    // 2. HTML generate karo (Ab direct call hoga)
+    const html = generateInvoiceHTML(recordData); 
+
+    // 3. Puppeteer se PDF banao
+    const puppeteer = require("puppeteer");
+    const browser = await puppeteer.launch({
+      headless: "new",
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+    const page = await browser.newPage();
+    
+    await page.setContent(html, { waitUntil: "networkidle0" });
+    
+    const pdfBuffer = await page.pdf({
+      format: "A4",
+      printBackground: true,
+      margin: { top: "10mm", right: "10mm", bottom: "10mm", left: "10mm" },
+    });
+    await browser.close();
+
+    // 4. Send PDF
+    res.set({
+      "Content-Type": "application/pdf",
+      "Content-Disposition": `attachment; filename="Payslip_${employeeId}_${month}.pdf"`,
+      "Content-Length": pdfBuffer.length,
+    });
+    
+    res.end(pdfBuffer);
+
+  } catch (error) {
+    console.error("❌ Invoice download error:", error.message);
     res.status(500).json({ success: false, message: error.message });
   }
 };

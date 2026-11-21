@@ -38,6 +38,8 @@ const getReferralContactById = async (req, res) => {
     });
   }
 };
+
+
 // ==================== ADD ====================
 const addReferralContact = async (req, res) => {
   try {
@@ -51,7 +53,8 @@ const addReferralContact = async (req, res) => {
       feesCommission, feesCommissionType,
       consultationFee, onboardDate, referralDate, referralNotes, status,
       discountFees, discountFeesType, discountLab, discountLabType, discountPharmacy, discountPharmacyType,
-      services, offers
+      services, offers,
+      paymentQrImage: paymentQrImageBody, // fallback agar frontend base64 bhejta hai
     } = req.body;
 
     const totalCommission =
@@ -69,13 +72,12 @@ const addReferralContact = async (req, res) => {
         }));
     }
 
-    // ✅ Push Discounts into Offers Array
     const df = parseFloat(discountFees) || 0;
     if (df > 0) normalizedOffers.push({ offerName: 'Fees Discount', offerAmount: df, offerUnit: discountFeesType === '₹' ? '₹' : '%' });
-    
+
     const dl = parseFloat(discountLab) || 0;
     if (dl > 0) normalizedOffers.push({ offerName: 'Lab Discount', offerAmount: dl, offerUnit: discountLabType === '₹' ? '₹' : '%' });
-    
+
     const dp = parseFloat(discountPharmacy) || 0;
     if (dp > 0) normalizedOffers.push({ offerName: 'Pharmacy Discount', offerAmount: dp, offerUnit: discountPharmacyType === '₹' ? '₹' : '%' });
 
@@ -93,6 +95,16 @@ const addReferralContact = async (req, res) => {
 
     const finalOnboardDate = onboardDate || referralDate || "";
     const normalizedConsultationFee = parseFloat(consultationFee) || 0;
+
+    // ✅ Payment QR Image URL (Multer se aayi file ya frontend base64 fallback)
+    let paymentQrImageUrl = "";
+    if (req.file) {
+      // Multer ne file save kar di → URL banao
+      paymentQrImageUrl = `/uploads/paymentqr/${req.file.filename}`;
+    } else if (paymentQrImageBody) {
+      // Fallback: agar frontend base64 bhejta hai toh use as-is rakh lo
+      paymentQrImageUrl = paymentQrImageBody;
+    }
 
     const contact = new ReferralContact({
       referralType,
@@ -112,17 +124,88 @@ const addReferralContact = async (req, res) => {
       onboardDate: finalOnboardDate,
       referralDate: referralDate || finalOnboardDate,
       referralNotes,
-      
-      // ✅ Set individual discount fields to 0 since they are now in offers
+
       discountFees: 0, discountFeesType: '%',
       discountLab: 0, discountLabType: '%',
       discountPharmacy: 0, discountPharmacyType: '%',
-      
+
       offers: normalizedOffers,
+
+      // ✅ Save URL
+      paymentQrImage: paymentQrImageUrl,
+
       status
     });
 
     await contact.save();
+
+    // ============================================================
+    // 📤 SEND WHATSAPP WELCOME MESSAGE (aapka existing code)
+    // ============================================================
+    try {
+      let targetPhone = "";
+      let targetName = "";
+
+      if (referralType === 'customer') {
+        targetPhone = contact.customerPhone;
+        targetName = contact.customerName || "Partner";
+      } else if (referralType === 'doctor') {
+        targetPhone = contact.doctorPhone;
+        targetName = contact.doctorName || "Doctor";
+      }
+
+      if (targetPhone && targetName) {
+        let formattedPhone = targetPhone;
+        if (!targetPhone.startsWith("+")) {
+          if (targetPhone.length === 10) {
+            formattedPhone = `+91${targetPhone}`;
+          } else {
+            formattedPhone = `+${targetPhone}`;
+          }
+        }
+        const phoneWithoutPlus = formattedPhone.replace("+", "");
+
+        const msg91AuthKey = "565249AxLd3LEpU17G6aae8ee2P1";
+        const integratedNumber = "919010480101";
+        const namespace = "05d629cc_9685_4f7f_b57e_b6cbe3793879";
+        const templateName = "referral_welcome_thank_you";
+
+        const msg91Payload = {
+          integrated_number: integratedNumber,
+          content_type: "template",
+          payload: {
+            messaging_product: "whatsapp",
+            type: "template",
+            template: {
+              name: templateName,
+              language: { code: "en", policy: "deterministic" },
+              namespace: namespace,
+              to_and_components: [
+                {
+                  to: [phoneWithoutPlus],
+                  components: {
+                    body_1: { type: "text", value: targetName },
+                  },
+                },
+              ],
+            },
+          },
+        };
+
+        console.log(`📤 Sending Referral Welcome WhatsApp to: ${phoneWithoutPlus} (${targetName})`);
+        const waResponse = await axios.post(
+          "https://api.msg91.com/api/v5/whatsapp/whatsapp-outbound-message/bulk/",
+          msg91Payload,
+          { headers: { "Content-Type": "application/json", authkey: msg91AuthKey } }
+        );
+        console.log("✅ Referral Welcome WhatsApp sent:", waResponse.data);
+      } else {
+        console.log("⏭️ No valid phone/name for referral contact — skipping WhatsApp");
+      }
+    } catch (waError) {
+      console.error("❌ Referral Welcome WhatsApp Error (ignored):", waError.response?.data || waError.message);
+    }
+
     res.status(201).json({ success: true, data: contact });
   } catch (error) {
     console.error("addReferralContact error:", error);

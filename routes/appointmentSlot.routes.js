@@ -8,6 +8,7 @@ const Razorpay = require("razorpay");
 const puppeteer = require("puppeteer");
 const axios = require("axios");
 const BankCredit = require("../models/BankCredit");
+const ReferralContact = require("../models/ReferralContact");
 
 
 
@@ -3832,6 +3833,7 @@ router.get("/getallreferralbookings", async (req, res) => {
     return res.status(500).json({ success: false, message: error.message });
   }
 });
+
 // ============================================================
 // PUT /appointment-slots/updatedoctorpayment/:bookingId
 // ✅ Accepts: Due | Paid | Partial (+ legacy Pending → normalized to Due)
@@ -3899,12 +3901,80 @@ router.put("/updatedoctorpayment/:id", async (req, res) => {
       doctorPaymentUpdatedAt: booking.doctorPaymentUpdatedAt,
     });
 
+    // ============================================================
+    // 📤 SEND WHATSAPP TO REFERRAL DOCTOR ON PAYMENT UPDATE
+    // ============================================================
+    try {
+      if (booking.referralDoctorId) {
+        const referralDoctor = await ReferralContact.findById(booking.referralDoctorId);
+
+        if (referralDoctor && referralDoctor.doctorPhone) {
+          const targetPhone = referralDoctor.doctorPhone;
+          const targetName = referralDoctor.doctorName || "Doctor";
+
+          // Phone format
+          let formattedPhone = targetPhone;
+          if (!targetPhone.startsWith("+")) {
+            formattedPhone = targetPhone.length === 10 ? `+91${targetPhone}` : `+${targetPhone}`;
+          }
+          const phoneWithoutPlus = formattedPhone.replace("+", "");
+
+          // Variables
+          const paidAmount = booking.doctorReferralPaidAmount || 0;
+          const statusText = booking.doctorPaymentStatus === "Pending" ? "Due" : booking.doctorPaymentStatus;
+
+          // MSG91 Config
+          const msg91AuthKey = "565249AxLd3LEpU17G6aae8ee2P1";
+          const integratedNumber = "919010480101";
+          const namespace = "05d629cc_9685_4f7f_b57e_b6cbe3793879";
+          const templateName = "referral_payment_confirmation";
+
+          const msg91Payload = {
+            integrated_number: integratedNumber,
+            content_type: "template",
+            payload: {
+              messaging_product: "whatsapp",
+              type: "template",
+              template: {
+                name: templateName,
+                language: { code: "en", policy: "deterministic" },
+                namespace: namespace,
+                to_and_components: [{
+                  to: [phoneWithoutPlus],
+                  components: {
+                    body_1: { type: "text", value: targetName },
+                    body_2: { type: "text", value: String(paidAmount) },
+                    body_3: { type: "text", value: statusText },
+                  },
+                }],
+              },
+            },
+          };
+
+          console.log(`📤 Sending Doctor Payment WhatsApp to: ${phoneWithoutPlus}`);
+          const waResponse = await axios.post(
+            "https://api.msg91.com/api/v5/whatsapp/whatsapp-outbound-message/bulk/",
+            msg91Payload,
+            { headers: { "Content-Type": "application/json", authkey: msg91AuthKey } }
+          );
+          console.log("✅ Doctor Payment WhatsApp sent:", waResponse.data);
+        } else {
+          console.log("⏭️ Referral doctor found but no phone — skipping WhatsApp");
+        }
+      } else {
+        console.log("⏭️ No referralDoctorId — skipping WhatsApp");
+      }
+    } catch (waError) {
+      console.error("❌ Doctor Payment WhatsApp Error (ignored):", waError.response?.data || waError.message);
+    }
+
     return res.status(200).json({ success: true, data: booking });
   } catch (err) {
     console.error("❌ Error updating doctor payment:", err);
     return res.status(500).json({ success: false, message: err.message });
   }
 });
+
 
 // ============================================================
 // PUT /appointment-slots/updatecustomerpayment/:id
@@ -3972,12 +4042,82 @@ router.put("/updatecustomerpayment/:id", async (req, res) => {
       customerPaymentUpdatedAt: booking.customerPaymentUpdatedAt,
     });
 
+    // ============================================================
+    // 📤 SEND WHATSAPP TO REFERRAL CUSTOMER ON PAYMENT UPDATE
+    // ============================================================
+    try {
+      if (booking.referralCustomerId) {
+        const referralCustomer = await ReferralContact.findById(booking.referralCustomerId);
+
+        if (referralCustomer && referralCustomer.customerPhone) {
+          const targetPhone = referralCustomer.customerPhone;
+          const targetName = referralCustomer.customerName || "Partner";
+
+          // Phone format
+          let formattedPhone = targetPhone;
+          if (!targetPhone.startsWith("+")) {
+            formattedPhone = targetPhone.length === 10 ? `+91${targetPhone}` : `+${targetPhone}`;
+          }
+          const phoneWithoutPlus = formattedPhone.replace("+", "");
+
+          // Variables
+          const paidAmount = booking.customerReferralPaidAmount || 0;
+          const statusText = booking.customerPaymentStatus === "Pending" ? "Due" : booking.customerPaymentStatus;
+
+          // MSG91 Config
+          const msg91AuthKey = "565249AxLd3LEpU17G6aae8ee2P1";
+          const integratedNumber = "919010480101";
+          const namespace = "05d629cc_9685_4f7f_b57e_b6cbe3793879";
+          const templateName = "referral_payment_confirmation";
+
+          const msg91Payload = {
+            integrated_number: integratedNumber,
+            content_type: "template",
+            payload: {
+              messaging_product: "whatsapp",
+              type: "template",
+              template: {
+                name: templateName,
+                language: { code: "en", policy: "deterministic" },
+                namespace: namespace,
+                to_and_components: [{
+                  to: [phoneWithoutPlus],
+                  components: {
+                    body_1: { type: "text", value: targetName },
+                    body_2: { type: "text", value: String(paidAmount) },
+                    body_3: { type: "text", value: statusText },
+                  },
+                }],
+              },
+            },
+          };
+
+          console.log(`📤 Sending Customer Payment WhatsApp to: ${phoneWithoutPlus}`);
+          const waResponse = await axios.post(
+            "https://api.msg91.com/api/v5/whatsapp/whatsapp-outbound-message/bulk/",
+            msg91Payload,
+            { headers: { "Content-Type": "application/json", authkey: msg91AuthKey } }
+          );
+          console.log("✅ Customer Payment WhatsApp sent:", waResponse.data);
+        } else {
+          console.log("⏭️ Referral customer found but no phone — skipping WhatsApp");
+        }
+      } else {
+        console.log("⏭️ No referralCustomerId — skipping WhatsApp");
+      }
+    } catch (waError) {
+      console.error("❌ Customer Payment WhatsApp Error (ignored):", waError.response?.data || waError.message);
+    }
+
     return res.status(200).json({ success: true, data: booking });
   } catch (err) {
     console.error("❌ Error updating customer payment:", err);
     return res.status(500).json({ success: false, message: err.message });
   }
 });
+
+
+
 router.put("/addmedicines/:id", async (req, res) => {
   try {
     const { id } = req.params;
@@ -4608,6 +4748,9 @@ router.put("/updatelabtotal/:id", async (req, res) => {
 // ✅ OFFER APPLIED SUPPORT
 // ✅ "Pending" replaced with "Due" everywhere
 // ============================================================
+
+
+
 router.post("/book", async (req, res) => {
   try {
     const {
@@ -5232,6 +5375,104 @@ router.post("/book", async (req, res) => {
       }
     } catch (waError) {
       console.error("❌ WhatsApp Error (ignored):", waError.response?.data || waError.message);
+    }
+
+        // ============================================================
+    // 📤 SEND WHATSAPP TO REFERRAL CUSTOMER (THANK YOU)
+    // ============================================================
+    try {
+      // ✅ referralCustomerId ya referralContactId me se jo mile, use karo
+      const refId = finalReferralCustomerId || finalReferralContactId;
+
+      if (refId && mongoose.Types.ObjectId.isValid(refId)) {
+        const referralContact = await ReferralContact.findById(refId);
+
+        if (referralContact && referralContact.customerPhone) {
+          const targetPhone = referralContact.customerPhone;
+          const targetName = referralContact.customerName || "Partner";
+
+          // Phone format
+          let formattedPhone = targetPhone;
+          if (!targetPhone.startsWith("+")) {
+            formattedPhone =
+              targetPhone.length === 10 ? `+91${targetPhone}` : `+${targetPhone}`;
+          }
+          const phoneWithoutPlus = formattedPhone.replace("+", "");
+
+          // Date format
+          const appointmentDateVal2 =
+            appointmentData.appointmentDate || finalDate;
+          const formattedDate2 = new Date(appointmentDateVal2).toLocaleDateString(
+            "en-GB",
+            { day: "2-digit", month: "long", year: "numeric" }
+          );
+
+          // ✅ NAYI authkey + integrated number (jo aapne diye)
+          const msg91AuthKeyRef = "565249AxLd3LEpU17G6aae8ee2P1";
+          const integratedNumberRef = "919010480101";
+          const namespaceRef = "05d629cc_9685_4f7f_b57e_b6cbe3793879";
+          const templateNameRef = "referral_thank_you";
+
+          const msg91ReferralPayload = {
+            integrated_number: integratedNumberRef,
+            content_type: "template",
+            payload: {
+              messaging_product: "whatsapp",
+              type: "template",
+              template: {
+                name: templateNameRef,
+                language: { code: "en", policy: "deterministic" },
+                namespace: namespaceRef,
+                to_and_components: [
+                  {
+                    to: [phoneWithoutPlus],
+                    components: {
+                      body_1: {
+                        type: "text",
+                        value: appointmentData.patientName || "Patient",
+                      },
+                      body_2: {
+                        type: "text",
+                        value: String(appointmentData.patientAge || "N/A"),
+                      },
+                      body_3: {
+                        type: "text",
+                        value: formattedDate2,
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          };
+
+          console.log(
+            `📤 Sending Referral Thank-You WhatsApp to: ${phoneWithoutPlus} (${targetName})`
+          );
+          const waRefResponse = await axios.post(
+            "https://api.msg91.com/api/v5/whatsapp/whatsapp-outbound-message/bulk/",
+            msg91ReferralPayload,
+            {
+              headers: {
+                "Content-Type": "application/json",
+                authkey: msg91AuthKeyRef,
+              },
+            }
+          );
+          console.log("✅ Referral Thank-You WhatsApp sent:", waRefResponse.data);
+        } else {
+          console.log(
+            "⏭️ Referral contact found but no customerPhone — skipping referral WhatsApp"
+          );
+        }
+      } else {
+        console.log("⏭️ No valid referral contact ID — skipping referral WhatsApp");
+      }
+    } catch (refWaError) {
+      console.error(
+        "❌ Referral WhatsApp Error (ignored):",
+        refWaError.response?.data || refWaError.message
+      );
     }
 
     return res.status(200).json({

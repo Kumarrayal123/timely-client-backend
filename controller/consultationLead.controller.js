@@ -350,33 +350,93 @@ exports.submitLead = async (req, res) => {
   }
 };
 
-// ═══════════════════════════════════════════════════════════════
-// GET /api/consultation-leads
-// Fetch all leads — admin only (add your auth middleware on the route)
-// ═══════════════════════════════════════════════════════════════
+
 exports.getAllLeads = async (req, res) => {
   try {
     const { status, page = 1, limit = 20 } = req.query;
+
+    const currentPage = Math.max(1, Number(page) || 1);
+    const pageLimit = Math.max(1, Number(limit) || 20);
+
     const filter = status ? { status } : {};
 
-    const [leads, total] = await Promise.all([
+    // Fetch leads, filtered total and all-time status counts
+    const [leads, total, statusCounts] = await Promise.all([
       ConsultationLead.find(filter)
         .sort({ createdAt: -1 })
-        .skip((page - 1) * limit)
-        .limit(Number(limit)),
+        .skip((currentPage - 1) * pageLimit)
+        .limit(pageLimit),
+
       ConsultationLead.countDocuments(filter),
+
+      ConsultationLead.aggregate([
+        {
+          $group: {
+            _id: "$status",
+            count: { $sum: 1 },
+          },
+        },
+      ]),
     ]);
 
-    return res.json({
+    // Convert aggregation result into counts object
+    const counts = {
+      totalLeads: 0,
+      new: 0,
+      contacted: 0,
+      converted: 0,
+      rejected: 0,
+    };
+
+    statusCounts.forEach((item) => {
+      counts.totalLeads += item.count;
+
+      switch (item._id) {
+        case "New":
+          counts.new = item.count;
+          break;
+
+        case "Contacted":
+          counts.contacted = item.count;
+          break;
+
+        case "Converted":
+          counts.converted = item.count;
+          break;
+
+        case "Rejected":
+          counts.rejected = item.count;
+          break;
+      }
+    });
+
+    return res.status(200).json({
       success: true,
+
+      counts: {
+        totalLeads: counts.totalLeads,
+        new: counts.new,
+        contacted: counts.contacted,
+        converted: counts.converted,
+        rejected: counts.rejected,
+      },
+
       total,
-      page: Number(page),
-      pages: Math.ceil(total / limit),
+      page: currentPage,
+      limit: pageLimit,
+      pages: Math.ceil(total / pageLimit),
+
       data: leads,
     });
+
   } catch (error) {
     console.error("❌ getAllLeads error:", error);
-    return res.status(500).json({ success: false, message: "Server error." });
+
+    return res.status(500).json({
+      success: false,
+      message: "Server error.",
+      error: error.message,
+    });
   }
 };
 
