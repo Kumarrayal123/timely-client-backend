@@ -2,20 +2,97 @@
 const ReferralContact = require('../models/ReferralContact');
 
 // ==================== GET ALL ====================
+// GET /getallreferralcontacts?type=customer&page=1&limit=10&search=&status=All&month=YYYY-MM&tzOffset=-330
+// all=true -> export ke liye (max 5000)
 const getAllReferralContacts = async (req, res) => {
   try {
-    const contacts = await ReferralContact.find().sort({ createdAt: -1 });
+    const {
+      type = 'customer', page = 1, limit = 10,
+      search = '', status = 'All', month = '', tzOffset = 0, all = 'false',
+    } = req.query;
+
+    if (!['customer', 'doctor'].includes(type)) {
+      return res.status(400).json({ success: false, message: 'Invalid type' });
+    }
+    if (status !== 'All' && !['active', 'inactive'].includes(status)) {
+      return res.status(400).json({ success: false, message: 'Invalid status' });
+    }
+
+    // ---- Filters ----
+    const query = { referralType: type };
+    if (status !== 'All') query.status = status;
+    let hasExtraFilter = false;
+
+    if (/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
+      const [y, m] = month.split('-').map(Number);
+      const off = (parseInt(tzOffset, 10) || 0) * 60000;
+      query.createdAt = {
+        $gte: new Date(Date.UTC(y, m - 1, 1) + off),
+        $lt: new Date(Date.UTC(y, m, 1) + off),
+      };
+      hasExtraFilter = true;
+    }
+
+    const q = String(search).trim();
+    if (q) {
+      const rx = new RegExp(q.slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      const fields = type === 'doctor'
+        ? ['doctorName', 'doctorPhone', 'doctorOrganization', 'doctorSpecialization']
+        : ['customerName', 'customerPhone', 'customerAddress', 'customerOrganization'];
+      query.$or = fields.map((f) => ({ [f]: rx }));
+      hasExtraFilter = true;
+    }
+
+    // ---- Pagination ----
+    const exportAll = all === 'true';
+    const pageNum = exportAll ? 1 : Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = exportAll ? 5000 : Math.min(100, Math.max(1, parseInt(limit, 10) || 10));
+
+    // ---- Data + stats (+ count sirf search/month ho tab) parallel ----
+    const [records, statsRows, countedTotal] = await Promise.all([
+      ReferralContact.find(query, { __v: 0 })
+        .sort({ createdAt: -1 })
+        .skip((pageNum - 1) * limitNum)
+        .limit(limitNum)
+        .lean(),
+      ReferralContact.aggregate([
+        { $match: { referralType: { $in: ['customer', 'doctor'] } } },
+        { $group: { _id: { t: '$referralType', s: '$status' }, n: { $sum: 1 } } },
+      ]),
+      hasExtraFilter ? ReferralContact.countDocuments(query) : null,
+    ]);
+
+    const byType = {
+      customer: { total: 0, active: 0, inactive: 0 },
+      doctor: { total: 0, active: 0, inactive: 0 },
+    };
+    for (const r of statsRows) {
+      const bucket = byType[r._id.t];
+      if (!bucket) continue;
+      bucket.total += r.n;
+      if (r._id.s === 'active') bucket.active += r.n;
+      else if (r._id.s === 'inactive') bucket.inactive += r.n;
+    }
+    const stats = byType[type];
+    const counts = { customer: byType.customer.total, doctor: byType.doctor.total };
+    const total = hasExtraFilter ? countedTotal : (status === 'All' ? stats.total : stats[status]);
+
     res.status(200).json({
       success: true,
-      data: contacts
+      data: records,
+      stats,   // { total, active, inactive } (selected type ke)
+      counts,  // { customer, doctor } (tab badges)
+      pagination: {
+        page: pageNum, limit: limitNum, total,
+        totalPages: Math.max(1, Math.ceil(total / limitNum)),
+        returned: records.length,
+      },
     });
   } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: error.message
-    });
+    res.status(500).json({ success: false, message: error.message });
   }
 };
+
 
 // ==================== GET BY ID ====================
 const getReferralContactById = async (req, res) => {
@@ -40,269 +117,239 @@ const getReferralContactById = async (req, res) => {
 };
 
 
+const QR_URL_PREFIX = '/uploads/paymentqr/';
+
+// ==================== HELPERS ====================
+const num = (v) => parseFloat(v) || 0;
+const unit = (v) => (v === '₹' ? '₹' : '%');
+
+// multipart me arrays string (JSON) banke aate hain
+const parseJson = (v, fallback = []) => {
+  if (Array.isArray(v)) return v;
+  if (typeof v === 'string' && v) {
+    try { const p = JSON.parse(v); return Array.isArray(p) ? p : fallback; } catch { return fallback; }
+  }
+  return fallback;
+};
+
+// Purani QR file disk se hatao (sirf apne folder ki)
+const removeQrFile = (p) => {
+  if (p && typeof p === 'string' && p.startsWith(QR_URL_PREFIX)) {
+    fs.unlink(path.join(__dirname, '..', p), () => {});
+  }
+};
+
+const DISCOUNT_DEFS = [
+  ['discountFees', 'discountFeesType', 'Fees Discount'],
+  ['discountLab', 'discountLabType', 'Lab Discount'],
+  ['discountPharmacy', 'discountPharmacyType', 'Pharmacy Discount'],
+];
+const DISCOUNT_OFFER_NAMES = DISCOUNT_DEFS.map((d) => d[2]);
+
+const cleanOffers = (arr) =>
+  (Array.isArray(arr) ? arr : [])
+    .filter((o) => o && o.offerName && o.offerAmount !== undefined)
+    .map((o) => ({
+      offerName: String(o.offerName).trim(),
+      offerAmount: Number(o.offerAmount) || 0,
+      offerUnit: o.offerUnit === '%' ? '%' : '₹',
+    }));
+
+const addDiscountOffers = (offers, body) => {
+  DISCOUNT_DEFS.forEach(([k, t, name]) => {
+    const v = num(body[k]);
+    if (v > 0) offers.push({ offerName: name, offerAmount: v, offerUnit: unit(body[t]) });
+  });
+  return offers;
+};
+
+const cleanServices = (arr) =>
+  (Array.isArray(arr) ? arr : [])
+    .filter((s) => s && s.name)
+    .map((s) => ({ name: String(s.name).trim(), price: Number(s.price) || 0 }));
+
+// ==================== WHATSAPP (background — response ko block nahi karta) ====================
+const sendWelcomeWhatsApp = async (contact) => {
+  const authKey = process.env.MSG91_AUTH_KEY;
+  if (!authKey) { console.log('⏭️ MSG91_AUTH_KEY not set — skipping WhatsApp'); return; }
+
+  const isDoctor = contact.referralType === 'doctor';
+  const targetPhone = isDoctor ? contact.doctorPhone : contact.customerPhone;
+  const targetName = (isDoctor ? contact.doctorName : contact.customerName) || (isDoctor ? 'Doctor' : 'Partner');
+  if (!targetPhone) { console.log('⏭️ No valid phone — skipping WhatsApp'); return; }
+
+  let formatted = String(targetPhone);
+  if (!formatted.startsWith('+')) formatted = formatted.length === 10 ? `+91${formatted}` : `+${formatted}`;
+  const phoneWithoutPlus = formatted.replace('+', '');
+
+  const payload = {
+    integrated_number: '919010480101',
+    content_type: 'template',
+    payload: {
+      messaging_product: 'whatsapp',
+      type: 'template',
+      template: {
+        name: 'referral_welcome_thank_you',
+        language: { code: 'en', policy: 'deterministic' },
+        namespace: '05d629cc_9685_4f7f_b57e_b6cbe3793879',
+        to_and_components: [{ to: [phoneWithoutPlus], components: { body_1: { type: 'text', value: targetName } } }],
+      },
+    },
+  };
+
+  console.log(`📤 Sending Referral Welcome WhatsApp to: ${phoneWithoutPlus} (${targetName})`);
+  const r = await axios.post('https://api.msg91.com/api/v5/whatsapp/whatsapp-outbound-message/bulk/', payload, {
+    headers: { 'Content-Type': 'application/json', authkey: authKey },
+  });
+  console.log('✅ Referral Welcome WhatsApp sent:', r.data);
+};
+
 // ==================== ADD ====================
 const addReferralContact = async (req, res) => {
   try {
-    const {
-      referralType,
-      customerName, customerPhone, customerAddress, customerOrganization,
-      doctorName, doctorOrganization, doctorPhone, doctorSpecialization, doctorAddress,
-      serviceCommission, serviceCommissionType,
-      pharmacyCommission, pharmacyCommissionType,
-      labCommission, labCommissionType,
-      feesCommission, feesCommissionType,
-      consultationFee, onboardDate, referralDate, referralNotes, status,
-      discountFees, discountFeesType, discountLab, discountLabType, discountPharmacy, discountPharmacyType,
-      services, offers,
-      paymentQrImage: paymentQrImageBody, // fallback agar frontend base64 bhejta hai
-    } = req.body;
+    const b = req.body;
+
+    const offers = addDiscountOffers(cleanOffers(parseJson(b.offers)), b);
+    const services = cleanServices(parseJson(b.services));
 
     const totalCommission =
-      (parseFloat(serviceCommission) || 0) + (parseFloat(pharmacyCommission) || 0) +
-      (parseFloat(labCommission) || 0) + (parseFloat(feesCommission) || 0);
+      num(b.serviceCommission) + num(b.pharmacyCommission) + num(b.labCommission) + num(b.feesCommission);
 
-    let normalizedOffers = [];
-    if (Array.isArray(offers)) {
-      normalizedOffers = offers
-        .filter((o) => o && o.offerName && o.offerAmount !== undefined)
-        .map((o) => ({
-          offerName: String(o.offerName).trim(),
-          offerAmount: Number(o.offerAmount) || 0,
-          offerUnit: o.offerUnit === '%' ? '%' : '₹',
-        }));
-    }
+    const finalOnboardDate = b.onboardDate || b.referralDate || '';
 
-    const df = parseFloat(discountFees) || 0;
-    if (df > 0) normalizedOffers.push({ offerName: 'Fees Discount', offerAmount: df, offerUnit: discountFeesType === '₹' ? '₹' : '%' });
-
-    const dl = parseFloat(discountLab) || 0;
-    if (dl > 0) normalizedOffers.push({ offerName: 'Lab Discount', offerAmount: dl, offerUnit: discountLabType === '₹' ? '₹' : '%' });
-
-    const dp = parseFloat(discountPharmacy) || 0;
-    if (dp > 0) normalizedOffers.push({ offerName: 'Pharmacy Discount', offerAmount: dp, offerUnit: discountPharmacyType === '₹' ? '₹' : '%' });
-
-    let normalizedServices = [];
-    if (Array.isArray(services)) {
-      normalizedServices = services.filter((s) => s && s.name).map((s) => ({
-        name: String(s.name).trim(), price: Number(s.price) || 0,
-      }));
-    }
-
-    const normalizedServiceType = serviceCommissionType === '₹' ? '₹' : '%';
-    const normalizedPharmacyType = pharmacyCommissionType === '₹' ? '₹' : '%';
-    const normalizedLabCommType = labCommissionType === '₹' ? '₹' : '%';
-    const normalizedFeesCommType = feesCommissionType === '₹' ? '₹' : '%';
-
-    const finalOnboardDate = onboardDate || referralDate || "";
-    const normalizedConsultationFee = parseFloat(consultationFee) || 0;
-
-    // ✅ Payment QR Image URL (Multer se aayi file ya frontend base64 fallback)
-    let paymentQrImageUrl = "";
-    if (req.file) {
-      // Multer ne file save kar di → URL banao
-      paymentQrImageUrl = `/uploads/paymentqr/${req.file.filename}`;
-    } else if (paymentQrImageBody) {
-      // Fallback: agar frontend base64 bhejta hai toh use as-is rakh lo
-      paymentQrImageUrl = paymentQrImageBody;
-    }
+    // Multer ne file save ki -> sirf chhota path DB me
+    const paymentQrImage = req.file ? `${QR_URL_PREFIX}${req.file.filename}` : '';
 
     const contact = new ReferralContact({
-      referralType,
-      customerName, customerPhone, customerAddress, customerOrganization: customerOrganization || "",
-      doctorName, doctorOrganization, doctorPhone, doctorSpecialization, doctorAddress: doctorAddress || "",
-      serviceCommission: parseFloat(serviceCommission) || 0,
-      serviceCommissionType: normalizedServiceType,
-      pharmacyCommission: parseFloat(pharmacyCommission) || 0,
-      pharmacyCommissionType: normalizedPharmacyType,
-      labCommission: parseFloat(labCommission) || 0,
-      labCommissionType: normalizedLabCommType,
-      feesCommission: parseFloat(feesCommission) || 0,
-      feesCommissionType: normalizedFeesCommType,
-      totalCommission,
-      consultationFee: normalizedConsultationFee,
-      services: normalizedServices,
-      onboardDate: finalOnboardDate,
-      referralDate: referralDate || finalOnboardDate,
-      referralNotes,
+      referralType: b.referralType,
+      customerName: b.customerName,
+      customerPhone: b.customerPhone,
+      customerAddress: b.customerAddress,
+      customerOrganization: b.customerOrganization || '',
+      doctorName: b.doctorName,
+      doctorOrganization: b.doctorOrganization,
+      doctorPhone: b.doctorPhone,
+      doctorSpecialization: b.doctorSpecialization,
+      doctorAddress: b.doctorAddress || '',
 
+      serviceCommission: num(b.serviceCommission),
+      serviceCommissionType: unit(b.serviceCommissionType),
+      pharmacyCommission: num(b.pharmacyCommission),
+      pharmacyCommissionType: unit(b.pharmacyCommissionType),
+      labCommission: num(b.labCommission),
+      labCommissionType: unit(b.labCommissionType),
+      feesCommission: num(b.feesCommission),
+      feesCommissionType: unit(b.feesCommissionType),
+      totalCommission,
+
+      consultationFee: num(b.consultationFee),
+      services,
+      onboardDate: finalOnboardDate,
+      referralDate: b.referralDate || finalOnboardDate,
+      referralNotes: b.referralNotes,
+
+      // discounts offers array me store hote hain
       discountFees: 0, discountFeesType: '%',
       discountLab: 0, discountLabType: '%',
       discountPharmacy: 0, discountPharmacyType: '%',
+      offers,
 
-      offers: normalizedOffers,
-
-      // ✅ Save URL
-      paymentQrImage: paymentQrImageUrl,
-
-      status
+      paymentQrImage,
+      status: b.status,
     });
 
-    await contact.save();
-
-    // ============================================================
-    // 📤 SEND WHATSAPP WELCOME MESSAGE (aapka existing code)
-    // ============================================================
     try {
-      let targetPhone = "";
-      let targetName = "";
-
-      if (referralType === 'customer') {
-        targetPhone = contact.customerPhone;
-        targetName = contact.customerName || "Partner";
-      } else if (referralType === 'doctor') {
-        targetPhone = contact.doctorPhone;
-        targetName = contact.doctorName || "Doctor";
-      }
-
-      if (targetPhone && targetName) {
-        let formattedPhone = targetPhone;
-        if (!targetPhone.startsWith("+")) {
-          if (targetPhone.length === 10) {
-            formattedPhone = `+91${targetPhone}`;
-          } else {
-            formattedPhone = `+${targetPhone}`;
-          }
-        }
-        const phoneWithoutPlus = formattedPhone.replace("+", "");
-
-        const msg91AuthKey = "565249AxLd3LEpU17G6aae8ee2P1";
-        const integratedNumber = "919010480101";
-        const namespace = "05d629cc_9685_4f7f_b57e_b6cbe3793879";
-        const templateName = "referral_welcome_thank_you";
-
-        const msg91Payload = {
-          integrated_number: integratedNumber,
-          content_type: "template",
-          payload: {
-            messaging_product: "whatsapp",
-            type: "template",
-            template: {
-              name: templateName,
-              language: { code: "en", policy: "deterministic" },
-              namespace: namespace,
-              to_and_components: [
-                {
-                  to: [phoneWithoutPlus],
-                  components: {
-                    body_1: { type: "text", value: targetName },
-                  },
-                },
-              ],
-            },
-          },
-        };
-
-        console.log(`📤 Sending Referral Welcome WhatsApp to: ${phoneWithoutPlus} (${targetName})`);
-        const waResponse = await axios.post(
-          "https://api.msg91.com/api/v5/whatsapp/whatsapp-outbound-message/bulk/",
-          msg91Payload,
-          { headers: { "Content-Type": "application/json", authkey: msg91AuthKey } }
-        );
-        console.log("✅ Referral Welcome WhatsApp sent:", waResponse.data);
-      } else {
-        console.log("⏭️ No valid phone/name for referral contact — skipping WhatsApp");
-      }
-    } catch (waError) {
-      console.error("❌ Referral Welcome WhatsApp Error (ignored):", waError.response?.data || waError.message);
+      await contact.save();
+    } catch (saveErr) {
+      if (req.file) removeQrFile(paymentQrImage); // save fail -> orphan file mat chhodo
+      throw saveErr;
     }
+
+    // WhatsApp background me — user ko wait nahi karna
+    sendWelcomeWhatsApp(contact).catch((e) =>
+      console.error('❌ Referral Welcome WhatsApp Error (ignored):', e.response?.data || e.message)
+    );
 
     res.status(201).json({ success: true, data: contact });
   } catch (error) {
-    console.error("addReferralContact error:", error);
+    console.error('addReferralContact error:', error);
     res.status(500).json({ success: false, message: error.message });
   }
 };
 
-// ==================== UPDATE ====================
 const updateReferralContact = async (req, res) => {
   try {
-    const { id } = req.params;
-    const updateData = { ...req.body };
-
-    const existing = await ReferralContact.findById(id);
-    if (!existing) {
+    const b = req.body;
+    const doc = await ReferralContact.findById(req.params.id);
+    if (!doc) {
+      if (req.file) removeQrFile(`${QR_URL_PREFIX}${req.file.filename}`);
       return res.status(404).json({ success: false, message: 'Referral contact not found' });
     }
 
-    // Legacy Migration
-    if (updateData.clinicCommission !== undefined && updateData.serviceCommission === undefined) {
-      updateData.serviceCommission = updateData.clinicCommission;
-      delete updateData.clinicCommission;
-    }
-    if (updateData.clinicCommissionType !== undefined && updateData.serviceCommissionType === undefined) {
-      updateData.serviceCommissionType = updateData.clinicCommissionType;
-      delete updateData.clinicCommissionType;
-    }
-    delete updateData.clinicCommission;
-    delete updateData.clinicCommissionType;
+    // ---- Text fields ----
+    [
+      'customerName', 'customerPhone', 'customerAddress', 'customerOrganization',
+      'doctorName', 'doctorOrganization', 'doctorPhone', 'doctorSpecialization', 'doctorAddress',
+      'onboardDate', 'referralDate', 'referralNotes',
+    ].forEach((k) => { if (b[k] !== undefined) doc[k] = String(b[k]); });
 
-    if (updateData.serviceCommission !== undefined || updateData.pharmacyCommission !== undefined || updateData.labCommission !== undefined || updateData.feesCommission !== undefined) {
-      const service  = parseFloat(updateData.serviceCommission !== undefined ? updateData.serviceCommission : existing.serviceCommission) || 0;
-      const pharmacy = parseFloat(updateData.pharmacyCommission !== undefined ? updateData.pharmacyCommission : existing.pharmacyCommission) || 0;
-      const lab      = parseFloat(updateData.labCommission !== undefined ? updateData.labCommission : existing.labCommission) || 0;
-      const fees     = parseFloat(updateData.feesCommission !== undefined ? updateData.feesCommission : existing.feesCommission) || 0;
-      updateData.totalCommission = service + pharmacy + lab + fees;
-    }
-
-    if (updateData.serviceCommission !== undefined) updateData.serviceCommission = parseFloat(updateData.serviceCommission) || 0;
-    if (updateData.pharmacyCommission !== undefined) updateData.pharmacyCommission = parseFloat(updateData.pharmacyCommission) || 0;
-    if (updateData.labCommission !== undefined) updateData.labCommission = parseFloat(updateData.labCommission) || 0;
-    if (updateData.feesCommission !== undefined) updateData.feesCommission = parseFloat(updateData.feesCommission) || 0;
-
-    if (updateData.serviceCommissionType !== undefined) updateData.serviceCommissionType = updateData.serviceCommissionType === '₹' ? '₹' : '%';
-    if (updateData.pharmacyCommissionType !== undefined) updateData.pharmacyCommissionType = updateData.pharmacyCommissionType === '₹' ? '₹' : '%';
-    if (updateData.labCommissionType !== undefined) updateData.labCommissionType = updateData.labCommissionType === '₹' ? '₹' : '%';
-    if (updateData.feesCommissionType !== undefined) updateData.feesCommissionType = updateData.feesCommissionType === '₹' ? '₹' : '%';
-
-    if (updateData.consultationFee !== undefined) updateData.consultationFee = parseFloat(updateData.consultationFee) || 0;
-
-    if (updateData.services !== undefined) {
-      if (Array.isArray(updateData.services)) {
-        updateData.services = updateData.services.filter((s) => s && s.name).map((s) => ({
-            name: String(s.name).trim(), price: Number(s.price) || 0,
-        }));
-      } else {
-        updateData.services = [];
+    if (b.status !== undefined) {
+      if (!['active', 'inactive'].includes(b.status)) {
+        return res.status(400).json({ success: false, message: 'Invalid status' });
       }
+      doc.status = b.status;
     }
 
-    if (updateData.onboardDate !== undefined && updateData.referralDate === undefined) updateData.referralDate = updateData.onboardDate;
-    if (updateData.referralDate !== undefined && updateData.onboardDate === undefined) updateData.onboardDate = updateData.referralDate;
-
-    // ✅ Handle Offers Array & Discounts Merger
-    let customOffers = [];
-    if (updateData.offers && Array.isArray(updateData.offers)) {
-       customOffers = updateData.offers.filter(o => !['Fees Discount', 'Lab Discount', 'Pharmacy Discount'].includes(o.offerName));
-    } else {
-       customOffers = existing.offers ? existing.offers.filter(o => !['Fees Discount', 'Lab Discount', 'Pharmacy Discount'].includes(o.offerName)) : [];
+    // ---- Commissions ----
+    const COMM = ['serviceCommission', 'pharmacyCommission', 'labCommission', 'feesCommission'];
+    let commissionTouched = false;
+    COMM.forEach((k) => {
+      if (b[k] !== undefined) { doc[k] = num(b[k]); commissionTouched = true; }
+      if (b[`${k}Type`] !== undefined) doc[`${k}Type`] = unit(b[`${k}Type`]);
+    });
+    if (commissionTouched) {
+      doc.totalCommission = COMM.reduce((sum, k) => sum + (doc[k] || 0), 0);
     }
 
-    const df = parseFloat(updateData.discountFees !== undefined ? updateData.discountFees : existing.discountFees) || 0;
-    const dft = updateData.discountFeesType !== undefined ? updateData.discountFeesType : existing.discountFeesType;
-    if (df > 0) customOffers.push({ offerName: 'Fees Discount', offerAmount: df, offerUnit: dft === '₹' ? '₹' : '%' });
+    if (b.consultationFee !== undefined) doc.consultationFee = num(b.consultationFee);
+    if (b.services !== undefined) doc.services = cleanServices(parseJson(b.services));
 
-    const dl = parseFloat(updateData.discountLab !== undefined ? updateData.discountLab : existing.discountLab) || 0;
-    const dlt = updateData.discountLabType !== undefined ? updateData.discountLabType : existing.discountLabType;
-    if (dl > 0) customOffers.push({ offerName: 'Lab Discount', offerAmount: dl, offerUnit: dlt === '₹' ? '₹' : '%' });
+    // ---- Offers / Discounts ----
+    const discountTouched = DISCOUNT_DEFS.some(([k, t]) => b[k] !== undefined || b[t] !== undefined);
+    if (discountTouched) {
+      const base = b.offers !== undefined ? parseJson(b.offers) : doc.offers.map((o) => o.toObject ? o.toObject() : o);
+      const keep = cleanOffers(base).filter((o) => !DISCOUNT_OFFER_NAMES.includes(o.offerName));
+      doc.offers = addDiscountOffers(keep, b);
+      doc.discountFees = 0; doc.discountFeesType = '%';
+      doc.discountLab = 0; doc.discountLabType = '%';
+      doc.discountPharmacy = 0; doc.discountPharmacyType = '%';
+    } else if (b.offers !== undefined) {
+      doc.offers = cleanOffers(parseJson(b.offers));
+    }
 
-    const dp = parseFloat(updateData.discountPharmacy !== undefined ? updateData.discountPharmacy : existing.discountPharmacy) || 0;
-    const dpt = updateData.discountPharmacyType !== undefined ? updateData.discountPharmacyType : existing.discountPharmacyType;
-    if (dp > 0) customOffers.push({ offerName: 'Pharmacy Discount', offerAmount: dp, offerUnit: dpt === '₹' ? '₹' : '%' });
+    // ---- Payment QR (file) ----
+    const oldQr = doc.paymentQrImage;
+    let qrChanged = false;
+    if (req.file) {
+      doc.paymentQrImage = `${QR_URL_PREFIX}${req.file.filename}`;
+      qrChanged = true;
+    } else if (b.removePaymentQr === 'true') {
+      doc.paymentQrImage = '';
+      qrChanged = true;
+    }
+    // NOTE: body ka paymentQrImage text kabhi use nahi hota (base64 DB me nahi jaana)
 
-    updateData.offers = customOffers;
-    
-    // ✅ Clear individual discount fields
-    updateData.discountFees = 0;
-    updateData.discountFeesType = '%';
-    updateData.discountLab = 0;
-    updateData.discountLabType = '%';
-    updateData.discountPharmacy = 0;
-    updateData.discountPharmacyType = '%';
+    try {
+      await doc.save();
+    } catch (saveErr) {
+      if (req.file) removeQrFile(`${QR_URL_PREFIX}${req.file.filename}`);
+      throw saveErr;
+    }
+    if (qrChanged) removeQrFile(oldQr); // save ke baad hi purani file hatao
 
-    const contact = await ReferralContact.findByIdAndUpdate(id, updateData, { new: true, runValidators: true });
-    res.status(200).json({ success: true, data: contact });
+    res.status(200).json({ success: true, data: doc });
   } catch (error) {
-    console.error("updateReferralContact error:", error);
+    console.error('updateReferralContact error:', error);
     res.status(500).json({ success: false, message: error.message });
   }
 };

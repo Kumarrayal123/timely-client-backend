@@ -19,7 +19,7 @@ router.get('/getallreferralcontacts', getAllReferralContacts);
 router.post('/addreferralcontact', upload.single('paymentQrImage'), addReferralContact);
 
 // PUT update referral contact
-router.put('/updatereferralcontact/:id', updateReferralContact);
+router.put('/updatereferralcontact/:id', upload.single('paymentQrImage'), updateReferralContact);
 
 // DELETE referral contact
 router.delete('/deletereferralcontact/:id', deleteReferralContact);

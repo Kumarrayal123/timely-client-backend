@@ -3365,63 +3365,163 @@ exports.getAllAttendance = async (req, res) => {
     });
   }
 };
-
-// ---------------- Today's Attendance (with Filters) ----------------
-// ✅ Get Today's Attendance (Supports fromDate, toDate, month)
+// ---------------- Today's Attendance (Optimized + Stats) ----------------
 exports.getTodayAttendance = async (req, res) => {
+  const startTime = process.hrtime.bigint();
+
   try {
-    const { fromDate, toDate, month } = req.query;
+    const {
+      fromDate,
+      toDate,
+      month,
+      page = 1,
+      limit = 100,
+      withTotal = "false",
+      withStats = "true", // ✅ stats default ON
+      cursor,
+    } = req.query;
 
-    let query = {};
+    let startDate, endDate;
 
-    // 1. If Month is selected
+    // ---------- UTC-safe date parser ----------
+    const parseDate = (date) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
+      const [year, month, day] = date.split("-").map(Number);
+      const parsed = new Date(Date.UTC(year, month - 1, day));
+      if (
+        parsed.getUTCFullYear() !== year ||
+        parsed.getUTCMonth() !== month - 1 ||
+        parsed.getUTCDate() !== day
+      ) return null;
+      return parsed;
+    };
+
+    // ---------- Date range logic ----------
     if (month) {
-      const [year, monthNum] = month.split('-');
-      const startOfMonth = new Date(year, parseInt(monthNum) - 1, 1);
-      const endOfMonth = new Date(year, parseInt(monthNum), 0, 23, 59, 59, 999);
-      
-      query.checkInTime = { $gte: startOfMonth, $lte: endOfMonth };
-    } 
-    // 2. If Date Range is selected
-    else if (fromDate || toDate) {
-      query.checkInTime = {};
-      
+      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
+        return res.status(400).json({ message: "Invalid month format. Use YYYY-MM" });
+      }
+      const [year, monthNum] = month.split("-").map(Number);
+      startDate = new Date(Date.UTC(year, monthNum - 1, 1));
+      endDate = new Date(Date.UTC(year, monthNum, 1));
+    } else if (fromDate || toDate) {
       if (fromDate) {
-        const start = new Date(fromDate);
-        start.setHours(0, 0, 0, 0);
-        query.checkInTime.$gte = start;
-      }
-      
+        startDate = parseDate(fromDate);
+        if (!startDate) return res.status(400).json({ message: "Invalid fromDate. Use YYYY-MM-DD" });
+      } else startDate = new Date(0);
+
       if (toDate) {
-        const end = new Date(toDate);
-        end.setHours(23, 59, 59, 999);
-        query.checkInTime.$lte = end;
+        const parsedEndDate = parseDate(toDate);
+        if (!parsedEndDate) return res.status(400).json({ message: "Invalid toDate. Use YYYY-MM-DD" });
+        endDate = new Date(parsedEndDate);
+        endDate.setUTCDate(endDate.getUTCDate() + 1);
+      } else endDate = new Date();
+
+      if (startDate >= endDate) {
+        return res.status(400).json({ message: "fromDate must be before or equal to toDate" });
       }
-    } 
-    // 3. Default to Today (If no filter is passed)
-    else {
-      const todayStart = new Date();
-      todayStart.setHours(0, 0, 0, 0);
-
-      const todayEnd = new Date();
-      todayEnd.setHours(23, 59, 59, 999);
-
-      query.checkInTime = { $gte: todayStart, $lte: todayEnd };
+    } else {
+      const now = new Date();
+      startDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+      endDate = new Date(startDate);
+      endDate.setUTCDate(endDate.getUTCDate() + 1);
     }
 
-    const records = await Attendance.find(query).sort({ checkInTime: -1 });
+    const query = { checkInTime: { $gte: startDate, $lt: endDate } };
 
-    res.status(200).json({
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(500, Math.max(1, parseInt(limit, 10) || 100));
+    const skip = (pageNum - 1) * limitNum;
+
+    const queryStart = process.hrtime.bigint();
+
+    // ---------- Stats aggregate (fast, index-backed) ----------
+    // ✅ Checked-in + Onsite + Remote counts ek hi aggregation me
+    let statsPromise = Promise.resolve(null);
+    if (withStats === "true") {
+      statsPromise = Attendance.aggregate([
+        { $match: query },
+        {
+          $group: {
+            _id: null,
+            total: { $sum: 1 },
+            active: {
+              $sum: { $cond: [{ $eq: [{ $toLower: "$status" }, "checked-in"] }, 1, 0] },
+            },
+            onsite: {
+              $sum: { $cond: [{ $eq: ["$onsite", true] }, 1, 0] },
+            },
+            remote: {
+              $sum: { $cond: [{ $eq: ["$onsite", false] }, 1, 0] },
+            },
+          },
+        },
+        { $project: { _id: 0 } },
+      ]).exec();
+    }
+
+    // ---------- Data query ----------
+    let findQuery = Attendance.find(query)
+      .sort({ checkInTime: -1, _id: -1 })
+      .lean({ virtuals: false });
+
+    if (cursor) findQuery = findQuery.where("_id").lt(cursor);
+    else findQuery = findQuery.skip(skip);
+
+    findQuery = findQuery.limit(limitNum);
+
+    const needsTotal = withTotal === "true";
+
+    // ✅ Parallel: data + stats + (optional) total
+    const promises = [findQuery.exec(), statsPromise];
+    if (needsTotal) promises.push(Attendance.countDocuments(query));
+
+    const results = await Promise.all(promises);
+
+    const records = results[0];
+    const statsArr = results[1];
+    const total = needsTotal ? results[2] : undefined;
+
+    // Stats normalize
+    const stats = {
+      total: statsArr?.[0]?.total || 0,
+      active: statsArr?.[0]?.active || 0,
+      onsite: statsArr?.[0]?.onsite || 0,
+      remote: statsArr?.[0]?.remote || 0,
+    };
+
+    const queryEnd = process.hrtime.bigint();
+    const queryTime = Number(queryEnd - queryStart) / 1e6;
+    const totalTime = Number(process.hrtime.bigint() - startTime) / 1e6;
+
+    console.log("\n========== ATTENDANCE PERFORMANCE ==========");
+    console.log("Range:", startDate.toISOString(), "→", endDate.toISOString());
+    console.log("Page:", pageNum, "| Limit:", limitNum, "| Total:", total ?? "skipped");
+    console.log("Returned:", records.length, "| Cursor:", cursor || "none");
+    console.log("Stats:", stats);
+    console.log("MongoDB Query:", queryTime.toFixed(2), "ms");
+    console.log("Total Controller:", totalTime.toFixed(2), "ms");
+    console.log("============================================\n");
+
+    const response = {
       message: "Attendance fetched successfully",
+      stats, // ✅ Stats cards ke liye
+      pagination: {
+        page: pageNum,
+        limit: limitNum,
+        returned: records.length,
+        nextCursor: records.length === limitNum ? records[records.length - 1]._id : null,
+        ...(needsTotal && { total, totalPages: Math.ceil(total / limitNum) }),
+      },
       records,
-    });
+    };
+
+    return res.status(200).json(response);
   } catch (err) {
     console.error("Get Attendance Error:", err);
-    res.status(500).json({ message: "Failed to fetch attendance", error: err.message });
+    return res.status(500).json({ message: "Failed to fetch attendance", error: err.message });
   }
 };
-
-
  exports.getAbsentToday = async (req, res) => {
   try {
     const { fromDate, toDate, month } = req.query;

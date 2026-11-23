@@ -165,7 +165,6 @@
 // module.exports = mongoose.model("Attendance", attendanceSchema);
 
 
-
 const mongoose = require("mongoose");
 
 const attendanceSchema = new mongoose.Schema(
@@ -173,61 +172,23 @@ const attendanceSchema = new mongoose.Schema(
     // =========================
     // EMPLOYEE DETAILS
     // =========================
-
-    employeeId: {
-      type: String,
-    },
-
-    name: {
-      type: String,
-    },
-
-    employeeEmail: {
-      type: String,
-    },
+    employeeId: { type: String },
+    name: { type: String },
+    employeeEmail: { type: String },
 
     // =========================
     // ATTENDANCE
     // =========================
+    checkInTime: { type: Date },
+    checkOutTime: { type: Date },
 
-    checkInTime: {
-      type: Date,
-    },
+    hours: { type: Number, default: 0 },
+    dayType: { type: String, default: null },
+    region: { type: String, default: null },
 
-    checkOutTime: {
-      type: Date,
-    },
+    ipAddress: { type: String, default: "" },
+    ipValid: { type: Boolean, default: false },
 
-    // ✅ NEW: hours field (frontend/backend se aata hai)
-    hours: {
-      type: Number,
-      default: 0,
-    },
-
-    // ✅ NEW: dayType field (calculateShiftDayType se aata hai)
-    dayType: {
-      type: String,
-      default: null,
-    },
-
-    // ✅ NEW: region field (admin updates se aata hai)
-    region: {
-      type: String,
-      default: null,
-    },
-
-    // ✅ NEW: IP validation (check-in QR se)
-    ipAddress: {
-      type: String,
-      default: "",
-    },
-
-    ipValid: {
-      type: Boolean,
-      default: false,
-    },
-
-    // models/Attendance.js ke schema mein add karein
     checkoutReminders: [
       {
         sentAt: { type: Date, default: Date.now },
@@ -240,181 +201,83 @@ const attendanceSchema = new mongoose.Schema(
 
     status: {
       type: String,
-      enum: [
-        "checked-in",
-        "checked-out",
-        "on-break",
-        "comp-off"
-      ],
+      enum: ["checked-in", "checked-out", "on-break", "comp-off"],
       default: "checked-in",
     },
 
     // =========================
     // BREAK MANAGEMENT
     // =========================
-
     breaks: [
       {
-        breakIn: {
-          type: Date,
-        },
-
-        breakOut: {
-          type: Date,
-        },
-
-        breakMinutes: {
-          type: Number,
-          default: 0,
-        },
-
-        reason: {
-          type: String,
-          default: "Break",
-        },
+        breakIn: { type: Date },
+        breakOut: { type: Date },
+        breakMinutes: { type: Number, default: 0 },
+        reason: { type: String, default: "Break" },
       },
     ],
-
-    // Total break minutes
-    totalBreakMinutes: {
-      type: Number,
-      default: 0,
-    },
+    totalBreakMinutes: { type: Number, default: 0 },
 
     // =========================
     // HOURS CALCULATION
     // =========================
-
-    // Presence Hours
-    totalHours: {
-      type: Number,
-      default: 0,
-    },
-
-    // Actual Working Hours
-    workingHours: {
-      type: Number,
-      default: 0,
-    },
-
-    // Assigned Shift Hours
-    assignedShiftHours: {
-      type: Number,
-      default: 9,
-    },
-
-    // OT Hours
-    otHours: {
-      type: Number,
-      default: 0,
-    },
+    totalHours: { type: Number, default: 0 },
+    workingHours: { type: Number, default: 0 },
+    assignedShiftHours: { type: Number, default: 9 },
+    otHours: { type: Number, default: 0 },
 
     // =========================
     // OT CALCULATION
     // =========================
-
-    basicSalary: {
-      type: Number,
-      default: 0,
-    },
-
-    workingDays: {
-      type: Number,
-      default: 26,
-    },
-
-    otMultiplier: {
-      type: Number,
-      default: 2,
-    },
-
-    hourlyRate: {
-      type: Number,
-      default: 0,
-    },
-
-    otRate: {
-      type: Number,
-      default: 0,
-    },
-
-    otAmount: {
-      type: Number,
-      default: 0,
-    },
+    basicSalary: { type: Number, default: 0 },
+    workingDays: { type: Number, default: 26 },
+    otMultiplier: { type: Number, default: 2 },
+    hourlyRate: { type: Number, default: 0 },
+    otRate: { type: Number, default: 0 },
+    otAmount: { type: Number, default: 0 },
 
     // =========================
     // LOCATION
     // =========================
-
-    latitude: {
-      type: Number,
-    },
-
-    longitude: {
-      type: Number,
-    },
-
-    distance: {
-      type: Number,
-      default: 0,
-    },
-
-    onsite: {
-      type: Boolean,
-      default: false,
-    },
-
-    officeName: {
-      type: String,
-    },
+    latitude: { type: Number },
+    longitude: { type: Number },
+    distance: { type: Number, default: 0 },
+    onsite: { type: Boolean, default: false },
+    officeName: { type: String },
 
     // =========================
-    // IMAGES (CUSTOM PATH)
+    // IMAGES
     // =========================
-
-    checkInImage: {
-      type: String,
-      default: null,
-    },
-
-    checkOutImage: {
-      type: String,
-      default: null,
-    },
+    checkInImage: { type: String, default: null },
+    checkOutImage: { type: String, default: null },
 
     // =========================
     // EXTRA
     // =========================
-
-    reason: {
-      type: String,
-    },
-
-    comment: {
-      type: String,
-      default: "",
-    },
-
-    updatedAt: {
-      type: Date,
-      default: Date.now,
-    },
+    reason: { type: String },
+    comment: { type: String, default: "" },
+    updatedAt: { type: Date, default: Date.now },
   },
-
   { timestamps: true }
 );
 
 // ============================================================
-// ✅ PERFORMANCE INDEXES — Server-side pagination ke liye zaroori
-// Bina inke skip/limit bade data pe bahut slow hoga
+// ✅ PERFORMANCE INDEXES
 // ============================================================
-attendanceSchema.index({ employeeId: 1, checkInTime: -1 }); // main list query
-attendanceSchema.index({ checkInTime: -1 });                // date filter + sort
-attendanceSchema.index({ status: 1 });                      // active checked-in count
-attendanceSchema.index({ onsite: 1 });                      // onsite count
+// Date filter + sort (default "today" aur fromDate/toDate/month sab ke liye)
+attendanceSchema.index({ checkInTime: -1 });
 
-module.exports = mongoose.model(
-  "Attendance",
-  attendanceSchema
-);
+// Main list query — employee-wise sorted by latest checkIn
+attendanceSchema.index({ employeeId: 1, checkInTime: -1 });
+
+// Active checked-in count / dashboard queries
+attendanceSchema.index({ status: 1, checkInTime: -1 });
+
+// Onsite count
+attendanceSchema.index({ onsite: 1, checkInTime: -1 });
+
+// ✅ NEW: compound index for common filter combo (status + onsite + date)
+// Agar dashboard me "checked-in + onsite + aaj" wali query chalti hai
+attendanceSchema.index({ status: 1, onsite: 1, checkInTime: -1 });
+
+module.exports = mongoose.model("Attendance", attendanceSchema);

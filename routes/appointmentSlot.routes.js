@@ -3336,46 +3336,40 @@ router.put("/:bookingId/update-partner-payment", async (req, res) => {
 
 
 
-
 router.get("/getallreferralbookings", async (req, res) => {
-  console.log("🔴🔴🔴 NEW CODE RUNNING v4 —", new Date().toISOString());
-  console.log("🔴 Query params:", req.query);
-
+  console.log("🟢 FAST CODE v5 —", new Date().toISOString());
   try {
-    // ═══════════════════════════════════════════════════════════
-    // 1️⃣ BUILD MONGO QUERY
-    // ═══════════════════════════════════════════════════════════
-    const mongoQuery = {
-      $or: [
-        { referralContactId: { $exists: true, $ne: null } },
-        { referralDoctorId: { $exists: true, $ne: null } },
-        { referralCustomerId: { $exists: true, $ne: null } },
-      ],
-    };
-
     const {
       apptFrom, apptTo, regFrom, regTo, month, doctor,
       paymentType, paymentStatus, bookingType, search,
       timeFilter, revenueCategory,
     } = req.query;
 
-    // ✅ TIME FILTER
+    // ═══════════════════════════════════════════════════════
+    // 1️⃣ BUILD MATCH
+    // ═══════════════════════════════════════════════════════
+    const match = {
+      $or: [
+        { referralContactId: { $ne: null } },
+        { referralDoctorId: { $ne: null } },
+        { referralCustomerId: { $ne: null } },
+      ],
+    };
+
+    // Time filter
     if (timeFilter && timeFilter !== "All" && !apptFrom && !apptTo && !month) {
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
+      const today = new Date(); today.setHours(0, 0, 0, 0);
       const pad = (n) => String(n).padStart(2, "0");
       const fmt = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-      let from = null, to = null;
-
+      let from, to;
       if (timeFilter === "today") { from = fmt(today); to = from; }
       else if (timeFilter === "yesterday") {
         const y = new Date(today); y.setDate(y.getDate() - 1);
         from = fmt(y); to = from;
       } else if (timeFilter === "thisWeek") {
-        const dow = today.getDay();
-        const diff = dow === 0 ? 6 : dow - 1;
-        const monday = new Date(today); monday.setDate(monday.getDate() - diff);
-        from = fmt(monday); to = fmt(today);
+        const dow = today.getDay(); const diff = dow === 0 ? 6 : dow - 1;
+        const mon = new Date(today); mon.setDate(mon.getDate() - diff);
+        from = fmt(mon); to = fmt(today);
       } else if (timeFilter === "thisMonth") {
         from = fmt(new Date(today.getFullYear(), today.getMonth(), 1));
         to = fmt(new Date(today.getFullYear(), today.getMonth() + 1, 0));
@@ -3386,67 +3380,122 @@ router.get("/getallreferralbookings", async (req, res) => {
         from = fmt(new Date(today.getFullYear(), 0, 1));
         to = fmt(new Date(today.getFullYear(), 11, 31));
       }
-      if (from && to) mongoQuery.appointmentDate = { $gte: from, $lte: to };
+      if (from && to) match.appointmentDate = { $gte: from, $lte: to };
     }
 
     if (apptFrom || apptTo) {
-      const dateFilter = {};
-      if (apptFrom) dateFilter.$gte = apptFrom;
-      if (apptTo) dateFilter.$lte = apptTo;
-      mongoQuery.appointmentDate = dateFilter;
+      match.appointmentDate = {};
+      if (apptFrom) match.appointmentDate.$gte = apptFrom;
+      if (apptTo) match.appointmentDate.$lte = apptTo;
     }
 
     if (regFrom || regTo) {
-      const regFilter = {};
-      if (regFrom) {
-        const from = new Date(regFrom); from.setHours(0, 0, 0, 0);
-        regFilter.$gte = from;
-      }
-      if (regTo) {
-        const to = new Date(regTo); to.setHours(23, 59, 59, 999);
-        regFilter.$lte = to;
-      }
-      mongoQuery.createdAt = regFilter;
+      match.createdAt = {};
+      if (regFrom) { const f = new Date(regFrom); f.setHours(0, 0, 0, 0); match.createdAt.$gte = f; }
+      if (regTo) { const t = new Date(regTo); t.setHours(23, 59, 59, 999); match.createdAt.$lte = t; }
     }
 
     if (month && !apptFrom && !apptTo && (!timeFilter || timeFilter === "All")) {
-      mongoQuery.appointmentDate = new RegExp(`^${month}`);
+      match.appointmentDate = new RegExp(`^${month}`);
     }
-    if (doctor && doctor !== "All") mongoQuery["slotDetails.doctorName"] = doctor;
-    if (paymentType && paymentType !== "All") mongoQuery.paymentType = paymentType.toLowerCase();
-    if (paymentStatus && paymentStatus !== "All") mongoQuery.paymentStatus = paymentStatus;
+    if (doctor && doctor !== "All") match["slotDetails.doctorName"] = doctor;
+    if (paymentType && paymentType !== "All") match.paymentType = paymentType.toLowerCase();
+    if (paymentStatus && paymentStatus !== "All") match.paymentStatus = paymentStatus;
     if (bookingType && bookingType !== "All") {
-      if (bookingType === "Walk-In") mongoQuery.isOP = true;
-      else if (bookingType === "Online") mongoQuery.isOP = { $ne: true };
+      if (bookingType === "Walk-In") match.isOP = true;
+      else if (bookingType === "Online") match.isOP = { $ne: true };
     }
     if (search && search.trim()) {
       const rx = new RegExp(search.trim(), "i");
-      mongoQuery.$and = [
-        { $or: mongoQuery.$or },
+      match.$and = [
+        { $or: match.$or },
         {
           $or: [
             { patientName: rx }, { patientPhone: rx }, { purpose: rx },
             { referredByDoctor: rx }, { referredByCustomer: rx }, { referredBy: rx },
-          ]
+          ],
         },
       ];
-      delete mongoQuery.$or;
+      delete match.$or;
     }
 
-    // ═══════════════════════════════════════════════════════════
-    // 2️⃣ FETCH
-    // ═══════════════════════════════════════════════════════════
-    const bookings = await Appointment.find(mongoQuery)
-      .populate("referralContactId")
-      .populate("referralDoctorId")
-      .populate("referralCustomerId")
-      .sort({ createdAt: -1, bookedAt: -1 });
+    // ═══════════════════════════════════════════════════════
+    // 2️⃣ FETCH — LEAN, NO POPULATE, SELECT ONLY NEEDED
+    // ═══════════════════════════════════════════════════════
+    // ✅ Referral contacts separately fetch karenge (sirf jo IDs chahiye) — 1 query
+    // ✅ Booking pe populate nahi — N+1 khatam
+    // ✅ .lean() + .select() → 3-5x faster
 
-    console.log(`🔴 Fetched ${bookings.length} bookings from DB`);
+    const bookings = await Appointment.find(match)
+      .select({
+        _id: 1, customPID: 1, bookingType: 1, slotId: 1, patientId: 1,
+        patientName: 1, patientAge: 1, patientGender: 1, patientPhone: 1,
+        patientAddress: 1, patientTitle: 1, patientDob: 1,
+        dayOfWeek: 1, date: 1, startTime: 1, endTime: 1,
+        doctorId: 1, doctorName: 1, doctorSpecialization: 1,
+        purpose: 1, symptoms: 1, appointmentType: 1,
+        paymentType: 1, paymentStatus: 1, partialAmount: 1,
+        doctorPaymentStatus: 1, doctorPaymentUpdatedAt: 1, doctorReferralPaidAmount: 1,
+        customerPaymentStatus: 1, customerPaymentUpdatedAt: 1, customerReferralPaidAmount: 1,
+        partnerPaymentStatus: 1, partnerPaymentUpdatedAt: 1,
+        subtotal: 1, commissionAmount: 1, discount: 1,
+        finalPayable: 1, finalPayableAmount: 1, totalAmount: 1, grandTotal: 1,
+        amountPaid: 1, balanceAmount: 1,
+        serviceAmount: 1, labAmount: 1, pharmacyAmount: 1, feesAmount: 1,
+        medicineTotal: 1, labTotal: 1,
+        servicePayable: 1, labPayable: 1, pharmacyPayable: 1, feesPayable: 1,
+        partnerPayable: 1,
+        serviceCommissionPct: 1, pharmacyCommissionPct: 1,
+        labCommissionPct: 1, feesCommissionPct: 1, clinicCommissionPct: 1,
+        serviceCommissionType: 1, pharmacyCommissionType: 1,
+        labCommissionType: 1, feesCommissionType: 1,
+        status: 1,
+        services: 1, serviceItems: 1,
+        createdAt: 1, bookedAt: 1, appointmentDate: 1, isOP: 1,
+        referredBy: 1, referralContactId: 1, referredByCustomer: 1, referredByDoctor: 1,
+        referralCustomerId: 1, referralDoctorId: 1,
+        referralCommission: 1, referralCommissionType: 1,
+        slotDetails: 1,
+      })
+      .lean()
+      .sort({ createdAt: -1 })
+      .maxTimeMS(5000)
+      .exec();
 
-    // ═══════════════════════════════════════════════════════════
-    // 3️⃣ HELPERS
-    // ═══════════════════════════════════════════════════════════
+    // ═══════════════════════════════════════════════════════
+    // 3️⃣ FETCH REFERRAL CONTACTS IN ONE QUERY (no N+1)
+    // ═══════════════════════════════════════════════════════
+    const refIds = new Set();
+    bookings.forEach((b) => {
+      if (b.referralCustomerId) refIds.add(String(b.referralCustomerId));
+      if (b.referralDoctorId) refIds.add(String(b.referralDoctorId));
+      if (b.referralContactId) refIds.add(String(b.referralContactId));
+    });
+
+    let referralMap = new Map();
+    if (refIds.size > 0) {
+      // ✅ .select() excludes paymentQrImage (heavy base64) — main payload killer
+      const refContacts = await ReferralContact.find(
+        { _id: { $in: Array.from(refIds) } },
+        {
+          _id: 1, referralType: 1,
+          doctorName: 1, doctorOrganization: 1, doctorPhone: 1, doctorSpecialization: 1,
+          customerName: 1, customerPhone: 1, customerAddress: 1,
+          serviceCommission: 1, serviceCommissionType: 1,
+          clinicCommission: 1, clinicCommissionType: 1,
+          pharmacyCommission: 1, pharmacyCommissionType: 1,
+          labCommission: 1, labCommissionType: 1,
+          feesCommission: 1, feesCommissionType: 1,
+          totalCommission: 1,
+        }
+      ).lean().maxTimeMS(3000).exec();
+
+      refContacts.forEach((r) => referralMap.set(String(r._id), r));
+    }
+
+    // ═══════════════════════════════════════════════════════
+    // 4️⃣ HELPERS (unchanged)
+    // ═══════════════════════════════════════════════════════
     const classifyService = (svc) => {
       if (!svc) return "service";
       const cat = (svc.category || svc.serviceCategory || svc.type || "").toString().toLowerCase();
@@ -3468,7 +3517,6 @@ router.get("/getallreferralbookings", async (req, res) => {
       return Math.round((amount * (Number(commissionVal) || 0)) / 100);
     };
 
-    // ✅ Normalize payment status → Pending / Paid / Partial
     const normalizePaymentStatus = (raw) => {
       const s = (raw || "Pending").toString();
       if (s === "Due" || s === "Pending" || s === "due" || s === "pending") return "Pending";
@@ -3477,7 +3525,6 @@ router.get("/getallreferralbookings", async (req, res) => {
       return "Pending";
     };
 
-    // ✅ Normalize payment mode → cash / online / wallet
     const normalizePaymentMode = (raw) => {
       const pt = (raw || "cash").toString().toLowerCase();
       if (pt === "cash") return "cash";
@@ -3486,9 +3533,9 @@ router.get("/getallreferralbookings", async (req, res) => {
       return "cash";
     };
 
-    // ═══════════════════════════════════════════════════════════
-    // 4️⃣ TRANSFORM
-    // ═══════════════════════════════════════════════════════════
+    // ═══════════════════════════════════════════════════════
+    // 5️⃣ TRANSFORM
+    // ═══════════════════════════════════════════════════════
     const transform = (b) => {
       const slotDetails = b.slotDetails || {};
       const rawServices =
@@ -3533,17 +3580,20 @@ router.get("/getallreferralbookings", async (req, res) => {
       const amountPaid = Number(b.amountPaid) || 0;
       const balanceAmount = Number(b.balanceAmount) || Math.max(0, finalPayable - amountPaid);
 
+      // ✅ Referral contact from map (no populate)
       const rc = (() => {
-        const candidates = [b.referralCustomerId, b.referralDoctorId, b.referralContactId];
-        for (const c of candidates) {
-          if (c && typeof c === "object" && c._id) return c;
+        const ids = [b.referralCustomerId, b.referralDoctorId, b.referralContactId];
+        for (const id of ids) {
+          if (id) {
+            const found = referralMap.get(String(id));
+            if (found) return found;
+          }
         }
         return null;
       })();
 
       const serviceCommissionVal = Number(rc?.serviceCommission) || Number(rc?.clinicCommission) || 0;
       const serviceCommissionType = rc?.serviceCommissionType || rc?.clinicCommissionType || "%";
-
       const pharmacyCommissionVal = Number(rc?.pharmacyCommission) || 0;
       const pharmacyCommissionType = rc?.pharmacyCommissionType || "%";
       const labCommissionVal = Number(rc?.labCommission) || 0;
@@ -3557,7 +3607,6 @@ router.get("/getallreferralbookings", async (req, res) => {
       const feesPayable = calcCategoryPayable(feesAmount, feesCommissionVal, feesCommissionType);
       const partnerPayable = servicePayable + labPayable + pharmacyPayable + feesPayable;
 
-      // ✅ Referral payout % of total booking amount
       const referralPayoutPct = finalPayable > 0
         ? Math.round((partnerPayable / finalPayable) * 10000) / 100
         : 0;
@@ -3585,14 +3634,9 @@ router.get("/getallreferralbookings", async (req, res) => {
         purpose: b.purpose || "",
         symptoms: b.symptoms || "",
         appointmentType: b.appointmentType || "Consultation",
-
-        // ✅ Payment mode → cash / online / wallet only
         paymentType: normalizePaymentMode(b.paymentType),
-
-        // ✅ Payment status → Pending / Paid / Partial
         paymentStatus: normalizePaymentStatus(b.paymentStatus),
         partialAmount: Number(b.partialAmount) || 0,
-
         doctorPaymentStatus: normalizePaymentStatus(b.doctorPaymentStatus || "Pending"),
         doctorPaymentUpdatedAt: b.doctorPaymentUpdatedAt || null,
         doctorReferralPaidAmount: Number(b.doctorReferralPaidAmount) || 0,
@@ -3601,44 +3645,22 @@ router.get("/getallreferralbookings", async (req, res) => {
         customerReferralPaidAmount: Number(b.customerReferralPaidAmount) || 0,
         partnerPaymentStatus: normalizePaymentStatus(b.partnerPaymentStatus || "Pending"),
         partnerPaymentUpdatedAt: b.partnerPaymentUpdatedAt || null,
-
-        subtotal,
-        commissionAmount,
-        discount: discountAmount,
-        finalPayable,
-        finalPayableAmount: finalPayable,
+        subtotal, commissionAmount, discount: discountAmount,
+        finalPayable, finalPayableAmount: finalPayable,
         totalAmount: Number(b.totalAmount) || finalPayable,
         grandTotal: Number(b.grandTotal) || finalPayable,
-        amountPaid,
-        balanceAmount,
-
-        serviceAmount,
-        labAmount,
-        pharmacyAmount,
-        feesAmount,
-        medicineTotal: manualMedicineTotal,
-        labTotal: manualLabTotal,
-
+        amountPaid, balanceAmount,
+        serviceAmount, labAmount, pharmacyAmount, feesAmount,
+        medicineTotal: manualMedicineTotal, labTotal: manualLabTotal,
         serviceCommissionPct: serviceCommissionVal,
         pharmacyCommissionPct: pharmacyCommissionVal,
         labCommissionPct: labCommissionVal,
         feesCommissionPct: feesCommissionVal,
         clinicCommissionPct: serviceCommissionVal,
-
-        serviceCommissionType,
-        pharmacyCommissionType,
-        labCommissionType,
-        feesCommissionType,
-
-        servicePayable,
-        labPayable,
-        pharmacyPayable,
-        feesPayable,
-        partnerPayable,
-
-        // ✅ NEW — Referral payout % of booking total
+        serviceCommissionType, pharmacyCommissionType,
+        labCommissionType, feesCommissionType,
+        servicePayable, labPayable, pharmacyPayable, feesPayable, partnerPayable,
         referralPayoutPct,
-
         status: b.status || "confirmed",
         services: normalizedServices,
         serviceItems: normalizedServices,
@@ -3655,7 +3677,6 @@ router.get("/getallreferralbookings", async (req, res) => {
         referralCommission: b.referralCommission || "",
         referralCommissionType: b.referralCommissionType || "",
         referralType: rc?.referralType || "",
-
         referralContactDetails: rc
           ? {
             _id: rc._id,
@@ -3682,9 +3703,9 @@ router.get("/getallreferralbookings", async (req, res) => {
 
     const transformed = bookings.map(transform);
 
-    // ═══════════════════════════════════════════════════════════
-    // 5️⃣ REVENUE CATEGORY FILTER
-    // ═══════════════════════════════════════════════════════════
+    // ═══════════════════════════════════════════════════════
+    // 6️⃣ REVENUE CATEGORY FILTER + SORT
+    // ═══════════════════════════════════════════════════════
     let finalBookings = transformed;
     if (revenueCategory && revenueCategory !== "All") {
       finalBookings = transformed.filter((b) => {
@@ -3696,17 +3717,15 @@ router.get("/getallreferralbookings", async (req, res) => {
       });
     }
 
-    // ✅ NEW: LATEST BOOKING FIRST SORTING (Explicit JavaScript Sort)
-    // Isse ensure hota hai ki chahe filter ho ya na ho, latest booking hamesha top par rahegi
     finalBookings.sort((a, b) => {
       const dateA = new Date(a.createdAt || a.bookedAt || 0).getTime();
       const dateB = new Date(b.createdAt || b.bookedAt || 0).getTime();
-      return dateB - dateA; // Descending order (Latest First)
+      return dateB - dateA;
     });
 
-    // ═══════════════════════════════════════════════════════════
-    // 6️⃣ STATS + CATEGORY BREAKDOWN
-    // ═══════════════════════════════════════════════════════════
+    // ═══════════════════════════════════════════════════════
+    // 7️⃣ STATS + BREAKDOWN (unchanged)
+    // ═══════════════════════════════════════════════════════
     const stats = {
       totalPatients: finalBookings.length,
       active: 0, inactive: 0, paid: 0, partial: 0, pending: 0,
@@ -3804,8 +3823,6 @@ router.get("/getallreferralbookings", async (req, res) => {
     });
 
     stats.totalRevenue = stats.revenueBreakdown.totalCollected;
-
-    // ✅ Overall referral payout %
     stats.referralPayoutPct = stats.totalBookingAmount > 0
       ? Math.round((stats.totalReferralPayable / stats.totalBookingAmount) * 10000) / 100
       : 0;
@@ -3817,9 +3834,8 @@ router.get("/getallreferralbookings", async (req, res) => {
       });
     });
 
-    // ═══════════════════════════════════════════════════════════
-    // 7️⃣ RESPONSE
-    // ═══════════════════════════════════════════════════════════
+    console.log(`🟢 Fast fetch: ${bookings.length} bookings, ${refIds.size} ref contacts`);
+
     return res.status(200).json({
       success: true,
       count: finalBookings.length,
@@ -3833,7 +3849,6 @@ router.get("/getallreferralbookings", async (req, res) => {
     return res.status(500).json({ success: false, message: error.message });
   }
 });
-
 // ============================================================
 // PUT /appointment-slots/updatedoctorpayment/:bookingId
 // ✅ Accepts: Due | Paid | Partial (+ legacy Pending → normalized to Due)

@@ -53,21 +53,66 @@ const ReferralContactSchema = new mongoose.Schema(
     discountPharmacy: { type: Number, default: 0 },
     discountPharmacyType: { type: String, enum: ['%', '₹'], default: '%' },
 
-
-        paymentQrImage: { type: String, default: "" },
+    // ===== Payment QR (base64 — HEAVY field, list me kabhi nahi bhejte) =====
+    paymentQrImage: { type: String, default: "" },
+    // Chhota flag: list me sirf ye jaata hai, image click par alag endpoint se aati hai
+    hasPaymentQr: { type: Boolean, default: false },
 
     // ===== Offers Array (Discounts will be stored here) =====
     offers: [
       {
         offerName: { type: String, default: "" },
         offerAmount: { type: Number, default: 0 },
-        offerUnit: { type: String, enum: ['%', '₹'], default: '₹' } // ✅ Added offerUnit
+        offerUnit: { type: String, enum: ['%', '₹'], default: '₹' }
       }
     ],
 
-    status: { type: String, enum: ['active', 'inactive'], default: 'active' }
+    status: { type: String, enum: ['active', 'inactive'], default: 'active' },
   },
   { timestamps: true }
 );
+
+// ==================== hasPaymentQr AUTO-SYNC (controller change ki zaroorat nahi) ====================
+ReferralContactSchema.pre('save', function (next) {
+  if (this.isModified('paymentQrImage')) {
+    this.hasPaymentQr = !!(this.paymentQrImage && this.paymentQrImage.length);
+  }
+  next();
+});
+
+function syncQrFlagOnUpdate(next) {
+  const update = this.getUpdate();
+  if (update && !Array.isArray(update)) {
+    const set = update.$set || update;
+    if (Object.prototype.hasOwnProperty.call(set, 'paymentQrImage')) {
+      this.set({ hasPaymentQr: !!(set.paymentQrImage && String(set.paymentQrImage).length) });
+    }
+  }
+  next();
+}
+ReferralContactSchema.pre('findOneAndUpdate', syncQrFlagOnUpdate);
+ReferralContactSchema.pre('updateOne', syncQrFlagOnUpdate);
+
+// ==================== PERFORMANCE INDEXES ====================
+// List query: filter by type + sort by createdAt
+ReferralContactSchema.index({ referralType: 1, createdAt: -1 });
+
+// Status filter
+ReferralContactSchema.index({ referralType: 1, status: 1, createdAt: -1 });
+
+// Search (name/phone) — regex queries ke liye
+ReferralContactSchema.index({ customerName: 1 });
+ReferralContactSchema.index({ doctorName: 1 });
+ReferralContactSchema.index({ customerPhone: 1 });
+ReferralContactSchema.index({ doctorPhone: 1 });
+
+// Search (org / address / specialization) — controller in fields par bhi search karta hai
+ReferralContactSchema.index({ customerOrganization: 1 });
+ReferralContactSchema.index({ customerAddress: 1 });
+ReferralContactSchema.index({ doctorOrganization: 1 });
+ReferralContactSchema.index({ doctorSpecialization: 1 });
+
+// Stats aggregation ke liye
+ReferralContactSchema.index({ referralType: 1, status: 1 });
 
 module.exports = mongoose.model('ReferralContact', ReferralContactSchema);
