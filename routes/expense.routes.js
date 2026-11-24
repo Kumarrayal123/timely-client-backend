@@ -10,7 +10,7 @@ const {
     updatePaymentStatus,
     updateExpense,
     deleteExpense,
-     addCategory,
+    addCategory,
     getAllCategories,
     updateCategory,
     deleteCategory,
@@ -25,7 +25,7 @@ const {
 // ➕ Add a new expense
 router.post("/add", addExpense);
 
-// 📊 Get all expenses (Admin)
+// 📊 Get all expenses (Admin) - NOW SUPPORTS ?month=YYYY-MM
 router.get("/all", getAllExpenses);
 
 // 📋 Get expenses (usually for the logged-in employee via query or token)
@@ -41,13 +41,11 @@ router.put("/rate", updateKmRate);
 router.put("/status/bulk", updateBulkPaymentStatus); 
 router.put("/status/:id", updatePaymentStatus);
 
-
 // Update Expense
-router.put("/updateexpense/:id", updateExpense);
+router.put("/edit/:id", updateExpense); 
 
-// Delete Expense
-router.delete("/deleteexpense/:id", deleteExpense);
-
+// 🗑️ Delete Expense (✅ FIXED ROUTE NAME to match frontend)
+router.delete("/delete/:id", deleteExpense); 
 
 // Add a category
 router.post("/addexpensecategory", addCategory);
@@ -60,7 +58,6 @@ router.put("/updateexpensecategory/:id", updateCategory);
 
 // Delete a category
 router.delete("/deleteexpensecategory/:id", deleteCategory); 
-
 
 router.post("/addotherexpense", addOtherExpense);
 router.get("/myotherexpenses", getMyOtherExpenses);

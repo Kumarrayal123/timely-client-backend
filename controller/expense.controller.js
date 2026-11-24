@@ -211,22 +211,71 @@ exports.getMyExpenses = async (req, res) => {
 // 📊 Get all expenses (Admin view) - WITHOUT POPULATE
 exports.getAllExpenses = async (req, res) => {
     try {
-        const expenses = await Expense.find().sort({ date: -1 });
+        const { month } = req.query; // Format expected: "YYYY-MM" (e.g., "2024-05")
+
+        let query = {};
+
+        // ✅ Agar frontend se month aaya hai toh date range set karo
+        if (month) {
+            const [year, monthNum] = month.split('-');
+            const startDate = new Date(year, monthNum - 1, 1);
+            const endDate = new Date(year, monthNum, 0, 23, 59, 59, 999); // Last day of month
+            
+            query.date = {
+                $gte: startDate,
+                $lte: endDate
+            };
+        }
+
+        // 1️⃣ Fetch filtered expenses
+        const expenses = await Expense.find(query).sort({ date: -1 }).lean();
         
-        // ✅ Fetch employee details manually for each expense
+        // 2️⃣ Fetch employee details manually for each expense
         const expensesWithDetails = await Promise.all(
             expenses.map(async (expense) => {
-                const employee = await Employee.findOne({ employeeId: expense.employeeId });
+                const employee = await Employee.findOne({ employeeId: expense.employeeId }).lean();
                 return {
-                    ...expense.toObject(),
+                    ...expense,
                     employeeDetails: employee || null
                 };
             })
         );
 
+        // 3️⃣ Calculate Stats (Based on filtered data)
+        const uniqueEmployees = new Set(expenses.map(e => e.employeeId));
+        
+        const today = new Date();
+        today.setHours(0, 0, 0, 0); 
+
+        let totalVisits = 0;
+        let totalDistance = 0;
+        let totalReimbursement = 0;
+        let todayTotal = 0;
+
+        expenses.forEach(exp => {
+            totalVisits += 1;
+            totalDistance += (exp.km || 0);
+            totalReimbursement += (exp.totalAmount || 0);
+
+            const expDate = new Date(exp.date);
+            expDate.setHours(0, 0, 0, 0);
+            if (expDate.getTime() === today.getTime()) {
+                todayTotal += (exp.totalAmount || 0);
+            }
+        });
+
+        const stats = {
+            totalEmployees: uniqueEmployees.size,
+            totalVisits: totalVisits,
+            totalDistance: Number(totalDistance.toFixed(1)),
+            totalReimbursement: totalReimbursement,
+            todayTotal: todayTotal
+        };
+
         res.status(200).json({
             success: true,
-            data: expensesWithDetails
+            data: expensesWithDetails,
+            stats: stats
         });
     } catch (error) {
         console.error("Get all expenses error:", error);
@@ -237,7 +286,6 @@ exports.getAllExpenses = async (req, res) => {
         });
     }
 };
-
 // 🔍 Get current KM Rate
 exports.getKmRate = async (req, res) => {
     try {

@@ -13014,7 +13014,7 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
     }
 
     const [year, monthNum] = month.split("-").map(Number);
-    const startDate = new Date(year, monthNum - 1, 1);
+    const startDate = new Date(year, monthNum - 1, 1, 0, 0, 0, 0);
     const endDate = new Date(year, monthNum, 0, 23, 59, 59, 999);
     const daysInMonth = new Date(year, monthNum, 0).getDate();
 
@@ -13025,6 +13025,7 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
     const Holiday = require("../models/Holiday");
     const AttendanceSummary = require("../models/AttendanceSummary");
     const WeekOff = require("../models/WeekOff");
+    const ClaimedOT = require("../models/ClaimedOT"); // ✅ NEW
 
     // ---------- 3. Find employee ----------
     let employeeQuery;
@@ -13033,10 +13034,7 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
     } else {
       const trimmed = String(employeeId).trim();
       employeeQuery = Employee.findOne({
-        $or: [
-          { employeeId: trimmed },
-          { employeeId: Number(trimmed) },
-        ],
+        $or: [{ employeeId: trimmed }, { employeeId: Number(trimmed) }],
       });
     }
     const employee = await employeeQuery.lean();
@@ -13047,41 +13045,62 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
     const empIdStr = String(employee.employeeId);
 
     // ---------- 4. Parallel fetch ----------
-    const [attendanceRecords, leaves, allHolidays, summaries, compOffs, weekOffRecords] =
-      await Promise.all([
-        Attendance.find({
-          employeeId: empIdStr,
-          checkInTime: { $gte: startDate, $lte: endDate },
-        }).lean(),
+    const [
+      attendanceRecords,
+      leaves,
+      allHolidays,
+      summaries,
+      compOffs,
+      weekOffRecords,
+      approvedOTClaims, // ✅ NEW
+    ] = await Promise.all([
+      Attendance.find({
+        employeeId: empIdStr,
+        checkInTime: { $gte: startDate, $lte: endDate },
+      }).lean(),
 
-        Leave.find({
-          employeeId: empIdStr,
-          status: "approved",
-          $or: [
-            { startDate: { $regex: `^${month}` } },
-            { endDate: { $regex: `^${month}` } },
-          ],
-        }).lean(),
+      Leave.find({
+        employeeId: empIdStr,
+        status: "approved",
+        $or: [
+          { startDate: { $regex: `^${month}` } },
+          { endDate: { $regex: `^${month}` } },
+        ],
+      }).lean(),
 
-        Holiday.find({ isActive: { $ne: false } }).lean(),
+      Holiday.find({ isActive: { $ne: false } }).lean(),
 
-        AttendanceSummary.find({ month, employeeId: empIdStr }).lean(),
+      AttendanceSummary.find({ month, employeeId: empIdStr }).lean(),
 
-        (async () => {
-          try {
-            const CompOff = require("../models/CompOff");
-            return await CompOff.find({
-              employeeId: empIdStr,
-              status: "approved",
-              workDate: { $regex: `^${month}` },
-            }).lean();
-          } catch (e) {
-            return [];
-          }
-        })(),
+      (async () => {
+        try {
+          const CompOff = require("../models/CompOff");
+          return await CompOff.find({
+            employeeId: empIdStr,
+            status: "approved",
+            workDate: { $regex: `^${month}` },
+          }).lean();
+        } catch (e) {
+          return [];
+        }
+      })(),
 
-        WeekOff.find().sort({ createdAt: -1 }).lean(),
-      ]);
+      WeekOff.find().sort({ createdAt: -1 }).lean(),
+
+      // ✅ NEW: Approved OT claims from ClaimedOT collection
+      (async () => {
+        try {
+          return await ClaimedOT.find({
+            employeeId: empIdStr,
+            status: "approved",
+            date: { $gte: startDate, $lte: endDate },
+          }).lean();
+        } catch (e) {
+          console.error("⚠️ ClaimedOT fetch failed:", e.message);
+          return [];
+        }
+      })(),
+    ]);
 
     // ---------- 5. Department-wise holiday filter ----------
     const empDept = (employee.department || "").trim().toLowerCase();
@@ -13091,20 +13110,24 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
         depts = h.departments;
       } else if (h.department && typeof h.department === "string") {
         const depStr = h.department.trim();
-        if (depStr.toLowerCase() !== "all" && depStr.toLowerCase() !== "all departments") {
+        if (
+          depStr.toLowerCase() !== "all" &&
+          depStr.toLowerCase() !== "all departments"
+        ) {
           depts = depStr.split(",").map((d) => d.trim()).filter(Boolean);
         }
       }
       if (depts.length === 0) return true;
-      if (depts.some((d) => ["all", "all departments"].includes(d.toLowerCase()))) return true;
+      if (depts.some((d) => ["all", "all departments"].includes(d.toLowerCase())))
+        return true;
       if (!empDept) return true;
       return depts.some((d) => d.toLowerCase().trim() === empDept);
     });
 
     // ============================================================================
-    // 🚀 WEEK OFF DATES CALCULATION (bulk-payroll jaisa)
+    // 🚀 WEEK OFF DATES CALCULATION — unchanged
     // ============================================================================
-    const WEEK_DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const WEEK_DAYS = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
     const DAY_MAP = { Sunday: 0, Monday: 1, Tuesday: 2, Wednesday: 3, Thursday: 4, Friday: 5, Saturday: 6 };
 
     const resolveDayName = (dayName) => {
@@ -13186,7 +13209,8 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
 
     const fallbackWeekOffDay = employee.weekOffDay || "Sunday";
     const specific = weekOffRecords.find(
-      (rec) => !rec.selectAllEmployees &&
+      (rec) =>
+        !rec.selectAllEmployees &&
         rec.selectedEmployees?.some((e) => String(e.employeeId) === empIdStr)
     );
     const record = specific || weekOffRecords.find((rec) => rec.selectAllEmployees === true);
@@ -13198,7 +13222,7 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
     }
 
     // ============================================================================
-    // 🚀 SALARY CALCULATION (payroll jaisa)
+    // 🚀 SALARY CALCULATION
     // ============================================================================
     const formatDateLocal = (date) => {
       const d = new Date(date);
@@ -13211,14 +13235,14 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
 
     // attendance map
     const attendanceMap = new Map();
-    attendanceRecords.forEach((record) => {
-      if (!record.date && !record.checkInTime) return;
-      const dateKey = formatDateLocal(record.date || record.checkInTime);
+    attendanceRecords.forEach((rec) => {
+      if (!rec.date && !rec.checkInTime) return;
+      const dateKey = formatDateLocal(rec.date || rec.checkInTime);
       let hours = 0;
-      if (record.totalHours && parseFloat(record.totalHours) > 0) hours = parseFloat(record.totalHours);
-      else if (record.workingHours && parseFloat(record.workingHours) > 0) hours = parseFloat(record.workingHours);
-      else if (record.checkInTime && record.checkOutTime) {
-        hours = (new Date(record.checkOutTime) - new Date(record.checkInTime)) / (1000 * 60 * 60);
+      if (rec.totalHours && parseFloat(rec.totalHours) > 0) hours = parseFloat(rec.totalHours);
+      else if (rec.workingHours && parseFloat(rec.workingHours) > 0) hours = parseFloat(rec.workingHours);
+      else if (rec.checkInTime && rec.checkOutTime) {
+        hours = (new Date(rec.checkOutTime) - new Date(rec.checkInTime)) / (1000 * 60 * 60);
       }
       if (hours > 0) attendanceMap.set(dateKey, (attendanceMap.get(dateKey) || 0) + hours);
     });
@@ -13357,7 +13381,7 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
     }
     const dailyRate = salaryForMonth > 0 ? salaryForMonth / daysInMonth : 0;
 
-    // holidays that actually count (not worked, not weekoff, not leave)
+    // holidays that actually count
     let holidayCount = 0;
     holidayDateSet.forEach((dateKey) => {
       if (attendanceMap.has(dateKey) && attendanceMap.get(dateKey) > 0) return;
@@ -13387,29 +13411,38 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
       }
     }
 
-    // OT (raw)
+    // raw OT (for display)
     let totalOTHours = 0;
-    attendanceRecords.forEach((record) => {
+    attendanceRecords.forEach((rec) => {
       let hoursWorked = 0;
-      if (record.hours) hoursWorked = parseFloat(record.hours);
-      else if (record.totalHours) hoursWorked = parseFloat(record.totalHours);
-      else if (record.checkInTime && record.checkOutTime) {
-        hoursWorked = (new Date(record.checkOutTime) - new Date(record.checkInTime)) / (1000 * 60 * 60);
+      if (rec.hours) hoursWorked = parseFloat(rec.hours);
+      else if (rec.totalHours) hoursWorked = parseFloat(rec.totalHours);
+      else if (rec.checkInTime && rec.checkOutTime) {
+        hoursWorked = (new Date(rec.checkOutTime) - new Date(rec.checkInTime)) / (1000 * 60 * 60);
       }
       if (hoursWorked > shiftHours) totalOTHours += hoursWorked - shiftHours;
     });
     totalOTHours = Number(totalOTHours.toFixed(2));
     const formattedOTHours = `${Math.floor(totalOTHours)}h ${Math.round((totalOTHours - Math.floor(totalOTHours)) * 60)}m`;
 
-    // approved OT from claims
-    let approvedOTAmount = 0, approvedOTHours = 0;
-    try {
-      const EmployeeModel = require("../models/Employee");
-      // Placeholder — agar aapke paas OT claim collection hai to yaha query karo
-      // const otClaims = await OvertimeClaim.find({ employeeId: empIdStr, status: 'approved', date: { $gte: startDate, $lte: endDate } }).lean();
-    } catch (e) {}
+    // ============================================================================
+    // ✅ FIXED: APPROVED OT FROM CLAIMED_OT
+    // ============================================================================
+    let approvedOTAmount = 0;
+    let approvedOTHours = 0;
+    let approvedOTCount = 0;
 
-    const finalOTAmount = 0; // approvedOTAmount; — yaha apply karo
+    (approvedOTClaims || []).forEach((claim) => {
+      approvedOTAmount += Number(claim.otAmount) || 0;
+      approvedOTHours += Number(claim.otHours) || 0;
+      approvedOTCount += 1;
+    });
+
+    approvedOTAmount = Math.round(approvedOTAmount);
+    approvedOTHours = Number(approvedOTHours.toFixed(2));
+
+    // Approved OT priority — same as bulk-payroll frontend
+    const finalOTAmount = approvedOTAmount > 0 ? approvedOTAmount : 0;
 
     const finalPay = Math.max(0, Math.round(baseCalculatedSalary + finalOTAmount));
 
@@ -13448,10 +13481,9 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
     const monthNames = ["January","February","March","April","May","June","July","August","September","October","November","December"];
     const monthFormatted = `${monthNames[monthNum - 1]} ${year}`;
 
-    // 👇 YAHAN INVOICE URL ADD KAR DIYA HAI 👇
     const invoiceUrl = `${req.protocol}://${req.get('host')}/api/attendancesummary/download-invoice/${employee.employeeId}?month=${month}`;
 
-    // ---------- 6. Build single record (exact response shape) ----------
+    // ---------- 6. Build single record ----------
     const recordData = {
       month,
       monthFormatted,
@@ -13487,6 +13519,7 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
       hasApprovedOT: approvedOTAmount > 0,
       approvedOTAmount,
       approvedOTHours,
+      approvedOTClaimCount: approvedOTCount,
 
       holidayCount,
       holidayDays: holidayCount,
@@ -13508,8 +13541,8 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
       isHistoricalMonth,
       isCurrentMonth,
       canDownload,
-      
-      invoiceUrl: invoiceUrl, // 👈 YE LINE ADD KARI HAI
+
+      invoiceUrl,
 
       incrementDetails: null,
 
@@ -13539,13 +13572,14 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
       otherDeductions: employee.otherDeductions || 0,
     };
 
-    // ---------- 7. Stats ----------
+    // ---------- 7. Stats ----------  ✅ FIX: totalOTPay ADD
     const stats = {
       totalRecords: 1,
       totalNetPay: recordData.finalPay,
       payslipsAvailable: recordData.canDownload ? 1 : 0,
       avgSalary: recordData.finalPay,
       totalHolidayPay: recordData.holidayPay,
+      totalOTPay: recordData.approvedOTAmount,   // ✅ YE NAYI LINE
     };
 
     return res.json({
@@ -13568,12 +13602,12 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
 
 
 
-
 // ============================================================================
 // 🚀 DOWNLOAD INVOICE PDF API
 // GET /attendancesummary/download-invoice/:employeeId?month=YYYY-MM
 // ============================================================================
-const { generateInvoiceHTML } = require("../utils/payslipStorage"); // Apna path sahi check karna (jaise ../utils/ ya ../helpers/)
+
+const { generateInvoiceHTML } = require("../utils/payslipStorage"); 
 
 exports.downloadInvoicePDF = async (req, res) => {
   try {
@@ -13605,7 +13639,7 @@ exports.downloadInvoicePDF = async (req, res) => {
       return res.status(404).json({ success: false, message: "Payroll data not found" });
     }
 
-    // 2. HTML generate karo (Ab direct call hoga)
+    // 2. HTML generate karo
     const html = generateInvoiceHTML(recordData); 
 
     // 3. Puppeteer se PDF banao
@@ -13625,10 +13659,10 @@ exports.downloadInvoicePDF = async (req, res) => {
     });
     await browser.close();
 
-    // 4. Send PDF
+    // 4. Send PDF (👇 YAHAN CHANGE HUA HAI 👇)
     res.set({
       "Content-Type": "application/pdf",
-      "Content-Disposition": `attachment; filename="Payslip_${employeeId}_${month}.pdf"`,
+      "Content-Disposition": `inline; filename="Payslip_${employeeId}_${month}.pdf"`, // attachment -> inline
       "Content-Length": pdfBuffer.length,
     });
     

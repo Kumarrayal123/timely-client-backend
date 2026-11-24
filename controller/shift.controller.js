@@ -1518,9 +1518,9 @@ exports.updateMasterShift = async (req, res) => {
   }
 };
 
-// ✅ 4. GET ALL EMPLOYEE ASSIGNMENTS
 exports.getEmployeeAssignments = async (req, res) => {
   try {
+    // 1. Fetch New Assignments
     const newAssignments = await Shift.find({ 
       isMasterShift: false,
       isActive: true,
@@ -1537,6 +1537,7 @@ exports.getEmployeeAssignments = async (req, res) => {
       "employeeAssignment.employeeId": { $exists: true }
     });
     
+    // 2. Fetch Legacy Assignments
     const legacyAssignments = await Shift.find({ 
       employeeId: { $exists: true, $ne: null },
       isMasterShift: { $exists: false }
@@ -1560,6 +1561,7 @@ exports.getEmployeeAssignments = async (req, res) => {
     
     const allAssignments = [...refreshedAssignments, ...convertedLegacy];
 
+    // 3. Filter Active Employees
     const activeAssignments = await Promise.all(allAssignments.map(async (assignment) => {
         const empId = assignment.employeeAssignment?.employeeId || assignment.employeeId;
         if (!empId) return null;
@@ -1568,10 +1570,37 @@ exports.getEmployeeAssignments = async (req, res) => {
     }));
     
     const validAssignments = activeAssignments.filter(a => a !== null);
+
+    // ✅ 4. Calculate Stats for KPI Cards (Active Employees Only)
     
+    // 👇 Yahan change kiya gaya hai (Sirf active employees count honge)
+    const totalEmployees = await Employee.countDocuments({ status: { $ne: 'inactive' } });
+    
+    const activeShifts = await Shift.countDocuments({ isMasterShift: true });
+    
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const tomorrow = new Date(today);
+    tomorrow.setDate(tomorrow.getDate() + 1);
+
+    const onShiftToday = await Shift.countDocuments({
+        isActive: true,
+        isMasterShift: false,
+        "employeeAssignment.effectiveFrom": { $lt: tomorrow }
+    });
+
+    const stats = {
+        totalEmployees: totalEmployees, // Ab ye sirf active employees dikhayega
+        activeShifts: activeShifts,
+        assignedShifts: validAssignments.length, 
+        onShiftToday: onShiftToday
+    };
+
+    // 5. Send Response with Stats
     res.status(200).json({ 
       success: true,
-      data: validAssignments
+      data: validAssignments,
+      stats: stats 
     });
   } catch (error) {
     console.error("❌ GET ASSIGNMENTS ERROR:", error);
@@ -1581,7 +1610,6 @@ exports.getEmployeeAssignments = async (req, res) => {
     });
   }
 };
-
 // ✅ 5. ASSIGN OR UPDATE SHIFT FOR EMPLOYEE
 exports.assignShiftToEmployee = async (req, res) => {
   try {
