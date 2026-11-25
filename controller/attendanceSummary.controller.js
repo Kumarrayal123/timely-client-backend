@@ -11165,7 +11165,6 @@ exports.getEditedAttendanceRecords = async (req, res) => {
 // 🚀 BULK PAYROLL DATA API
 // ============================================================================
 
-
 exports.getBulkPayrollData = async (req, res) => {
   try {
     const { month } = req.query;
@@ -11173,6 +11172,28 @@ exports.getBulkPayrollData = async (req, res) => {
     if (!month || !month.match(/^\d{4}-\d{2}$/)) {
       return res.status(400).json({ success: false, message: "Valid month required (YYYY-MM)" });
     }
+
+    // ✅ Frontend localStorage data (POST body se aata hai)
+    const parseJSONSafe = (val, fallback) => {
+      if (!val) return fallback;
+      if (typeof val === "object") return val;
+      try { return JSON.parse(val); } catch { return fallback; }
+    };
+
+    const body = req.body || {};
+    const query = req.query || {};
+
+    const manualDeductionMap     = parseJSONSafe(body.manualDeductionMap   || query.manualDeductionMap, {});
+    const otAppliedMap           = parseJSONSafe(body.otAppliedMap         || query.otAppliedMap, {});
+    const selectedOTEmployeesRaw = parseJSONSafe(body.selectedOTEmployees  || query.selectedOTEmployees, []);
+    const otStatusMap            = parseJSONSafe(body.otStatusMap          || query.otStatusMap, {});
+    const otMultiplierMap        = parseJSONSafe(body.otMultiplierMap      || query.otMultiplierMap, {});
+    const statusMap              = parseJSONSafe(body.statusMap            || query.statusMap, {});
+    const statusTimeMap          = parseJSONSafe(body.statusTimeMap        || query.statusTimeMap, {});
+
+    const selectedOTSet = new Set(
+      (Array.isArray(selectedOTEmployeesRaw) ? selectedOTEmployeesRaw : []).map(String)
+    );
 
     const [year, monthNum] = month.split("-").map(Number);
     const startDate = new Date(year, monthNum - 1, 1);
@@ -11185,9 +11206,16 @@ exports.getBulkPayrollData = async (req, res) => {
     const Holiday = require("../models/Holiday");
     const AttendanceSummary = require("../models/AttendanceSummary");
     const WeekOff = require("../models/WeekOff");
+    let OTClaim;
+    // ✅ Aapka model ClaimedOT hai (OTClaim nahi) — dono naam try karte hain
+    for (const name of ["ClaimedOT", "OTClaim", "ClaimedOt"]) {
+      try { OTClaim = require(`../models/${name}`); if (OTClaim) break; } catch (e) {}
+    }
+    if (!OTClaim) console.warn("⚠️ OT claim model nahi mila — approved OT 0 aayega. models/ ka sahi file naam check karo.");
 
-    // Parallel fetch
-    const [employees, attendanceRecords, leaves, holidays, summaries, compOffs, weekOffRecords] = await Promise.all([
+    const [
+      employees, attendanceRecords, leaves, holidays, summaries, compOffs, weekOffRecords, approvedOTClaims
+    ] = await Promise.all([
       Employee.find({}).lean(),
       Attendance.find({ checkInTime: { $gte: startDate, $lte: endDate } }).lean(),
       Leave.find({
@@ -11208,18 +11236,29 @@ exports.getBulkPayrollData = async (req, res) => {
       (async () => {
         try {
           const CompOff = require("../models/CompOff");
-          return await CompOff.find({
-            status: "approved",
-            workDate: { $regex: `^${month}` }
-          }).lean();
-        } catch (e) {
-          return [];
-        }
+          return await CompOff.find({ status: "approved", workDate: { $regex: `^${month}` } }).lean();
+        } catch (e) { return []; }
       })(),
-      WeekOff.find().sort({ createdAt: -1 }).lean()
+      WeekOff.find().sort({ createdAt: -1 }).lean(),
+      OTClaim ? OTClaim.find({ status: { $regex: /^approved$/i } }).lean() : Promise.resolve([])
     ]);
 
-    // Week Off Dates Calculation
+    const formatDateLocal = (date) => {
+      const d = new Date(date);
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    };
+
+    const isEmployeeHidden = (emp) => {
+      if (!emp) return false;
+      const status = String(emp.status || "").toLowerCase().trim();
+      if (status === "inactive") return true;
+      if (status === "hidden") return true;
+      if (emp.isActive === false) return true;
+      if (emp.isHidden === true) return true;
+      if (emp.hidden === true) return true;
+      return false;
+    };
+
     const WEEK_DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
     const DAY_MAP = { Sunday: 0, Monday: 1, Tuesday: 2, Wednesday: 3, Thursday: 4, Friday: 5, Saturday: 6 };
 
@@ -11248,16 +11287,12 @@ exports.getBulkPayrollData = async (req, res) => {
       const daysInM = new Date(y, m, 0).getDate();
       const dates = [];
       const pushDate = (day) => {
-        if (day >= 1 && day <= daysInM) {
-          dates.push(`${y}-${String(m).padStart(2, "0")}-${String(day).padStart(2, "0")}`);
-        }
+        if (day >= 1 && day <= daysInM) dates.push(`${y}-${String(m).padStart(2, "0")}-${String(day).padStart(2, "0")}`);
       };
 
       const hasSpecificMonths = Array.isArray(record.selectedMonths) && record.selectedMonths.length > 0;
       if (hasSpecificMonths && !record.selectedMonths.includes(targetMonth)) {
-        if (Array.isArray(record.specificDates)) {
-          return record.specificDates.filter((d) => d.startsWith(targetMonth));
-        }
+        if (Array.isArray(record.specificDates)) return record.specificDates.filter((d) => d.startsWith(targetMonth));
         return [];
       }
 
@@ -11302,26 +11337,30 @@ exports.getBulkPayrollData = async (req, res) => {
     };
 
     const weekOffDatesMap = {};
-
     employees.forEach(emp => {
       const empId = String(emp.employeeId);
       const fallbackWeekOffDay = emp.weekOffDay || "Sunday";
-      const specific = weekOffRecords.find((rec) =>
-        !rec.selectAllEmployees &&
-        rec.selectedEmployees?.some((e) => String(e.employeeId) === empId)
-      );
+      const specific = weekOffRecords.find((rec) => !rec.selectAllEmployees && rec.selectedEmployees?.some((e) => String(e.employeeId) === empId));
       const record = specific || weekOffRecords.find((rec) => rec.selectAllEmployees === true);
       let dates = [];
-      if (record) {
-        dates = calculateWeekOffDatesFromRecord(record, month);
-      }
-      if (!dates || dates.length === 0) {
-        dates = generateWeeklyDates(year, monthNum, fallbackWeekOffDay);
-      }
+      if (record) dates = calculateWeekOffDatesFromRecord(record, month);
+      if (!dates || dates.length === 0) dates = generateWeeklyDates(year, monthNum, fallbackWeekOffDay);
       weekOffDatesMap[emp.employeeId] = dates;
     });
 
-    // Group data
+    // ✅ Holiday applies helper (frontend holidayAppliesToDepartment jaisa)
+    const holidayApplies = (h, dept) => {
+      let depts = [];
+      if (Array.isArray(h.departments) && h.departments.length > 0) depts = h.departments;
+      else if (h.department && h.department !== "All" && h.department !== "All Departments") {
+        depts = h.department.split(",").map((d) => d.trim()).filter(Boolean);
+      }
+      if (depts.length === 0) return true;
+      if (depts.some((d) => d.toLowerCase() === "all" || d.toLowerCase() === "all departments")) return true;
+      if (!dept) return true;
+      return depts.some((d) => d.toLowerCase().trim() === String(dept).toLowerCase().trim());
+    };
+
     const attendanceByEmployee = {};
     attendanceRecords.forEach(rec => {
       if (!rec.employeeId) return;
@@ -11343,50 +11382,32 @@ exports.getBulkPayrollData = async (req, res) => {
       compOffsByEmployee[co.employeeId].push(co);
     });
 
+    const approvedOTMap = {};
+    approvedOTClaims
+      .filter(c => c.employeeId && c.date && formatDateLocal(c.date).startsWith(month))
+      .forEach(claim => {
+      if (!approvedOTMap[claim.employeeId]) {
+        approvedOTMap[claim.employeeId] = { totalOTHours: 0, totalOTAmount: 0 };
+      }
+      approvedOTMap[claim.employeeId].totalOTHours += claim.otHours || 0;
+      approvedOTMap[claim.employeeId].totalOTAmount += claim.otAmount || 0;
+    });
+
     const summaryMap = {};
     summaries.forEach(s => {
       if (s.employeeId) {
-        const raw = String(s.employeeId);
-        const trimmed = raw.trim();
-        const upper = trimmed.toUpperCase();
+        const raw = String(s.employeeId).trim();
         summaryMap[raw] = s;
-        summaryMap[trimmed] = s;
-        summaryMap[upper] = s;
+        summaryMap[raw.toUpperCase()] = s;
       }
     });
 
-    // Cards Calculation
+    const cardRecords = [];
     const now = new Date();
-    const isHistorical = year < now.getFullYear() || (year === now.getFullYear() && monthNum < now.getMonth() + 1);
-
-    const leavesMapForCards = {};
-    const startOfMonth = new Date(year, monthNum - 1, 1);
-    const endOfMonth = new Date(year, monthNum, 0, 23, 59, 59);
-
-    leaves.forEach((leave) => {
-      const empId = leave.employeeId;
-      if (!empId) return;
-      const ls = new Date(leave.startDate);
-      const le = new Date(leave.endDate);
-      const os = new Date(Math.max(ls, startOfMonth));
-      const oe = new Date(Math.min(le, endOfMonth));
-
-      if (!leavesMapForCards[empId]) leavesMapForCards[empId] = { leaveDetails: [] };
-
-      const safe = new Date(startOfMonth);
-      safe.setDate(safe.getDate() - 6);
-      if (new Date(Math.max(ls, safe)) <= oe) {
-        leavesMapForCards[empId].leaveDetails.push({
-          startDate: leave.startDate,
-          endDate: leave.endDate,
-        });
-      }
-    });
-
-    const formatDateLocal = (date) => {
-      const d = new Date(date);
-      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-    };
+    const currentYear = now.getFullYear();
+    const currentMonth = now.getMonth() + 1;
+    const isHistorical = year < currentYear || (year === currentYear && monthNum < currentMonth);
+    const isCurrent = year === currentYear && monthNum === currentMonth;
 
     const employeesForMonth = employees.filter((emp) => {
       const jdRaw = emp.joinDate || emp.joiningDate;
@@ -11396,19 +11417,38 @@ exports.getBulkPayrollData = async (req, res) => {
       return !(jd.getFullYear() > year || (jd.getFullYear() === year && jd.getMonth() + 1 > monthNum));
     });
 
-    const cardRecords = [];
+    const todayZero = new Date(); todayZero.setHours(0, 0, 0, 0);
+    const monthPrefix = `${year}-${String(monthNum).padStart(2, "0")}`;
 
     employeesForMonth.forEach((emp) => {
       const cleanId = String(emp.employeeId || "").trim();
       const upperId = cleanId.toUpperCase();
-      const summary = summaryMap[emp.employeeId] || summaryMap[cleanId] || summaryMap[upperId] || {};
+      const summary = summaryMap[cleanId] || summaryMap[upperId] || {};
 
       const attendanceForEmployee = attendanceByEmployee[emp.employeeId] || [];
       const weekOffDates = weekOffDatesMap[emp.employeeId] || [];
       const weekOffSet = new Set(weekOffDates);
 
+      // ✅ FIX 1: frontend jaisa shift hours (pehle getEmployeeShiftHours tha — wahi galat amount ka main reason)
+      const shiftHours = emp.shiftHours || 9;
+
+      // ✅ Salary increment
+      let salaryForMonth = emp.salaryPerMonth || 0;
+      if (Array.isArray(emp.salaryIncrements) && emp.salaryIncrements.length > 0) {
+        const targetDate = new Date(year, monthNum - 1, 15);
+        let applicable = emp.originalSalary || emp.salaryPerMonth;
+        emp.salaryIncrements.forEach(inc => {
+          const eff = new Date(inc.effectiveFrom);
+          if (eff <= targetDate && inc.newSalary) applicable = inc.newSalary;
+        });
+        salaryForMonth = applicable;
+      }
+      const dailyRate = daysInMonth > 0 ? salaryForMonth / daysInMonth : 0;
+
+      // ✅ Attendance map
       const attendanceMap = new Map();
       attendanceForEmployee.forEach((r) => {
+        if (!r.date && !r.checkInTime) return;
         const dk = formatDateLocal(r.date || r.checkInTime);
         let h = 0;
         if (r.totalHours && parseFloat(r.totalHours) > 0) h = parseFloat(r.totalHours);
@@ -11417,60 +11457,51 @@ exports.getBulkPayrollData = async (req, res) => {
         if (h > 0) attendanceMap.set(dk, (attendanceMap.get(dk) || 0) + h);
       });
 
-      const leaveDatesSet = new Set();
-      (leavesMapForCards[emp.employeeId]?.leaveDetails || []).forEach((lv) => {
-        for (let d = new Date(lv.startDate); d <= new Date(lv.endDate); d.setDate(d.getDate() + 1))
-          leaveDatesSet.add(formatDateLocal(d));
-      });
+      // ✅ FIX 2: leave check frontend isLeaveDay jaisa (string range compare)
+      const empLeaves = leavesByEmployee[emp.employeeId] || [];
+      const isLeaveDay = (dk) =>
+        empLeaves.some((lv) => dk >= formatDateLocal(lv.startDate) && dk <= formatDateLocal(lv.endDate));
 
-      const shiftHours = emp.shiftHours || 8;
-      let presentDays = 0, halfDays = 0;
+      // ✅ Present / half
+      let presentDays = 0, halfDays = 0, totalWorkingDays = 0;
       const firstDay = new Date(year, monthNum - 1, 1);
       const lastDay = new Date(year, monthNum, 0);
-      const todayZero = new Date(); todayZero.setHours(0, 0, 0, 0);
 
       for (let d = new Date(firstDay); d <= lastDay; d.setDate(d.getDate() + 1)) {
         const dk = formatDateLocal(d);
-        if (new Date(dk + "T00:00:00") > todayZero) continue;
-        if (leaveDatesSet.has(dk)) continue;
+        const checkDate = new Date(d); checkDate.setHours(0, 0, 0, 0);
+        if (checkDate > todayZero) continue;
+        if (isLeaveDay(dk)) continue;
         const hrs = attendanceMap.get(dk);
         if (hrs !== undefined && hrs > 0) {
-          if (hrs >= shiftHours * 0.8) presentDays++;
-          else if (hrs >= shiftHours * 0.4) halfDays += 0.5;
+          if (hrs >= shiftHours * 0.8) { presentDays++; totalWorkingDays += 1; }
+          else if (hrs >= shiftHours * 0.4) { halfDays += 0.5; totalWorkingDays += 0.5; }
         }
       }
-
-      let totalOTHours = summary.overTimeHours || 0;
-      if (!totalOTHours) {
-        attendanceForEmployee.forEach((r) => {
-          let h = parseFloat(r.hours || r.totalHours || 0);
-          if (!h && r.checkInTime && r.checkOutTime) h = (new Date(r.checkOutTime) - new Date(r.checkInTime)) / 3600000;
-          if (h > shiftHours) totalOTHours += h - shiftHours;
-        });
-      }
-      totalOTHours = Number(totalOTHours.toFixed(2));
 
       const employeeCompOffs = compOffsByEmployee[emp.employeeId] || [];
       const totalCompOffDays = employeeCompOffs.reduce((s, co) => s + (co.count || 1), 0);
 
-      let usedWeekOffs = 0;
-      weekOffDates.forEach((dk) => {
+      // ✅ Week-off
+      let rawUsedWeekOffs = 0, workedOnWeekOff = 0;
+      Array.from(weekOffSet).forEach((dk) => {
+        if (!dk.startsWith(monthPrefix)) return;
         const hrs = attendanceMap.get(dk);
-        if (leaveDatesSet.has(dk)) usedWeekOffs++;
-        else if (hrs === undefined || hrs === 0) usedWeekOffs++;
+        if (isLeaveDay(dk)) rawUsedWeekOffs++;
+        else if (hrs !== undefined && hrs > 0) workedOnWeekOff++;
+        else rawUsedWeekOffs++;
       });
 
+      const weekOffCap = emp.weekOffPerMonth || 4;
+      const earnedWeekOffs = Math.min(Math.floor(totalWorkingDays / 5), weekOffCap);
+      const usedWeekOffs = Math.min(rawUsedWeekOffs, earnedWeekOffs);
+      const unearnedAbsentDays = Math.max(0, rawUsedWeekOffs - earnedWeekOffs);
+
+      // ✅ Holiday count
       let holidayCount = 0;
-      const monthPrefix = `${year}-${String(monthNum).padStart(2, "0")}`;
       (holidays || []).forEach((h) => {
         if (h.isActive === false) return;
-        let depts = [];
-        if (Array.isArray(h.departments) && h.departments.length > 0) depts = h.departments;
-        else if (h.department && h.department !== "All" && h.department !== "All Departments") depts = h.department.split(",").map((d) => d.trim()).filter(Boolean);
-        
-        const applies = depts.length === 0 || depts.some(d => d.toLowerCase() === "all" || d.toLowerCase() === "all departments") || (emp.department && depts.some(d => d.toLowerCase().trim() === emp.department.toLowerCase().trim()));
-        
-        if (!applies) return;
+        if (!holidayApplies(h, emp.department)) return;
         if (!h.fromDate || !h.toDate) return;
         for (let d = new Date(h.fromDate + "T00:00:00"); d <= new Date(h.toDate + "T00:00:00"); d.setDate(d.getDate() + 1)) {
           const dk = formatDateLocal(d);
@@ -11478,121 +11509,217 @@ exports.getBulkPayrollData = async (req, res) => {
           if (new Date(dk + "T00:00:00") > todayZero) continue;
           if (attendanceMap.has(dk) && attendanceMap.get(dk) > 0) continue;
           if (weekOffSet.has(dk)) continue;
-          if (leaveDatesSet.has(dk)) continue;
+          if (isLeaveDay(dk)) continue;
           holidayCount++;
         }
       });
+      const holidayList = (holidays || [])
+        .filter((h) => h.isActive !== false && holidayApplies(h, emp.department))
+        .map((h) => ({
+          name: h.name, fromDate: h.fromDate, toDate: h.toDate, type: h.type,
+          departments: Array.isArray(h.departments) && h.departments.length > 0
+            ? h.departments
+            : (h.department ? h.department.split(",").map((d) => d.trim()).filter(Boolean) : ["All"]),
+        }));
 
-      const salaryForMonth = emp.salaryPerMonth || 0;
-      const dailyRate = daysInMonth > 0 ? salaryForMonth / daysInMonth : 0;
-      const payablePresentDays = presentDays + halfDays * 0.5;
+      // ✅ Salary calc
+      const payablePresentDays = presentDays + (halfDays * 0.5);
+      let calculatedSalary = 0;
+      if (salaryForMonth > 0 && daysInMonth > 0) {
+        if (presentDays === 0 && halfDays === 0 && usedWeekOffs === 0 && totalCompOffDays === 0 && holidayCount === 0) {
+          calculatedSalary = 0;
+        } else {
+          const effectivePaidDaysRaw = payablePresentDays + usedWeekOffs + totalCompOffDays + holidayCount;
+          calculatedSalary = Math.min(effectivePaidDaysRaw, daysInMonth) * dailyRate;
+        }
+      }
+      const baseCalculatedSalary = Math.round(calculatedSalary);
 
-      const paidDaysRaw = payablePresentDays + usedWeekOffs + totalCompOffDays + holidayCount;
-      const paidDays = Math.min(paidDaysRaw, daysInMonth);
-      const calculatedSalary = Math.round(paidDays * dailyRate);
+      // ✅ FIX 3: OT hours — frontend jaisa (summary.overTimeHours pehle, 0 ho to calculated)
+      let totalOTHours = Number(summary.overTimeHours) || 0;
+      let calculatedOTHours = 0;
+      attendanceForEmployee.forEach((r) => {
+        let h = 0;
+        if (r.hours) h = parseFloat(r.hours);
+        else if (r.totalHours) h = parseFloat(r.totalHours);
+        else if (r.checkInTime && r.checkOutTime) h = (new Date(r.checkOutTime) - new Date(r.checkInTime)) / 3600000;
+        if (h > shiftHours) calculatedOTHours += (h - shiftHours);
+      });
+      if (totalOTHours === 0 && calculatedOTHours > 0) totalOTHours = calculatedOTHours;
+      totalOTHours = Number(totalOTHours.toFixed(2));
 
-      const otMultiplier = 2;
+      const approvedOTData = approvedOTMap[emp.employeeId] || { totalOTAmount: 0, totalOTHours: 0 };
+      const approvedOTAmount = approvedOTData.totalOTAmount || 0;
+      const approvedOTHours = approvedOTData.totalOTHours || 0;
+      const dashboardOTHours = otAppliedMap[emp.employeeId] !== undefined ? otAppliedMap[emp.employeeId] : null;
+
+      // ✅ OT priority
       const otRatePerHour = shiftHours > 0 ? dailyRate / shiftHours : 0;
-      const otAmount = Math.round(totalOTHours * otRatePerHour * otMultiplier);
+      let finalOTAmount = 0;
+      let otSource = "none";
 
+      if (approvedOTAmount > 0) {
+        finalOTAmount = approvedOTAmount;
+        otSource = "approved";
+      } else if (dashboardOTHours !== null && dashboardOTHours > 0) {
+        finalOTAmount = dashboardOTHours * otRatePerHour * 2;
+        otSource = "dashboard";
+      } else {
+        const isApprovedInOTPage = otStatusMap[emp.employeeId] === "approved";
+        if (totalOTHours > 0 && (selectedOTSet.has(String(emp.employeeId)) || isApprovedInOTPage)) {
+          const multiplier = Number(otMultiplierMap[emp.employeeId]) || 2;
+          finalOTAmount = totalOTHours * otRatePerHour * multiplier;
+          otSource = "manual";
+        }
+      }
+
+      const manualEntry = manualDeductionMap[emp.employeeId] || { amount: 0, reason: "" };
+      const manualDeductionAmount = Number(manualEntry.amount) || 0;
+      const manualDeductionReason = manualEntry.reason || "";
+
+      const finalPay = Math.max(0, Math.round(baseCalculatedSalary + finalOTAmount - manualDeductionAmount));
+
+      // ✅ FIX 4: payment status — local statusMap > DB summary > historical default
+      const cachedStatus = statusMap[emp.employeeId] || statusMap[cleanId] || statusMap[upperId];
+      let paymentStatus = cachedStatus || summary.paymentStatus;
+      if (!paymentStatus) paymentStatus = isHistorical ? "Paid" : "Pending";
+
+      const statusUpdatedAt =
+        summary.statusUpdatedAt || summary.updatedAt ||
+        statusTimeMap[emp.employeeId] || statusTimeMap[cleanId] || statusTimeMap[upperId] || null;
+
+      const lopDays = Math.max(0, daysInMonth - (payablePresentDays + usedWeekOffs + totalCompOffDays + holidayCount));
+      const lopAmount = Math.round(lopDays * dailyRate);
+      const halfDayDeduction = Math.round(halfDays * 0.5 * dailyRate);
       const gmcAmount = emp.gmc || emp.gmcAmount || 0;
       const profTax = emp.ptax || emp.profTax || 0;
       const otherDeductions = emp.otherDeductions || 0;
-      const lopDays = Math.max(0, daysInMonth - paidDays);
-      const lopAmount = Math.round(lopDays * dailyRate);
-      const halfDayDeduction = Math.round(halfDays * 0.5 * dailyRate);
-      const deductions = lopAmount + halfDayDeduction + gmcAmount + profTax + otherDeductions;
 
-      const finalPay = Math.max(0, calculatedSalary + otAmount);
-      const paymentStatus = summary.paymentStatus || (isHistorical ? "Paid" : "Pending");
-
-      // 👇 INVOICE URL YAHAN ADD KAR DIYA HAI 👇
-      const invoiceUrl = `${req.protocol}://${req.get('host')}/api/attendancesummary/download-invoice/${emp.employeeId}?month=${month}`;
+      const holidayAmount = Math.round(holidayCount * dailyRate);
+      const compOffAmount = Math.round(totalCompOffDays * dailyRate);
+      const designation = summary.role || emp.role || emp.designation || "";
 
       cardRecords.push({
         employeeId: emp.employeeId,
         name: emp.name,
         department: emp.department || "Other",
-        designation: summary.role || emp.role || emp.designation || "",
+        designation,
+        role: designation,
+        month,
+
         presentDays,
         halfDayWorking: halfDays,
-        totalOtHours: totalOTHours, 
-        otAmount,
-        calculatedSalary,
-        finalPay,
-        salaryPerMonth: salaryForMonth,
-        basicPay: emp.basicPay || 0,
-        hra: emp.hra || 0,
-        conveyanceAllowance: emp.conveyanceAllowance || 0,
-        medicalAllowance: emp.medicalAllowance || 0,
-        performanceAllowance: emp.performanceAllowance || 0,
-        specialAllowance: emp.specialAllowance || 0,
-        holidayAmount: Math.round(holidayCount * dailyRate),
+        workingDays: totalWorkingDays,
+        totalWorkingDays,
+        fullDayNotWorking: summary.fullDayNotWorking ?? 0,
+        overTimeHours: totalOTHours,
+        totalOtHours: totalOTHours,
+        otHours: totalOTHours,
+
+        earnedWeekOffs,
+        usedWeekOffs,
+        unearnedAbsentDays,
+        weekOffs: usedWeekOffs,
+        workedOnWeekOff,
+        carryForwardWeekOffs: workedOnWeekOff,
+
         holidayCount,
+        holidayAmount,
+        holidayList,
         compOffDays: totalCompOffDays,
-        compOffAmount: Math.round(totalCompOffDays * dailyRate),
+        compOffAmount,
+
+        salaryPerMonth: salaryForMonth,
+        currentSalary: emp.salaryPerMonth || 0,
+        originalSalary: emp.originalSalary || emp.salaryPerMonth || 0,
+        salaryPerDay: dailyRate,
+        calculatedSalary: baseCalculatedSalary,
+        baseCalculatedSalary,
+
+        shiftHours,
+        hourlyRate: otRatePerHour,
+        otAmount: Math.round(finalOTAmount),
+        finalOTAmount: Math.round(finalOTAmount),
+        hasApprovedOT: approvedOTAmount > 0,
+        approvedOTAmount,
+        approvedOTHours,
+        dashboardOTHours,
+        otAppliedHours: dashboardOTHours,
+        otSource,
+        finalPay,
+
+        manualDeduction: manualDeductionAmount,
+        manualDeductionReason,
+
         lopDays,
         lopAmount,
         halfDayDeduction,
         gmcAmount,
         profTax,
         otherDeductions,
-        manualDeduction: 0,
-        deductions,
-        weekOffs: usedWeekOffs,
+        // ✅ FIX 5: manual deduction bhi include (frontend jaisa)
+        deductions: lopAmount + halfDayDeduction + gmcAmount + profTax + otherDeductions + manualDeductionAmount,
+
+        basicPay: emp.basicPay || 0,
+        hra: emp.hra || 0,
+        conveyanceAllowance: emp.conveyanceAllowance || 0,
+        medicalAllowance: emp.medicalAllowance || 0,
+        performanceAllowance: emp.performanceAllowance || 0,
+        specialAllowance: emp.specialAllowance || 0,
+
         paymentStatus,
+        statusUpdatedAt,
         isProcessed: paymentStatus === "Paid",
-        isInactive: emp.isActive === false || (emp.status && emp.status.toLowerCase() !== "active"),
-        invoiceUrl: invoiceUrl, // 👈 YE LINE YAHAN HAI
+        isInactive: isEmployeeHidden(emp),
+        monthDays: daysInMonth,
+        isHistoricalMonth: isHistorical,
+        isCurrentMonth: isCurrent,
+
+        invoiceUrl: `${req.protocol}://${req.get('host')}/api/attendancesummary/download-invoice/${emp.employeeId}?month=${month}`
       });
     });
 
-    const buildCardStats = (recordsList) => {
-      // ... (Ye function waisa hi rahega, isme koi change nahi hai)
-      const totalEmployees = recordsList.length;
-      const activeList = recordsList.filter((r) => !r.isInactive);
-      const inactiveList = recordsList.filter((r) => r.isInactive);
-      
-      const processedList = activeList.filter((r) => r.paymentStatus === "Paid");
-      const pendingList = activeList.filter((r) => r.paymentStatus === "Pending");
+    // ✅ Card stats — SAME cardRecords se (active / inactive / all)
+    const buildCardStats = (mode = "all") => {
+      const activeList = cardRecords.filter((r) => !r.isInactive);
+      const inactiveList = cardRecords.filter((r) => r.isInactive);
+      const scopedList = mode === "active" ? activeList : mode === "inactive" ? inactiveList : cardRecords;
 
-      const totalGrossPayroll = activeList.reduce((s, e) => s + e.finalPay, 0);
-      const totalNetPay = processedList.reduce((s, e) => s + e.finalPay, 0);
-      const totalPendingAmount = pendingList.reduce((s, e) => s + e.finalPay, 0);
-      const totalDeductions = activeList.reduce((s, e) => s + e.deductions, 0);
+      const sum = (arr, key) => arr.reduce((s, e) => s + (e[key] || 0), 0);
+      const processedList = scopedList.filter((r) => r.paymentStatus === "Paid");
+      const pendingList = scopedList.filter((r) => r.paymentStatus === "Pending");
 
-      const completed = processedList.length;
-      const notStartedList = activeList.filter(
-        (e) => e.paymentStatus !== "Paid" && ((e.finalPay || 0) === 0 || (e.presentDays || 0) === 0)
+      const totalGrossPayroll = sum(scopedList, "finalPay");
+      const totalPaidAmount = sum(processedList, "finalPay");
+      const totalPendingAmount = sum(pendingList, "finalPay");
+
+      // Status analytics (frontend statusAnalytics jaisa)
+      const total = scopedList.length;
+      const completedIds = new Set(processedList.map((e) => e.employeeId));
+      const notStartedList = scopedList.filter(
+        (e) => !completedIds.has(e.employeeId) && ((e.finalPay || 0) === 0 || (e.presentDays || 0) === 0)
       );
-      const delayedList = activeList.filter(
-        (e) => e.paymentStatus !== "Paid" && !notStartedList.includes(e) && ((e.manualDeduction || 0) > 0 || (e.lopDays || 0) >= 5)
+      const notStartedIds = new Set(notStartedList.map((e) => e.employeeId));
+      const delayedList = scopedList.filter(
+        (e) => !completedIds.has(e.employeeId) && !notStartedIds.has(e.employeeId) &&
+          ((e.manualDeduction || 0) > 0 || (e.lopDays || 0) >= 5)
       );
-      const inProgressList = activeList.filter(
-        (e) => e.paymentStatus !== "Paid" && !notStartedList.includes(e) && !delayedList.includes(e)
+      const delayedIds = new Set(delayedList.map((e) => e.employeeId));
+      const inProgressList = scopedList.filter(
+        (e) => !completedIds.has(e.employeeId) && !notStartedIds.has(e.employeeId) && !delayedIds.has(e.employeeId)
       );
-
-      const c = completed, ip = inProgressList.length, d = delayedList.length, ns = notStartedList.length;
-      const pct = (n) => (activeList.length > 0 ? ((n / activeList.length) * 100).toFixed(1) : "0.0");
-
-      const donutData = [
-        { name: "Salary Paid", value: c, color: "#10b981", pct: pct(c) },
-        { name: "Salary Pending", value: ip, color: "#f59e0b", pct: pct(ip) },
-        { name: "With Deductions", value: d, color: "#ef4444", pct: pct(d) },
-        { name: "On Hold", value: ns, color: "#3b82f6", pct: pct(ns) },
-      ].filter((x) => x.value > 0);
+      const pct = (n) => (total > 0 ? ((n / total) * 100).toFixed(1) : "0.0");
 
       const statusAnalytics = {
-        total: activeList.length,
-        completed: c, completedPct: pct(c),
-        inProgress: ip, inProgressPct: pct(ip),
-        delayed: d, delayedPct: pct(d),
-        notStarted: ns, notStartedPct: pct(ns),
-        donutData: donutData.length > 0 ? donutData : [{ name: "Salary Pending", value: activeList.length, color: "#f59e0b", pct: "100.0" }],
+        total,
+        completed: processedList.length,   completedPct: pct(processedList.length),
+        inProgress: inProgressList.length, inProgressPct: pct(inProgressList.length),
+        delayed: delayedList.length,       delayedPct: pct(delayedList.length),
+        notStarted: notStartedList.length, notStartedPct: pct(notStartedList.length),
       };
 
       const deptMap = {};
-      activeList.forEach((emp) => {
+      scopedList.forEach((emp) => {
         const dept = emp.department || "General";
         if (!deptMap[dept]) deptMap[dept] = { name: dept, budget: 0, spent: 0, count: 0, paidCount: 0 };
         deptMap[dept].budget += emp.finalPay || 0;
@@ -11602,75 +11729,71 @@ exports.getBulkPayrollData = async (req, res) => {
           deptMap[dept].paidCount += 1;
         }
       });
+      const deptList = Object.values(deptMap).sort((a, b) => b.budget - a.budget);
 
-      const departmentBarData = Object.values(deptMap).sort((a, b) => b.budget - a.budget).slice(0, 6);
-      const progressItems = Object.values(deptMap)
-        .sort((a, b) => b.budget - a.budget)
-        .slice(0, 8)
-        .map((d2) => ({
-          name: d2.name,
-          progress: d2.budget > 0
-            ? Math.min(100, Math.round((d2.spent / d2.budget) * 100))
-            : d2.paidCount === d2.count && d2.count > 0 ? 100 : 0,
-        }));
-
-      const totals = {
-        totalBasic: activeList.reduce((s, e) => s + e.basicPay, 0),
-        totalHra: activeList.reduce((s, e) => s + e.hra, 0),
-        totalConveyance: activeList.reduce((s, e) => s + e.conveyanceAllowance, 0),
-        totalMedical: activeList.reduce((s, e) => s + e.medicalAllowance, 0),
-        totalPerformance: activeList.reduce((s, e) => s + e.performanceAllowance, 0),
-        totalSpecial: activeList.reduce((s, e) => s + e.specialAllowance, 0),
-        totalHolidayAmount: activeList.reduce((s, e) => s + e.holidayAmount, 0),
-        totalOT: activeList.reduce((s, e) => s + e.otAmount, 0),
-        totalCompOffDays: activeList.reduce((s, e) => s + e.compOffDays, 0),
-        totalCompOffAmount: activeList.reduce((s, e) => s + e.compOffAmount, 0),
-        totalLOP: activeList.reduce((s, e) => s + e.lopAmount, 0),
-        totalHalfDayDed: activeList.reduce((s, e) => s + e.halfDayDeduction, 0),
-        totalGMC: activeList.reduce((s, e) => s + e.gmcAmount, 0),
-        totalProfTax: activeList.reduce((s, e) => s + e.profTax, 0),
-        totalOtherDed: activeList.reduce((s, e) => s + e.otherDeductions, 0),
-        totalManualDeduction: activeList.reduce((s, e) => s + e.manualDeduction, 0),
-        totalPresentDays: activeList.reduce((s, e) => s + e.presentDays, 0),
-        totalOTHours: activeList.reduce((s, e) => s + e.totalOtHours, 0),
-      };
+      const totalBasic = sum(scopedList, "basicPay");
+      const totalHra = sum(scopedList, "hra");
+      const totalConveyance = sum(scopedList, "conveyanceAllowance");
+      const totalMedical = sum(scopedList, "medicalAllowance");
+      const totalPerformance = sum(scopedList, "performanceAllowance");
+      const totalSpecial = sum(scopedList, "specialAllowance");
+      const totalAllowances = totalConveyance + totalMedical + totalPerformance + totalSpecial;
+      const totalHolidayAmount = sum(scopedList, "holidayAmount");
+      const totalOT = sum(scopedList, "otAmount");
+      const totalCompOffAmount = sum(scopedList, "compOffAmount");
 
       return {
-        totalEmployees,
+        totalEmployees: total,
         activeEmployees: activeList.length,
         inactiveEmployees: inactiveList.length,
+        allEmployees: cardRecords.length,
         processedCount: processedList.length,
         pendingCount: pendingList.length,
         totalGrossPayroll,
-        totalNetPay,
+        totalNetPay: totalGrossPayroll,   // Total Net Pay card = Gross Payroll amount
+        totalPaidAmount,
         totalPendingAmount,
-        totalDeductions,
-        totalAssignedSalary: recordsList.reduce((s, e) => s + (e.salaryPerMonth || 0), 0),
-        budgetUtilization: totalGrossPayroll > 0 ? ((totalNetPay / totalGrossPayroll) * 100).toFixed(1) : "0.0",
+        totalDeductions: sum(scopedList, "deductions"),
+        totalAssignedSalary: Math.round(sum(scopedList, "salaryPerMonth")),
+        budgetUtilization: totalGrossPayroll > 0 ? ((totalPaidAmount / totalGrossPayroll) * 100).toFixed(1) : "0.0",
         statusAnalytics,
-        departmentBarData,
-        progressItems,
-        totals,
+        departmentBarData: deptList.slice(0, 6),
+        progressItems: deptList.slice(0, 8).map((d) => ({
+          name: d.name,
+          progress: d.budget > 0
+            ? Math.min(100, Math.round((d.spent / d.budget) * 100))
+            : d.paidCount === d.count && d.count > 0 ? 100 : 0,
+        })),
+        totals: {
+          totalBasic, totalHra, totalConveyance, totalMedical, totalPerformance, totalSpecial, totalAllowances,
+          totalHolidayAmount, totalOT,
+          totalCompOffDays: sum(scopedList, "compOffDays"),
+          totalCompOffAmount,
+          totalLOP: sum(scopedList, "lopAmount"),
+          totalHalfDayDed: sum(scopedList, "halfDayDeduction"),
+          totalGMC: sum(scopedList, "gmcAmount"),
+          totalProfTax: sum(scopedList, "profTax"),
+          totalOtherDed: sum(scopedList, "otherDeductions"),
+          totalManualDeduction: sum(scopedList, "manualDeduction"),
+          totalPresentDays: sum(scopedList, "presentDays"),
+          totalLeavesDays: scopedList.reduce((s, e) => s + (e.halfDayWorking || 0) * 0.5, 0),
+          totalWeekoffs: sum(scopedList, "weekOffs"),
+          totalOTHours: sum(scopedList, "totalOtHours"),
+          totalFinalPay: totalGrossPayroll,
+          grandGross: totalBasic + totalHra + totalAllowances + totalHolidayAmount + totalOT + totalCompOffAmount,
+        }
       };
     };
-
-    const dashboardCards = buildCardStats(cardRecords.filter(r => !r.isInactive)); 
-    const payrollPageCards = buildCardStats(cardRecords); 
 
     res.json({
       success: true,
       month,
       daysInMonth,
+      records: cardRecords,   // ✅ frontend seedha isse table + cards dikhaye
       data: {
         employees: employees.map(emp => {
-          // Har employee ke liye uski summary nikalna
           const cleanId = String(emp.employeeId || "").trim();
-          const upperId = cleanId.toUpperCase();
-          const summary = summaryMap[emp.employeeId] || summaryMap[cleanId] || summaryMap[upperId] || {};
-
-          // 👇 INVOICE URL YAHAN BHI ADD KAR DIYA HAI (Taaki frontend list me easily mil sake) 👇
-          const invoiceUrl = `${req.protocol}://${req.get('host')}/api/attendancesummary/download-invoice/${emp.employeeId}?month=${month}`;
-
+          const summary = summaryMap[cleanId] || summaryMap[cleanId.toUpperCase()] || {};
           return {
             _id: emp._id,
             employeeId: emp.employeeId,
@@ -11702,9 +11825,11 @@ exports.getBulkPayrollData = async (req, res) => {
             otherDeductions: emp.otherDeductions || 0,
             status: emp.status || "active",
             isActive: emp.isActive !== false,
+            isHidden: emp.isHidden,
+            hidden: emp.hidden,
             salaryIncrements: emp.salaryIncrements || [],
             paymentStatus: summary.paymentStatus || (isHistorical ? "Paid" : "Pending"),
-            invoiceUrl: invoiceUrl, // 👈 FRONTEND KE LIYE YAHAN BHI ADD KAR DIYA
+            invoiceUrl: `${req.protocol}://${req.get('host')}/api/attendancesummary/download-invoice/${emp.employeeId}?month=${month}`,
           };
         }),
         attendanceByEmployee,
@@ -11716,8 +11841,11 @@ exports.getBulkPayrollData = async (req, res) => {
         shifts: []
       },
       cards: {
-        dashboard: dashboardCards, 
-        payrollPage: payrollPageCards, 
+        dashboard: buildCardStats("active"),
+        payrollPage: buildCardStats("all"),
+        active: buildCardStats("active"),
+        inactive: buildCardStats("inactive"),
+        all: buildCardStats("all"),
       }
     });
 
@@ -11726,7 +11854,6 @@ exports.getBulkPayrollData = async (req, res) => {
     res.status(500).json({ success: false, message: error.message });
   }
 };
-
 
 
 

@@ -613,7 +613,23 @@ router.put("/updatecharges/:id", async (req, res) => {
     });
   }
 });
+// =====================================================================
+//  GET /appointment-slots/getallbookings
+//  ✅ Server-side PAGINATION (fast)  +  calculations bilkul pehle jaise
+//
+//  👉 Apni routes file me purana  router.get("/getallbookings", ...)  poora hata ke
+//     YE POORA BLOCK paste karo (helpers + route dono).  `Appointment` model us file me
+//     pehle se import hona chahiye (purane route me bhi wahi use ho raha tha).
+//
+//  Modes (query params se):
+//    ?options=true            -> dropdown options (Doctors / Referred By / Booked By) - light
+//    ?summary=true + filters  -> cards ke stats + category revenue (poore filtered set pe)
+//    ?page=1&limit=10 + filters (+ narrow=1)  -> sirf ek PAGE ki bookings + pagination
+//    ?unpaged=true + filters  -> saari bookings (CSV export / calculation popup / doctor login)
+//    (koi param nahi)         -> OLD behaviour: saari bookings + stats  (dusre pages ke liye safe)
+// =====================================================================
 
+// ---------- fields jo stats / filters ko chahiye (baaki heavy fields nahi uthate) ----------
 const GB_PROJECTION =
   "isActive paymentStatus paymentType amountPaid categoryPayment services serviceItems " +
   "labItems medicineItems reviews labTotal medicineTotal finalPayable finalPayableAmount " +
@@ -622,6 +638,14 @@ const GB_PROJECTION =
 const gbEscape = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // ---------- service classification (same as before) ----------
+// ✅ Service ka net amount (per-service discount ke baad) — frontend ke svcNetPrice jaisa
+const gbSvcNet = (s) => {
+  const price = Number(s?.price) || 0;
+  const d = Number(s?.discount) || 0;
+  const disc = s?.discountType === "%" ? (price * d) / 100 : d;
+  return Math.max(0, price - disc);
+};
+
 const gbClassifyService = (svc) => {
   if (!svc) return "clinic";
   const cat = (svc.category || svc.serviceCategory || svc.type || "").toString().toLowerCase();
@@ -662,7 +686,7 @@ const gbMigrateCategoryPayment = (booking) => {
     let c = "clinic";
     if (cat.includes("pharm") || cat.includes("medic") || name.includes("pharm") || name.includes("medic")) c = "pharmacy";
     else if (cat.includes("lab") || cat.includes("test") || name.includes("lab") || name.includes("test")) c = "lab";
-    const price = Number(s.price) || 0;
+    const price = gbSvcNet(s);
     if (c === "lab") lab += price;
     else if (c === "pharmacy") pharmacy += price;
     else clinic += price;
@@ -716,7 +740,7 @@ const gbDerive = (b) => {
   const reviewServicesTotal = reviewsArray.reduce((sum, r) => sum + (Number(r.price) || 0), 0);
 
   const servicesArray = Array.isArray(b.services) ? b.services : [];
-  const servicesTotal = servicesArray.reduce((sum, s) => sum + (Number(s.price) || 0), 0);
+  const servicesTotal = servicesArray.reduce((sum, s) => sum + gbSvcNet(s), 0);
 
   const originalFinalPayable =
     Number(b.finalPayable) || Number(b.finalPayableAmount) || Number(b.grandTotal) ||
@@ -955,6 +979,9 @@ const gbGetBookingServices = (booking) => {
     return {
       name: s.name || "Service",
       price: Number(s.price) || 0,
+      discount: Number(s.discount) || 0,
+      discountType: s.discountType || "₹",
+      paidAmount: Number(s.paidAmount) || 0,
       category: s.category || s.serviceCategory || s.type || "",
       paymentStatus: normalizedStatus,
       paymentMode: s.paymentMode || "N/A",
@@ -986,7 +1013,7 @@ const gbGetAmountBreakdown = (booking) => {
 
   services.forEach((s) => {
     const cat = gbClassifyService(s);
-    const price = Number(s.price) || 0;
+    const price = gbSvcNet(s);
     if (s.isReviewService) clinic += price;
     else if (cat === "lab") lab += price;
     else if (cat === "pharmacy") pharmacy += price;
@@ -1028,7 +1055,7 @@ const gbGetCategoryStatuses = (booking) => {
         return m && m !== "n/a";
       });
       if (hasExplicit && clinicItems.length > 0) {
-        paidAmt = clinicItems.reduce((sum, item) => sum + ((item.paymentStatus || "").toLowerCase() === "paid" ? (Number(item.price) || 0) : 0), 0);
+        paidAmt = clinicItems.reduce((sum, item) => sum + ((item.paymentStatus || "").toLowerCase() === "paid" ? gbSvcNet(item) : 0), 0);
       } else {
         paidAmt = Number(stored?.clinic?.paidAmount) || 0;
       }
@@ -1082,6 +1109,10 @@ const gbToClientShape = (b, d) => {
     return {
       name: s.name || "Service",
       price: Number(s.price) || 0,
+      discount: Number(s.discount) || 0,
+      discountType: s.discountType || "₹",
+      paidAmount: Number(s.paidAmount) || 0,
+      transactionId: s.transactionId || "",
       category: s.category || s.serviceCategory || s.type || "",
       paymentStatus: fallback,
       paymentMode: s.paymentMode || "N/A",
@@ -1102,7 +1133,7 @@ const gbToClientShape = (b, d) => {
       }))
       : [];
 
-  const servicesTotal = normalizedServices.reduce((sum, s) => sum + (Number(s.price) || 0), 0);
+  const servicesTotal = normalizedServices.reduce((sum, s) => sum + gbSvcNet(s), 0);
   const subtotal = Number(d.newSubtotal) || servicesTotal;
   const commissionAmount = Number(b.commissionAmount) || 0;
   const discount = Number(b.discount) || 0;
@@ -1158,7 +1189,7 @@ const gbAccumulateCategoryRevenue = (result, booking) => {
         clinicItems.forEach((item) => {
           const isPaid = (item.paymentStatus || "").toLowerCase() === "paid";
           if (!isPaid) return;
-          const amt = Number(item.price) || 0;
+          const amt = gbSvcNet(item);
           gbAddToRevenueBucket(result.clinic, item.paymentMode, amt);
           clinicPaidDistributed += amt;
         });
@@ -1270,7 +1301,7 @@ const gbSummarize = (docs) => {
 
     let clinic = 0, lab = 0, pharmacy = 0;
     baseServices.forEach((s) => {
-      const price = Number(s.price) || 0;
+      const price = gbSvcNet(s);
       if (price <= 0) return;
       const cat = gbClassifyService(s);
       if (cat === "lab") lab += price;
@@ -1328,7 +1359,7 @@ const gbSummarize = (docs) => {
       clinicServicesForMode.forEach((svc) => {
         const isPaid = (svc.paymentStatus || "").toLowerCase() === "paid";
         if (!isPaid) return;
-        const price = Number(svc.price) || 0;
+        const price = gbSvcNet(svc);
         addToBucket(categoryBreakdown.clinic, svc.paymentMode, price);
         clinicPaidDistributed += price;
       });
@@ -1519,7 +1550,6 @@ router.get("/getallbookings", async (req, res) => {
     });
   }
 });
-
 
 // ═══════════════════════════════════════════════════════
 // HELPERS (backend-side)
@@ -5044,8 +5074,6 @@ router.put("/updatelabtotal/:id", async (req, res) => {
 // ✅ "Pending" replaced with "Due" everywhere
 // ============================================================
 
-
-
 router.post("/book", async (req, res) => {
   try {
     const {
@@ -5068,6 +5096,7 @@ router.post("/book", async (req, res) => {
       patientDob,
       patientTitle,
       patientAddress,
+      patientLandmark, // ✅ NEW
       patientCity,
       patientPincode,
       patientPhone,
@@ -5458,6 +5487,7 @@ router.post("/book", async (req, res) => {
       patientPhone: patientPhone || "",
       patientEmail: patientEmail || "",
       patientAddress: patientAddress || "",
+      patientLandmark: patientLandmark || "", // ✅ NEW
       patientCity: patientCity || "",
       patientPincode: patientPincode || "",
       patientBloodGroup: patientBloodGroup || "",
@@ -5488,6 +5518,10 @@ router.post("/book", async (req, res) => {
         serviceId: s.serviceId || s._id || undefined,
         name: s.name || "Service",
         price: Number(s.price) || 0,
+        discount: Number(s.discount) || 0,                 // ✅ NEW: per-service discount
+        discountType: s.discountType === "%" ? "%" : "₹",  // ✅ NEW
+        paidAmount: Number(s.paidAmount) || 0,             // ✅ NEW
+        transactionId: s.transactionId || "",              // ✅ NEW
         description: s.description || "",
         category: s.category || "", // ✅ pehle drop ho raha tha
         paymentStatus:
@@ -5786,6 +5820,9 @@ router.post("/book", async (req, res) => {
     });
   }
 });
+
+
+
 
 // ============================================================
 // POST /appointment-slots/book-online — Online Booking + Razorpay + WhatsApp
@@ -6501,7 +6538,6 @@ router.post("/book-online", onlineUploadFields, async (req, res) => {
 });
 
 
-
 router.put("/updateop/:bookingId", async (req, res) => {
   try {
     const { bookingId } = req.params;
@@ -6518,7 +6554,7 @@ router.put("/updateop/:bookingId", async (req, res) => {
     const {
       slotId, appointmentDate, doctorId,
       patientTitle, patientName, patientAge, patientDob, patientGender, patientPhone, patientEmail,
-      patientAddress, patientCity, patientPincode, purpose, symptoms, paymentType, paymentStatus, partialAmount,
+      patientAddress, patientLandmark, patientCity, patientPincode, purpose, symptoms, paymentType, paymentStatus, partialAmount,
       referredByCustomer, referredByDoctor, referralCustomerId, referralDoctorId, referralContactId, referredBy,
       referralCommission, referralCommissionType, discount, discountType,
       subtotal: clientSubtotal, commissionAmount: clientCommissionAmount, finalPayable: clientFinalPayable,
@@ -6549,12 +6585,21 @@ router.put("/updateop/:bookingId", async (req, res) => {
 
     // ===== NORMALIZE SERVICES =====
     const finalServices = (Array.isArray(serviceItems) && serviceItems.length > 0 && serviceItems) || (Array.isArray(services) && services.length > 0 && services) || [];
+    // ✅ per-service net amount (discount: ₹ ya %) — Lab items jaisa hi
+    const svcNet = (s) => {
+      const price = Number(s.price) || 0;
+      const d = Number(s.discount) || 0;
+      const disc = s.discountType === "%" ? (price * d) / 100 : d;
+      return Math.max(0, price - disc);
+    };
     const normalizedServices = finalServices.map((s) => ({
       serviceId: s.serviceId || s._id || "",
       name: s.name || "Service",
       price: Number(s.price) || 0,
-      paidAmount: Number(s.paidAmount) || (s.paymentStatus === "Paid" ? Number(s.price) || 0 : 0),
+      paidAmount: Number(s.paidAmount) || (s.paymentStatus === "Paid" ? svcNet(s) : 0),
       discount: Number(s.discount) || 0,
+      discountType: s.discountType === "%" ? "%" : "₹",
+      transactionId: s.transactionId || "",
       description: s.description || "",
       category: s.category || s.serviceCategory || s.type || "",
       paymentMode: s.paymentMode || "",
@@ -6617,7 +6662,7 @@ router.put("/updateop/:bookingId", async (req, res) => {
       : [];
     // ===== COMPUTE FINANCIALS =====
     // Note: Total = Price - Discount
-    const servicesTotal = normalizedServices.reduce((sum, s) => sum + Math.max(0, (s.price || 0) - (s.discount || 0)), 0);
+    const servicesTotal = normalizedServices.reduce((sum, s) => sum + svcNet(s), 0);
     // 👈 NAYA: discountType ke hisaab se total calculate karo
     const computedLabFromItems = normalizedLabItems.reduce((sum, x) => {
       const price = Number(x.price) || 0;
@@ -6679,6 +6724,7 @@ router.put("/updateop/:bookingId", async (req, res) => {
       patientAge: patientAge ?? existing.patientAge, patientDob: patientDob || "",
       patientGender: patientGender || existing.patientGender, patientPhone: patientPhone || existing.patientPhone,
       patientEmail: patientEmail || "", patientAddress: patientAddress || "",
+      patientLandmark: patientLandmark ?? existing.patientLandmark ?? "",
       patientCity: patientCity || existing.patientCity || "", patientPincode: patientPincode || existing.patientPincode || "",
       purpose: purpose || "", symptoms: symptoms || "",
       paymentType: paymentType || "cash", paymentStatus: finalPaymentStatus,
@@ -6709,7 +6755,7 @@ router.put("/updateop/:bookingId", async (req, res) => {
     const forceSet = { ...updateData };
     delete forceSet.patientTitle; delete forceSet.patientName; delete forceSet.patientAge;
     delete forceSet.patientDob; delete forceSet.patientGender; delete forceSet.patientPhone;
-    delete forceSet.patientEmail; delete forceSet.patientAddress; delete forceSet.patientCity;
+    delete forceSet.patientEmail; delete forceSet.patientAddress; delete forceSet.patientLandmark; delete forceSet.patientCity;
     delete forceSet.patientPincode; delete forceSet.purpose; delete forceSet.symptoms;
 
     await Appointment.updateOne({ _id: bookingId }, { $set: forceSet });
@@ -6729,6 +6775,8 @@ router.put("/updateop/:bookingId", async (req, res) => {
     return res.status(500).json({ success: false, message: error.message });
   }
 });
+
+
 
 router.put("/updatecharges/:id", async (req, res) => {
   try {

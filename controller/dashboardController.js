@@ -4,6 +4,34 @@ const Attendance = require("../models/Attendance");
 const Shift = require("../models/Shift");
 const Leave = require("../models/Leave");
 
+// ✅ Safe Holiday import
+let Holiday = null;
+try {
+  Holiday = require("../models/Holiday");
+} catch (e) {
+  console.warn("⚠️ Holiday model not found — holidays: []");
+}
+
+// ======================================================
+// ✅ TIMEZONE HELPERS — IST-Safe (server jahan bhi ho, same result)
+// ======================================================
+
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000; // +5:30 in ms
+
+const getISTDate = (d) => {
+  if (!d) return null;
+  const date = new Date(d);
+  if (isNaN(date.getTime())) return null;
+  return new Date(date.toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
+};
+
+const toDateKey = (d) => {
+  const ist = getISTDate(d);
+  if (!ist) return "";
+  return `${ist.getFullYear()}-${String(ist.getMonth() + 1).padStart(2, "0")}-${String(ist.getDate()).padStart(2, "0")}`;
+};
+
+const toDateKeyStr = (d) => toDateKey(d);
 
 // ======================================================
 // GET TOP PERFORMERS
@@ -12,18 +40,13 @@ const Leave = require("../models/Leave");
 const getTopPerformers = async (req, res) => {
   try {
     const now = new Date();
+    const nowIST = getISTDate(now);
+    const month = Number(req.query.month) || nowIST.getMonth() + 1;
+    const year = Number(req.query.year) || nowIST.getFullYear();
 
-    const month =
-      Number(req.query.month) || now.getMonth() + 1;
-
-    const year =
-      Number(req.query.year) || now.getFullYear();
-
-    const startDate = new Date(year, month - 1, 1);
-    startDate.setHours(0, 0, 0, 0);
-
-    const endDate = new Date(year, month, 0);
-    endDate.setHours(23, 59, 59, 999);
+    // ✅ IST month range → UTC
+    const startDate = new Date(Date.UTC(year, month - 1, 1) - IST_OFFSET_MS);
+    const endDate = new Date(Date.UTC(year, month, 1) - IST_OFFSET_MS - 1);
 
     const totalDays = new Date(year, month, 0).getDate();
 
@@ -40,285 +63,12 @@ const getTopPerformers = async (req, res) => {
     }
 
     const attendanceRecords = await Attendance.find({
-      createdAt: { $gte: startDate, $lte: endDate },
+      checkInTime: { $gte: startDate, $lte: endDate },
     }).lean();
 
     const shifts = await Shift.find({ isActive: true }).lean();
 
     const performers = employees.map((employee) => {
-
-      const employeeId = String(employee.employeeId);
-
-      const employeeAttendance = attendanceRecords.filter(
-        (attendance) => String(attendance.employeeId) === employeeId
-      );
-
-      let shiftHours = Number(employee.shiftHours);
-      if (!shiftHours || shiftHours <= 0) {
-        shiftHours = 8;
-      }
-
-      let weekOffCount = Number(employee.weekOffCount) || 0;
-      weekOffCount = Math.min(Math.max(weekOffCount, 0), totalDays);
-
-      const expectedWorkingDays = Math.max(totalDays - weekOffCount, 0);
-
-      const presentDates = new Set();
-
-      employeeAttendance.forEach((attendance) => {
-        if (
-          attendance.checkInTime ||
-          attendance.checkOutTime ||
-          attendance.status === "checked-in" ||
-          attendance.status === "checked-out" ||
-          attendance.status === "on-break"
-        ) {
-          const attendanceDate = new Date(
-            attendance.checkInTime ||
-            attendance.checkOutTime ||
-            attendance.createdAt
-          );
-
-          const dateKey = `${attendanceDate.getFullYear()}-${String(
-            attendanceDate.getMonth() + 1
-          ).padStart(2, "0")}-${String(
-            attendanceDate.getDate()
-          ).padStart(2, "0")}`;
-
-          presentDates.add(dateKey);
-        }
-      });
-
-      const presentDays = presentDates.size;
-
-      const absentDays = Math.max(expectedWorkingDays - presentDays, 0);
-
-      let workingDaysScore = 0;
-      if (expectedWorkingDays > 0) {
-        workingDaysScore = (presentDays / expectedWorkingDays) * 100;
-      }
-      workingDaysScore = Math.min(Math.max(workingDaysScore, 0), 100);
-
-      let actualWorkingHours = 0;
-      employeeAttendance.forEach((attendance) => {
-        actualWorkingHours += Number(attendance.workingHours) || 0;
-      });
-
-      const expectedWorkingHours = expectedWorkingDays * shiftHours;
-
-      let workingHoursScore = 0;
-      if (expectedWorkingHours > 0) {
-        workingHoursScore = (actualWorkingHours / expectedWorkingHours) * 100;
-      }
-      workingHoursScore = Math.min(Math.max(workingHoursScore, 0), 100);
-
-      const employeeShifts = shifts.filter(
-        (shift) =>
-          String(shift.employeeAssignment?.employeeId) === employeeId ||
-          String(shift.employeeId) === employeeId
-      );
-
-      const getShiftTimes = (shift) => {
-        let startTime = null;
-        let endTime = null;
-
-        if (!shift) return { startTime, endTime };
-
-        startTime = shift.employeeAssignment?.startTime || null;
-        endTime = shift.employeeAssignment?.endTime || null;
-
-        if (!startTime) startTime = shift.timeSlots?.[0]?.startTime || null;
-        if (!endTime) endTime = shift.timeSlots?.[0]?.endTime || null;
-
-        if (!startTime) startTime = shift.startTime || null;
-        if (!endTime) endTime = shift.endTime || null;
-
-        return { startTime, endTime };
-      };
-
-      const defaultShift = employeeShifts[0] || null;
-      const defaultShiftTimes = getShiftTimes(defaultShift);
-
-      let lateComingDays = 0;
-      const lateComingDetails = [];
-      const checkedLateDates = new Set();
-
-      employeeAttendance.forEach((attendance) => {
-        if (!attendance.checkInTime) return;
-
-        const checkIn = new Date(attendance.checkInTime);
-
-        const dateKey = `${checkIn.getFullYear()}-${String(
-          checkIn.getMonth() + 1
-        ).padStart(2, "0")}-${String(checkIn.getDate()).padStart(2, "0")}`;
-
-        if (checkedLateDates.has(dateKey)) return;
-        checkedLateDates.add(dateKey);
-
-        let selectedShift = defaultShift;
-
-        const matchingShifts = employeeShifts
-          .filter((shift) => {
-            const effectiveFrom = shift.employeeAssignment?.effectiveFrom;
-            if (!effectiveFrom) return false;
-            return new Date(effectiveFrom) <= checkIn;
-          })
-          .sort((a, b) => {
-            const dateA = new Date(a.employeeAssignment?.effectiveFrom || 0);
-            const dateB = new Date(b.employeeAssignment?.effectiveFrom || 0);
-            return dateB - dateA;
-          });
-
-        if (matchingShifts.length) {
-          selectedShift = matchingShifts[0];
-        }
-
-        const { startTime, endTime } = getShiftTimes(selectedShift);
-
-        if (!startTime) return;
-
-        const timeParts = String(startTime).split(":").map(Number);
-        if (
-          timeParts.length < 2 ||
-          Number.isNaN(timeParts[0]) ||
-          Number.isNaN(timeParts[1])
-        ) return;
-
-        const shiftStart = new Date(checkIn);
-        shiftStart.setHours(timeParts[0], timeParts[1], 0, 0);
-
-        const graceTime = new Date(shiftStart.getTime() + 5 * 60 * 1000);
-
-        if (checkIn > shiftStart) {
-          lateComingDays++;
-
-          const lateByMinutes = Math.floor((checkIn - shiftStart) / 60000);
-
-          lateComingDetails.push({
-            date: dateKey,
-            shiftType: selectedShift?.shiftType || employee.shiftType || null,
-            shiftName: selectedShift?.shiftName || null,
-            shiftStartTime: startTime,
-            shiftEndTime: endTime,
-            shiftStart: shiftStart.toISOString(),
-            graceTime: graceTime.toISOString(),
-            checkInTime: checkIn.toISOString(),
-            lateByMinutes,
-          });
-        }
-      });
-
-      let lateComingScore = 100;
-      if (expectedWorkingDays > 0) {
-        lateComingScore =
-          ((expectedWorkingDays - lateComingDays) / expectedWorkingDays) * 100;
-      }
-      lateComingScore = Math.max(0, Math.min(lateComingScore, 100));
-
-      const totalScore = lateComingScore + workingDaysScore + workingHoursScore;
-      const performancePercentage = totalScore / 3;
-
-      return {
-        employeeId: employee._id,
-        employeeCode: employee.employeeId,
-        name: employee.name,
-        email: employee.email,
-        department: employee.department,
-        shiftType: employee.shiftType,
-        shiftHours,
-        shiftStartTime: defaultShiftTimes.startTime,
-        shiftEndTime: defaultShiftTimes.endTime,
-        month,
-        year,
-        totalDays,
-        weekOffCount,
-        expectedWorkingDays,
-        presentDays,
-        absentDays,
-        lateComingDays,
-        lateComingDetails,
-        expectedWorkingHours: Number(expectedWorkingHours.toFixed(2)),
-        actualWorkingHours: Number(actualWorkingHours.toFixed(2)),
-        lateComingScore: Number(lateComingScore.toFixed(2)),
-        workingDaysScore: Number(workingDaysScore.toFixed(2)),
-        workingHoursScore: Number(workingHoursScore.toFixed(2)),
-        totalScore: Number(totalScore.toFixed(2)),
-        performancePercentage: Number(performancePercentage.toFixed(2)),
-      };
-    });
-
-    performers.sort((a, b) => {
-      if (b.performancePercentage !== a.performancePercentage) {
-        return b.performancePercentage - a.performancePercentage;
-      }
-      if (b.presentDays !== a.presentDays) {
-        return b.presentDays - a.presentDays;
-      }
-      if (b.actualWorkingHours !== a.actualWorkingHours) {
-        return b.actualWorkingHours - a.actualWorkingHours;
-      }
-      return a.lateComingDays - b.lateComingDays;
-    });
-
-    const topPerformers = performers.slice(0, 5);
-
-    return res.status(200).json({
-      success: true,
-      month,
-      year,
-      totalEmployees: employees.length,
-      performers: topPerformers,
-    });
-
-  } catch (error) {
-    console.error("Top Performers Error:", error);
-    return res.status(500).json({
-      success: false,
-      message: "Failed to calculate top performers",
-      error: error.message,
-    });
-  }
-};
-
-
-// ======================================================
-// GET ALL PERFORMERS
-// ======================================================
-
-const getAllPerformers = async (req, res) => {
-  try {
-    const now = new Date();
-    const month = Number(req.query.month) || now.getMonth() + 1;
-    const year = Number(req.query.year) || now.getFullYear();
-
-    const startDate = new Date(year, month - 1, 1);
-    startDate.setHours(0, 0, 0, 0);
-
-    const endDate = new Date(year, month, 0);
-    endDate.setHours(23, 59, 59, 999);
-
-    const totalDays = new Date(year, month, 0).getDate();
-
-    const employees = await Employee.find({ status: "active" }).lean();
-
-    if (!employees.length) {
-      return res.status(200).json({
-        success: true,
-        month,
-        year,
-        totalEmployees: 0,
-        performers: [],
-      });
-    }
-
-    const attendanceRecords = await Attendance.find({
-      createdAt: { $gte: startDate, $lte: endDate },
-    }).lean();
-
-    const shifts = await Shift.find({ isActive: true }).lean();
-
-    const performers = employees.map((employee) => {
-
       const employeeId = String(employee.employeeId);
 
       const employeeAttendance = attendanceRecords.filter(
@@ -343,22 +93,14 @@ const getAllPerformers = async (req, res) => {
           attendance.status === "checked-out" ||
           attendance.status === "on-break"
         ) {
-          const attendanceDate = new Date(
-            attendance.checkInTime ||
-            attendance.checkOutTime ||
-            attendance.createdAt
+          const dk = toDateKey(
+            attendance.checkInTime || attendance.checkOutTime || attendance.createdAt
           );
-
-          const dateKey = `${attendanceDate.getFullYear()}-${String(
-            attendanceDate.getMonth() + 1
-          ).padStart(2, "0")}-${String(attendanceDate.getDate()).padStart(2, "0")}`;
-
-          presentDates.add(dateKey);
+          if (dk) presentDates.add(dk);
         }
       });
 
       const presentDays = presentDates.size;
-
       const absentDays = Math.max(expectedWorkingDays - presentDays, 0);
 
       let workingDaysScore = 0;
@@ -413,22 +155,21 @@ const getAllPerformers = async (req, res) => {
       employeeAttendance.forEach((attendance) => {
         if (!attendance.checkInTime) return;
 
-        const checkIn = new Date(attendance.checkInTime);
+        const checkInIST = getISTDate(attendance.checkInTime);
+        if (!checkInIST) return;
+        const dk = toDateKey(attendance.checkInTime);
+        if (!dk) return;
 
-        const dateKey = `${checkIn.getFullYear()}-${String(
-          checkIn.getMonth() + 1
-        ).padStart(2, "0")}-${String(checkIn.getDate()).padStart(2, "0")}`;
-
-        if (checkedLateDates.has(dateKey)) return;
-        checkedLateDates.add(dateKey);
+        if (checkedLateDates.has(dk)) return;
+        checkedLateDates.add(dk);
 
         let selectedShift = defaultShift;
 
-        const matchingShift = employeeShifts
+        const matchingShifts = employeeShifts
           .filter((shift) => {
             const effectiveFrom = shift.employeeAssignment?.effectiveFrom;
             if (!effectiveFrom) return false;
-            return new Date(effectiveFrom) <= checkIn;
+            return new Date(effectiveFrom) <= checkInIST;
           })
           .sort((a, b) => {
             const dateA = new Date(a.employeeAssignment?.effectiveFrom || 0);
@@ -436,12 +177,9 @@ const getAllPerformers = async (req, res) => {
             return dateB - dateA;
           });
 
-        if (matchingShift.length > 0) {
-          selectedShift = matchingShift[0];
-        }
+        if (matchingShifts.length) selectedShift = matchingShifts[0];
 
         const { startTime, endTime } = getShiftTimes(selectedShift);
-
         if (!startTime) return;
 
         const timeParts = String(startTime).split(":").map(Number);
@@ -449,27 +187,24 @@ const getAllPerformers = async (req, res) => {
           timeParts.length < 2 ||
           Number.isNaN(timeParts[0]) ||
           Number.isNaN(timeParts[1])
-        ) return;
+        )
+          return;
 
-        const shiftStart = new Date(checkIn);
-        shiftStart.setHours(timeParts[0], timeParts[1], 0, 0);
+        // ✅ IST minutes comparison
+        const checkInMinutes = checkInIST.getHours() * 60 + checkInIST.getMinutes();
+        const shiftStartMinutes = timeParts[0] * 60 + timeParts[1];
 
-        const graceTime = new Date(shiftStart.getTime() + 5 * 60 * 1000);
-
-        if (checkIn > shiftStart) {
+        if (checkInMinutes > shiftStartMinutes) {
           lateComingDays++;
-
-          const lateByMinutes = Math.floor((checkIn - shiftStart) / 60000);
+          const lateByMinutes = checkInMinutes - shiftStartMinutes;
 
           lateComingDetails.push({
-            date: dateKey,
+            date: dk,
             shiftType: selectedShift?.shiftType || employee.shiftType || null,
             shiftName: selectedShift?.shiftName || null,
             shiftStartTime: startTime,
             shiftEndTime: endTime,
-            shiftStart: shiftStart.toISOString(),
-            graceTime: graceTime.toISOString(),
-            checkInTime: checkIn.toISOString(),
+            checkInTime: attendance.checkInTime,
             lateByMinutes,
           });
         }
@@ -515,15 +250,253 @@ const getAllPerformers = async (req, res) => {
     });
 
     performers.sort((a, b) => {
-      if (b.performancePercentage !== a.performancePercentage) {
+      if (b.performancePercentage !== a.performancePercentage)
         return b.performancePercentage - a.performancePercentage;
-      }
-      if (b.presentDays !== a.presentDays) {
-        return b.presentDays - a.presentDays;
-      }
-      if (b.actualWorkingHours !== a.actualWorkingHours) {
+      if (b.presentDays !== a.presentDays) return b.presentDays - a.presentDays;
+      if (b.actualWorkingHours !== a.actualWorkingHours)
         return b.actualWorkingHours - a.actualWorkingHours;
+      return a.lateComingDays - b.lateComingDays;
+    });
+
+    const topPerformers = performers.slice(0, 5);
+
+    return res.status(200).json({
+      success: true,
+      month,
+      year,
+      totalEmployees: employees.length,
+      performers: topPerformers,
+    });
+  } catch (error) {
+    console.error("Top Performers Error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to calculate top performers",
+      error: error.message,
+    });
+  }
+};
+
+// ======================================================
+// GET ALL PERFORMERS
+// ======================================================
+
+const getAllPerformers = async (req, res) => {
+  try {
+    const now = new Date();
+    const nowIST = getISTDate(now);
+    const month = Number(req.query.month) || nowIST.getMonth() + 1;
+    const year = Number(req.query.year) || nowIST.getFullYear();
+
+    const startDate = new Date(Date.UTC(year, month - 1, 1) - IST_OFFSET_MS);
+    const endDate = new Date(Date.UTC(year, month, 1) - IST_OFFSET_MS - 1);
+
+    const totalDays = new Date(year, month, 0).getDate();
+
+    const employees = await Employee.find({ status: "active" }).lean();
+
+    if (!employees.length) {
+      return res.status(200).json({
+        success: true,
+        month,
+        year,
+        totalEmployees: 0,
+        performers: [],
+      });
+    }
+
+    const attendanceRecords = await Attendance.find({
+      checkInTime: { $gte: startDate, $lte: endDate },
+    }).lean();
+
+    const shifts = await Shift.find({ isActive: true }).lean();
+
+    const performers = employees.map((employee) => {
+      const employeeId = String(employee.employeeId);
+
+      const employeeAttendance = attendanceRecords.filter(
+        (attendance) => String(attendance.employeeId) === employeeId
+      );
+
+      let shiftHours = Number(employee.shiftHours);
+      if (!shiftHours || shiftHours <= 0) shiftHours = 8;
+
+      let weekOffCount = Number(employee.weekOffCount) || 0;
+      weekOffCount = Math.min(Math.max(weekOffCount, 0), totalDays);
+
+      const expectedWorkingDays = Math.max(totalDays - weekOffCount, 0);
+
+      const presentDates = new Set();
+
+      employeeAttendance.forEach((attendance) => {
+        if (
+          attendance.checkInTime ||
+          attendance.checkOutTime ||
+          attendance.status === "checked-in" ||
+          attendance.status === "checked-out" ||
+          attendance.status === "on-break"
+        ) {
+          const dk = toDateKey(
+            attendance.checkInTime || attendance.checkOutTime || attendance.createdAt
+          );
+          if (dk) presentDates.add(dk);
+        }
+      });
+
+      const presentDays = presentDates.size;
+      const absentDays = Math.max(expectedWorkingDays - presentDays, 0);
+
+      let workingDaysScore = 0;
+      if (expectedWorkingDays > 0) {
+        workingDaysScore = (presentDays / expectedWorkingDays) * 100;
       }
+      workingDaysScore = Math.min(Math.max(workingDaysScore, 0), 100);
+
+      let actualWorkingHours = 0;
+      employeeAttendance.forEach((attendance) => {
+        actualWorkingHours += Number(attendance.workingHours) || 0;
+      });
+
+      const expectedWorkingHours = expectedWorkingDays * shiftHours;
+
+      let workingHoursScore = 0;
+      if (expectedWorkingHours > 0) {
+        workingHoursScore = (actualWorkingHours / expectedWorkingHours) * 100;
+      }
+      workingHoursScore = Math.min(Math.max(workingHoursScore, 0), 100);
+
+      const employeeShifts = shifts.filter(
+        (shift) =>
+          String(shift.employeeAssignment?.employeeId) === employeeId ||
+          String(shift.employeeId) === employeeId
+      );
+
+      const getShiftTimes = (shift) => {
+        let startTime = null;
+        let endTime = null;
+        if (!shift) return { startTime, endTime };
+
+        startTime = shift.employeeAssignment?.startTime || null;
+        endTime = shift.employeeAssignment?.endTime || null;
+
+        if (!startTime) startTime = shift.timeSlots?.[0]?.startTime || null;
+        if (!endTime) endTime = shift.timeSlots?.[0]?.endTime || null;
+
+        if (!startTime) startTime = shift.startTime || null;
+        if (!endTime) endTime = shift.endTime || null;
+
+        return { startTime, endTime };
+      };
+
+      const defaultShift = employeeShifts[0] || null;
+      const defaultShiftTimes = getShiftTimes(defaultShift);
+
+      let lateComingDays = 0;
+      const lateComingDetails = [];
+      const checkedLateDates = new Set();
+
+      employeeAttendance.forEach((attendance) => {
+        if (!attendance.checkInTime) return;
+
+        const checkInIST = getISTDate(attendance.checkInTime);
+        if (!checkInIST) return;
+        const dk = toDateKey(attendance.checkInTime);
+        if (!dk) return;
+
+        if (checkedLateDates.has(dk)) return;
+        checkedLateDates.add(dk);
+
+        let selectedShift = defaultShift;
+
+        const matchingShift = employeeShifts
+          .filter((shift) => {
+            const effectiveFrom = shift.employeeAssignment?.effectiveFrom;
+            if (!effectiveFrom) return false;
+            return new Date(effectiveFrom) <= checkInIST;
+          })
+          .sort((a, b) => {
+            const dateA = new Date(a.employeeAssignment?.effectiveFrom || 0);
+            const dateB = new Date(b.employeeAssignment?.effectiveFrom || 0);
+            return dateB - dateA;
+          });
+
+        if (matchingShift.length > 0) selectedShift = matchingShift[0];
+
+        const { startTime, endTime } = getShiftTimes(selectedShift);
+        if (!startTime) return;
+
+        const timeParts = String(startTime).split(":").map(Number);
+        if (
+          timeParts.length < 2 ||
+          Number.isNaN(timeParts[0]) ||
+          Number.isNaN(timeParts[1])
+        )
+          return;
+
+        const checkInMinutes = checkInIST.getHours() * 60 + checkInIST.getMinutes();
+        const shiftStartMinutes = timeParts[0] * 60 + timeParts[1];
+
+        if (checkInMinutes > shiftStartMinutes) {
+          lateComingDays++;
+          const lateByMinutes = checkInMinutes - shiftStartMinutes;
+
+          lateComingDetails.push({
+            date: dk,
+            shiftType: selectedShift?.shiftType || employee.shiftType || null,
+            shiftName: selectedShift?.shiftName || null,
+            shiftStartTime: startTime,
+            shiftEndTime: endTime,
+            checkInTime: attendance.checkInTime,
+            lateByMinutes,
+          });
+        }
+      });
+
+      let lateComingScore = 100;
+      if (expectedWorkingDays > 0) {
+        lateComingScore =
+          ((expectedWorkingDays - lateComingDays) / expectedWorkingDays) * 100;
+      }
+      lateComingScore = Math.max(0, Math.min(lateComingScore, 100));
+
+      const totalScore = lateComingScore + workingDaysScore + workingHoursScore;
+      const performancePercentage = totalScore / 3;
+
+      return {
+        employeeId: employee._id,
+        employeeCode: employee.employeeId,
+        name: employee.name,
+        email: employee.email,
+        department: employee.department,
+        shiftType: employee.shiftType,
+        shiftHours,
+        shiftStartTime: defaultShiftTimes.startTime,
+        shiftEndTime: defaultShiftTimes.endTime,
+        month,
+        year,
+        totalDays,
+        weekOffCount,
+        expectedWorkingDays,
+        presentDays,
+        absentDays,
+        lateComingDays,
+        lateComingDetails,
+        expectedWorkingHours: Number(expectedWorkingHours.toFixed(2)),
+        actualWorkingHours: Number(actualWorkingHours.toFixed(2)),
+        lateComingScore: Number(lateComingScore.toFixed(2)),
+        workingDaysScore: Number(workingDaysScore.toFixed(2)),
+        workingHoursScore: Number(workingHoursScore.toFixed(2)),
+        totalScore: Number(totalScore.toFixed(2)),
+        performancePercentage: Number(performancePercentage.toFixed(2)),
+      };
+    });
+
+    performers.sort((a, b) => {
+      if (b.performancePercentage !== a.performancePercentage)
+        return b.performancePercentage - a.performancePercentage;
+      if (b.presentDays !== a.presentDays) return b.presentDays - a.presentDays;
+      if (b.actualWorkingHours !== a.actualWorkingHours)
+        return b.actualWorkingHours - a.actualWorkingHours;
       return a.lateComingDays - b.lateComingDays;
     });
 
@@ -534,7 +507,6 @@ const getAllPerformers = async (req, res) => {
       totalEmployees: employees.length,
       performers,
     });
-
   } catch (error) {
     console.error("Get All Performers Error:", error);
     return res.status(500).json({
@@ -545,27 +517,28 @@ const getAllPerformers = async (req, res) => {
   }
 };
 
-
 // ======================================================
-// DEPARTMENT PERFORMANCE (helper — summary me use hoga)
+// DEPARTMENT PERFORMANCE (helper)
 // ======================================================
 
-const calculateDepartmentPerformance = (employees, attendanceRecords, shifts, month, year) => {
+const calculateDepartmentPerformance = (
+  employees,
+  attendanceRecords,
+  shifts,
+  month,
+  year
+) => {
   const totalDays = new Date(year, month, 0).getDate();
-
   const departmentMap = {};
 
   employees.forEach((employee) => {
     const department = employee.department || "Other";
-    if (!departmentMap[department]) {
-      departmentMap[department] = [];
-    }
+    if (!departmentMap[department]) departmentMap[department] = [];
     departmentMap[department].push(employee);
   });
 
   const departmentPerformance = Object.entries(departmentMap).map(
     ([departmentName, departmentEmployees]) => {
-
       let totalDepartmentScore = 0;
       const totalDepartmentEmployees = departmentEmployees.length;
       let totalPresentDays = 0;
@@ -575,16 +548,14 @@ const calculateDepartmentPerformance = (employees, attendanceRecords, shifts, mo
       let totalLateDays = 0;
 
       departmentEmployees.forEach((employee) => {
-
         const employeeId = String(employee.employeeId);
 
         const employeeAttendance = attendanceRecords.filter(
           (attendance) => String(attendance.employeeId) === employeeId
         );
 
-        const shiftHours = Number(employee.shiftHours) > 0
-          ? Number(employee.shiftHours)
-          : 8;
+        const shiftHours =
+          Number(employee.shiftHours) > 0 ? Number(employee.shiftHours) : 8;
 
         let weekOffCount = Number(employee.weekOffCount) || 0;
         weekOffCount = Math.min(Math.max(weekOffCount, 0), totalDays);
@@ -592,16 +563,10 @@ const calculateDepartmentPerformance = (employees, attendanceRecords, shifts, mo
         const expectedWorkingDays = Math.max(totalDays - weekOffCount, 0);
 
         const presentDates = new Set();
-
         employeeAttendance.forEach((attendance) => {
           if (attendance.checkInTime || attendance.checkOutTime) {
-            const date = new Date(
-              attendance.checkInTime || attendance.checkOutTime
-            );
-            const dateKey = `${date.getFullYear()}-${String(
-              date.getMonth() + 1
-            ).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-            presentDates.add(dateKey);
+            const dk = toDateKey(attendance.checkInTime || attendance.checkOutTime);
+            if (dk) presentDates.add(dk);
           }
         });
 
@@ -642,16 +607,21 @@ const calculateDepartmentPerformance = (employees, attendanceRecords, shifts, mo
 
         let lateComingDays = 0;
         if (shiftStartTime) {
+          const seen = new Set();
           employeeAttendance.forEach((attendance) => {
             if (!attendance.checkInTime) return;
+            const ist = getISTDate(attendance.checkInTime);
+            if (!ist) return;
+            const dk = toDateKey(attendance.checkInTime);
+            if (seen.has(dk)) return;
+            seen.add(dk);
 
-            const checkIn = new Date(attendance.checkInTime);
-            const timeParts = shiftStartTime.split(":").map(Number);
+            const timeParts = String(shiftStartTime).split(":").map(Number);
+            const checkInMinutes = ist.getHours() * 60 + ist.getMinutes();
+            const shiftStartMinutes =
+              (timeParts[0] || 0) * 60 + (timeParts[1] || 0);
 
-            const shiftStart = new Date(checkIn);
-            shiftStart.setHours(timeParts[0] || 0, timeParts[1] || 0, 0, 0);
-
-            if (checkIn > shiftStart) lateComingDays++;
+            if (checkInMinutes > shiftStartMinutes) lateComingDays++;
           });
         }
 
@@ -664,7 +634,6 @@ const calculateDepartmentPerformance = (employees, attendanceRecords, shifts, mo
 
         const employeeTotalScore =
           lateComingScore + workingDaysScore + workingHoursScore;
-
         const employeePercentage = employeeTotalScore / 3;
 
         totalDepartmentScore += employeePercentage;
@@ -675,9 +644,10 @@ const calculateDepartmentPerformance = (employees, attendanceRecords, shifts, mo
         totalLateDays += lateComingDays;
       });
 
-      const departmentRate = totalDepartmentEmployees > 0
-        ? totalDepartmentScore / totalDepartmentEmployees
-        : 0;
+      const departmentRate =
+        totalDepartmentEmployees > 0
+          ? totalDepartmentScore / totalDepartmentEmployees
+          : 0;
 
       let color = "#10b981";
       if (departmentRate >= 90) color = "#10b981";
@@ -703,27 +673,24 @@ const calculateDepartmentPerformance = (employees, attendanceRecords, shifts, mo
   return departmentPerformance;
 };
 
-
 // ======================================================
-// GET DEPARTMENT PERFORMANCE (route ke liye — standalone)
+// GET DEPARTMENT PERFORMANCE
 // ======================================================
 
 const getDepartmentPerformance = async (req, res) => {
   try {
     const now = new Date();
-    const month = Number(req.query.month) || now.getMonth() + 1;
-    const year = Number(req.query.year) || now.getFullYear();
+    const nowIST = getISTDate(now);
+    const month = Number(req.query.month) || nowIST.getMonth() + 1;
+    const year = Number(req.query.year) || nowIST.getFullYear();
 
-    const startDate = new Date(year, month - 1, 1);
-    startDate.setHours(0, 0, 0, 0);
-
-    const endDate = new Date(year, month, 0);
-    endDate.setHours(23, 59, 59, 999);
+    const startDate = new Date(Date.UTC(year, month - 1, 1) - IST_OFFSET_MS);
+    const endDate = new Date(Date.UTC(year, month, 1) - IST_OFFSET_MS - 1);
 
     const employees = await Employee.find({ status: "active" }).lean();
 
     const attendanceRecords = await Attendance.find({
-      createdAt: { $gte: startDate, $lte: endDate },
+      checkInTime: { $gte: startDate, $lte: endDate },
     }).lean();
 
     const shifts = await Shift.find({ isActive: true }).lean();
@@ -742,7 +709,6 @@ const getDepartmentPerformance = async (req, res) => {
       year,
       departmentPerformance,
     });
-
   } catch (error) {
     console.error("Department Performance Error:", error);
     return res.status(500).json({
@@ -752,7 +718,6 @@ const getDepartmentPerformance = async (req, res) => {
     });
   }
 };
-
 
 // ======================================================
 // GET ALL DEPARTMENTS
@@ -765,14 +730,15 @@ const getAllDepartment = async (req, res) => {
       department: { $exists: true, $ne: "", $ne: null },
     });
 
-    const allDepartments = departments.filter(Boolean).sort((a, b) => a.localeCompare(b));
+    const allDepartments = departments
+      .filter(Boolean)
+      .sort((a, b) => a.localeCompare(b));
 
     return res.status(200).json({
       success: true,
       totalDepartments: allDepartments.length,
       departments: allDepartments,
     });
-
   } catch (error) {
     console.error("Get All Departments Error:", error);
     return res.status(500).json({
@@ -782,7 +748,6 @@ const getAllDepartment = async (req, res) => {
     });
   }
 };
-
 
 // ======================================================
 // GET EMPLOYEE PERFORMANCE
@@ -796,14 +761,12 @@ const getEmployeePerformance = async (req, res) => {
     }
 
     const now = new Date();
-    const month = Number(req.query.month) || now.getMonth() + 1;
-    const year = Number(req.query.year) || now.getFullYear();
+    const nowIST = getISTDate(now);
+    const month = Number(req.query.month) || nowIST.getMonth() + 1;
+    const year = Number(req.query.year) || nowIST.getFullYear();
 
-    const startDate = new Date(year, month - 1, 1);
-    startDate.setHours(0, 0, 0, 0);
-
-    const endDate = new Date(year, month, 0);
-    endDate.setHours(23, 59, 59, 999);
+    const startDate = new Date(Date.UTC(year, month - 1, 1) - IST_OFFSET_MS);
+    const endDate = new Date(Date.UTC(year, month, 1) - IST_OFFSET_MS - 1);
 
     const totalDays = new Date(year, month, 0).getDate();
 
@@ -819,7 +782,7 @@ const getEmployeePerformance = async (req, res) => {
     }
 
     const attendanceRecords = await Attendance.find({
-      createdAt: { $gte: startDate, $lte: endDate },
+      checkInTime: { $gte: startDate, $lte: endDate },
     }).lean();
 
     const shifts = await Shift.find({ isActive: true }).lean();
@@ -844,7 +807,6 @@ const getEmployeePerformance = async (req, res) => {
     const expectedWorkingDays = Math.max(totalDays - weekOffCount, 0);
 
     const presentDates = new Set();
-
     employeeAttendance.forEach((attendance) => {
       if (
         attendance.checkInTime ||
@@ -853,17 +815,10 @@ const getEmployeePerformance = async (req, res) => {
         attendance.status === "checked-out" ||
         attendance.status === "on-break"
       ) {
-        const attendanceDate = new Date(
-          attendance.checkInTime ||
-          attendance.checkOutTime ||
-          attendance.createdAt
+        const dk = toDateKey(
+          attendance.checkInTime || attendance.checkOutTime || attendance.createdAt
         );
-
-        const dateKey = `${attendanceDate.getFullYear()}-${String(
-          attendanceDate.getMonth() + 1
-        ).padStart(2, "0")}-${String(attendanceDate.getDate()).padStart(2, "0")}`;
-
-        presentDates.add(dateKey);
+        if (dk) presentDates.add(dk);
       }
     });
 
@@ -912,24 +867,19 @@ const getEmployeePerformance = async (req, res) => {
     const checkedLateDates = new Set();
 
     if (shiftStartTime) {
+      const timeParts = String(shiftStartTime).split(":").map(Number);
+      const shiftStartMinutes = (timeParts[0] || 0) * 60 + (timeParts[1] || 0);
+
       employeeAttendance.forEach((attendance) => {
         if (!attendance.checkInTime) return;
+        const ist = getISTDate(attendance.checkInTime);
+        if (!ist) return;
+        const dk = toDateKey(attendance.checkInTime);
+        if (checkedLateDates.has(dk)) return;
+        checkedLateDates.add(dk);
 
-        const checkIn = new Date(attendance.checkInTime);
-
-        const dateKey = `${checkIn.getFullYear()}-${String(
-          checkIn.getMonth() + 1
-        ).padStart(2, "0")}-${String(checkIn.getDate()).padStart(2, "0")}`;
-
-        if (checkedLateDates.has(dateKey)) return;
-        checkedLateDates.add(dateKey);
-
-        const timeParts = String(shiftStartTime).split(":").map(Number);
-
-        const shiftStart = new Date(checkIn);
-        shiftStart.setHours(timeParts[0] || 0, timeParts[1] || 0, 0, 0);
-
-        if (checkIn > shiftStart) lateComingDays++;
+        const checkInMinutes = ist.getHours() * 60 + ist.getMinutes();
+        if (checkInMinutes > shiftStartMinutes) lateComingDays++;
       });
     }
 
@@ -971,7 +921,6 @@ const getEmployeePerformance = async (req, res) => {
       shiftHours,
       shiftStartTime,
     });
-
   } catch (error) {
     console.error("Get Employee Performance Error:", error);
     return res.status(500).json({
@@ -982,72 +931,61 @@ const getEmployeePerformance = async (req, res) => {
   }
 };
 
-
 // ======================================================
-// ✅ COMBINED DASHBOARD SUMMARY — ek hi API me SAB data
+// ✅ COMBINED DASHBOARD SUMMARY
 // ======================================================
 
 const getDashboardSummary = async (req, res) => {
   try {
     const now = new Date();
-    const month = Number(req.query.month) || now.getMonth() + 1;
-    const year = Number(req.query.year) || now.getFullYear();
+    const nowIST = getISTDate(now);
+    const month = Number(req.query.month) || nowIST.getMonth() + 1;
+    const year = Number(req.query.year) || nowIST.getFullYear();
 
-    const startOfMonth = new Date(year, month - 1, 1);
-    startOfMonth.setHours(0, 0, 0, 0);
-    const endOfMonth = new Date(year, month, 0);
-    endOfMonth.setHours(23, 59, 59, 999);
+    const startOfMonth = new Date(Date.UTC(year, month - 1, 1) - IST_OFFSET_MS);
+    const endOfMonth = new Date(Date.UTC(year, month, 1) - IST_OFFSET_MS - 1);
 
     const totalDays = new Date(year, month, 0).getDate();
     const todayKey = toDateKeyStr(now);
 
-    // ─── PARALLEL FETCH ───
     const [
       employees,
       masterShifts,
       assignments,
       attendanceRecords,
-      todayLeaves,
       onLeaveTodayList,
       allActiveShifts,
-      leaves                    // ✅ PURANE JAISA — saari leaves
+      leaves,
+      holidays,
     ] = await Promise.all([
       Employee.find({ status: "active" })
         .select("employeeId name email department shiftType shiftHours weekOffCount dateOfBirth")
         .lean(),
 
       Shift.find({ isMasterShift: true, isActive: true })
-        .select("shiftType timeSlots graceMinutes")
+        .select("shiftType timeSlots graceMinutes isBrakeShift")
         .lean(),
 
       Shift.find({
         isMasterShift: false,
         isActive: true,
-        "employeeAssignment.employeeId": { $exists: true }
+        "employeeAssignment.employeeId": { $exists: true },
       })
         .select("shiftType employeeAssignment")
         .lean(),
 
       Attendance.find({
-        createdAt: { $gte: startOfMonth, $lte: endOfMonth }
+        checkInTime: { $gte: startOfMonth, $lte: endOfMonth },
       })
         .select("employeeId checkInTime checkOutTime workingHours status createdAt")
         .lean(),
 
       Leave.find({
         status: { $in: ["approved", "manager_approved"] },
-        startDate: { $lte: endOfMonth },
-        endDate: { $gte: startOfMonth }
-      })
-        .select("employeeId employeeName startDate endDate date days status")
-        .lean(),
-
-      Leave.find({
-        status: { $in: ["approved", "manager_approved"] },
         $or: [
           { startDate: { $lte: now }, endDate: { $gte: now } },
-          { date: { $gte: startOfMonth, $lte: endOfMonth } }
-        ]
+          { date: { $gte: startOfMonth, $lte: endOfMonth } },
+        ],
       })
         .select("employeeId startDate endDate date")
         .lean(),
@@ -1056,27 +994,13 @@ const getDashboardSummary = async (req, res) => {
         .select("employeeAssignment employeeId timeSlots startTime")
         .lean(),
 
-      // ✅ PURANE JAISA: Saari leaves laao (jaise /leaves/leaves endpoint me hota hai)
-      Leave.find({})
-        .sort({ createdAt: -1 })
-        .lean()
+      Leave.find({}).sort({ createdAt: -1 }).lean(),
+
+      Holiday ? Holiday.find({}).lean().catch(() => []) : Promise.resolve([]),
     ]);
 
-    console.log(`✅ [SUMMARY] Leaves fetched: ${leaves.length}`);
+    console.log(`✅ [SUMMARY] Leaves: ${leaves.length} | Holidays: ${holidays.length}`);
 
-    // ─── HELPERS ───
-    const toDateKey = (d) => {
-      if (!d) return "";
-      const date = new Date(d);
-      if (isNaN(date.getTime())) return "";
-      return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-    };
-    function toDateKeyStr(d) {
-      const date = new Date(d);
-      return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-    }
-
-    // ─── PRECOMPUTE MAPS ───
     const empShiftMap = new Map();
     assignments.forEach((a) => {
       const eid = String(a.employeeAssignment?.employeeId);
@@ -1087,7 +1011,7 @@ const getDashboardSummary = async (req, res) => {
       empShiftMap.set(eid, {
         start: s || "09:00",
         end: e || "18:00",
-        grace: master?.graceMinutes ?? 5
+        grace: master?.graceMinutes ?? 5,
       });
     });
     const getEmployeeShift = (id) =>
@@ -1095,23 +1019,28 @@ const getDashboardSummary = async (req, res) => {
 
     const attendanceByDate = new Map();
     const attendanceByEmployee = new Map();
+
     attendanceRecords.forEach((r) => {
       if (!r.checkInTime) return;
       const dk = toDateKey(r.checkInTime);
+      if (!dk) return;
       if (!attendanceByDate.has(dk)) attendanceByDate.set(dk, []);
       attendanceByDate.get(dk).push(r);
 
       const eid = String(
-        typeof r.employeeId === "object" ? r.employeeId.employeeId || r.employeeId._id : r.employeeId
+        typeof r.employeeId === "object"
+          ? r.employeeId.employeeId || r.employeeId._id
+          : r.employeeId
       );
       if (!attendanceByEmployee.has(eid)) attendanceByEmployee.set(eid, []);
       attendanceByEmployee.get(eid).push(r);
     });
 
     const uniqueDates = Array.from(attendanceByDate.keys()).sort();
-    const latestDate = uniqueDates.length ? uniqueDates[uniqueDates.length - 1] : todayKey;
+    const latestDate = uniqueDates.length
+      ? uniqueDates[uniqueDates.length - 1]
+      : todayKey;
 
-    // ─── TODAY COUNTS ───
     const todayRecords = attendanceByDate.get(latestDate) || [];
     const presentIds = new Set();
     const onTimeIds = new Set();
@@ -1120,27 +1049,33 @@ const getDashboardSummary = async (req, res) => {
 
     todayRecords.forEach((r) => {
       const empId = String(
-        typeof r.employeeId === "object" ? r.employeeId.employeeId || r.employeeId._id : r.employeeId
+        typeof r.employeeId === "object"
+          ? r.employeeId.employeeId || r.employeeId._id
+          : r.employeeId
       );
       presentIds.add(empId);
 
       const shift = getEmployeeShift(empId);
-      const checkIn = new Date(r.checkInTime);
       const match = shift.start.match(/(\d{1,2}):(\d{2})/);
       const [sh, sm] = match ? match.slice(1).map(Number) : [9, 0];
 
-      const shiftStart = new Date(checkIn);
-      shiftStart.setHours(sh, sm, 0, 0);
-      const graceTime = new Date(shiftStart.getTime() + (shift.grace || 5) * 60000);
+      const checkInIST = getISTDate(r.checkInTime);
+      if (!checkInIST) return;
+      const checkInMinutes = checkInIST.getHours() * 60 + checkInIST.getMinutes();
+      const shiftStartMinutes = sh * 60 + sm;
+      const graceMinutes = shift.grace || 5;
 
-      if (checkIn <= graceTime) onTimeIds.add(empId);
-      else lateIds.add(empId);
+      if (checkInMinutes <= shiftStartMinutes + graceMinutes) {
+        onTimeIds.add(empId);
+      } else {
+        lateIds.add(empId);
+      }
+
       if (!r.checkOutTime) forgotCheckoutIds.add(empId);
     });
 
     const totalEmployees = employees.length;
 
-    // ─── ON LEAVE TODAY ───
     const onLeaveIds = new Set();
     const targetDate = new Date(latestDate);
     targetDate.setHours(0, 0, 0, 0);
@@ -1152,41 +1087,62 @@ const getDashboardSummary = async (req, res) => {
       if (targetDate >= start && targetDate <= end) {
         onLeaveIds.add(
           String(
-            typeof l.employeeId === "object" ? l.employeeId.employeeId || l.employeeId._id : l.employeeId
+            typeof l.employeeId === "object"
+              ? l.employeeId.employeeId || l.employeeId._id
+              : l.employeeId
           )
         );
       }
     });
 
-    // ─── BIRTHDAYS TODAY ───
-    const todayMD = `${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+    const todayMD = `${String(nowIST.getMonth() + 1).padStart(2, "0")}-${String(nowIST.getDate()).padStart(2, "0")}`;
     const birthdaysToday = employees
       .filter((e) => {
         if (!e.dateOfBirth) return false;
-        const d = new Date(e.dateOfBirth);
-        return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}` === todayMD;
+        const d = getISTDate(e.dateOfBirth);
+        if (!d) return false;
+        return (
+          `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}` ===
+          todayMD
+        );
       })
       .map((e) => ({ employeeId: e.employeeId, name: e.name, email: e.email }));
 
-    // ─── MONTHLY ATTENDANCE TREND (PURANE JAISA — 12 months) ───
     const monthNames = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
-    const yearStart = new Date(year, 0, 1);
-    const yearEnd = new Date(year, 11, 31, 23, 59, 59);
+    const yearStart = new Date(Date.UTC(year, 0, 1) - IST_OFFSET_MS);
+    const yearEnd = new Date(Date.UTC(year, 11, 31, 23, 59, 59) - IST_OFFSET_MS);
 
     const [attendanceAgg, leavesAgg] = await Promise.all([
       Attendance.aggregate([
         { $match: { checkInTime: { $gte: yearStart, $lte: yearEnd } } },
-        { $group: { _id: { m: { $month: "$checkInTime" } }, present: { $sum: 1 } } }
+        {
+          $group: {
+            _id: { m: { $month: { $add: ["$checkInTime", IST_OFFSET_MS] } } },
+            present: { $sum: 1 },
+          },
+        },
       ]),
       Leave.aggregate([
-        { $match: { status: { $in: ["approved", "manager_approved"] }, startDate: { $gte: yearStart, $lte: yearEnd } } },
-        { $group: {
-            _id: { m: { $month: "$startDate" } },
+        {
+          $match: {
+            status: { $in: ["approved", "manager_approved"] },
+            startDate: { $gte: yearStart, $lte: yearEnd },
+          },
+        },
+        {
+          $group: {
+            _id: { m: { $month: { $add: ["$startDate", IST_OFFSET_MS] } } },
             count: { $sum: 1 },
             days: { $sum: { $ifNull: ["$days", 1] } },
-            details: { $push: { name: { $ifNull: ["$employeeName", "Unknown"] }, days: { $ifNull: ["$days", 1] } } }
-        }}
-      ])
+            details: {
+              $push: {
+                name: { $ifNull: ["$employeeName", "Unknown"] },
+                days: { $ifNull: ["$days", 1] },
+              },
+            },
+          },
+        },
+      ]),
     ]);
 
     const presentByMonth = new Map(attendanceAgg.map((a) => [a._id.m, a.present]));
@@ -1196,11 +1152,16 @@ const getDashboardSummary = async (req, res) => {
     for (let m = 0; m < 12; m++) {
       const daysInMonth = new Date(year, m + 1, 0).getDate();
       let workingDays = 0;
-      for (let d = 1; d <= daysInMonth; d++) if (new Date(year, m, d).getDay() !== 0) workingDays++;
+      for (let d = 1; d <= daysInMonth; d++) {
+        if (new Date(year, m, d).getDay() !== 0) workingDays++;
+      }
 
       const totalPossible = totalEmployees * Math.max(workingDays, 1);
       const present = presentByMonth.get(m + 1) || 0;
-      const rate = totalPossible > 0 ? Math.min(100, Math.round((present / totalPossible) * 100)) : 0;
+      const rate =
+        totalPossible > 0
+          ? Math.min(100, Math.round((present / totalPossible) * 100))
+          : 0;
 
       const lv = leaveByMonth.get(m + 1);
       const leaveDetailMap = {};
@@ -1215,11 +1176,10 @@ const getDashboardSummary = async (req, res) => {
         leavesDays: lv?.days || 0,
         leaveDetails: Object.entries(leaveDetailMap)
           .map(([name, days]) => ({ name, days }))
-          .sort((a, b) => b.days - a.days)
+          .sort((a, b) => b.days - a.days),
       });
     }
 
-    // ─── HEATMAP GRID ───
     const firstDay = new Date(year, month - 1, 1).getDay();
     const firstDayIndex = firstDay === 0 ? 6 : firstDay - 1;
     const daysInMonth = new Date(year, month, 0).getDate();
@@ -1237,7 +1197,11 @@ const getDashboardSummary = async (req, res) => {
           const dayRecords = attendanceByDate.get(dateStr) || [];
           const pres = new Set(
             dayRecords.map((r) =>
-              String(typeof r.employeeId === "object" ? r.employeeId.employeeId || r.employeeId._id : r.employeeId)
+              String(
+                typeof r.employeeId === "object"
+                  ? r.employeeId.employeeId || r.employeeId._id
+                  : r.employeeId
+              )
             )
           ).size;
           const rate = totalEmployees > 0 ? (pres / totalEmployees) * 100 : 0;
@@ -1248,7 +1212,6 @@ const getDashboardSummary = async (req, res) => {
       heatmapGrid.push(week);
     }
 
-    // ─── TOP PERFORMERS ───
     const allActiveShiftByEmp = new Map();
     allActiveShifts.forEach((s) => {
       const eid = String(s.employeeAssignment?.employeeId || s.employeeId);
@@ -1265,7 +1228,10 @@ const getDashboardSummary = async (req, res) => {
       let shiftHours = Number(employee.shiftHours);
       if (!shiftHours || shiftHours <= 0) shiftHours = 8;
 
-      let weekOffCount = Math.min(Math.max(Number(employee.weekOffCount) || 0, 0), totalDays);
+      let weekOffCount = Math.min(
+        Math.max(Number(employee.weekOffCount) || 0, 0),
+        totalDays
+      );
       const expectedWorkingDays = Math.max(totalDays - weekOffCount, 0);
 
       const presentDates = new Set();
@@ -1279,38 +1245,46 @@ const getDashboardSummary = async (req, res) => {
       const presentDays = presentDates.size;
       const absentDays = Math.max(expectedWorkingDays - presentDays, 0);
 
-      const workingDaysScore = expectedWorkingDays > 0
-        ? Math.min(Math.max((presentDays / expectedWorkingDays) * 100, 0), 100) : 0;
+      const workingDaysScore =
+        expectedWorkingDays > 0
+          ? Math.min(Math.max((presentDays / expectedWorkingDays) * 100, 0), 100)
+          : 0;
 
       const expectedWorkingHours = expectedWorkingDays * shiftHours;
-      const workingHoursScore = expectedWorkingHours > 0
-        ? Math.min(Math.max((actualWorkingHours / expectedWorkingHours) * 100, 0), 100) : 0;
+      const workingHoursScore =
+        expectedWorkingHours > 0
+          ? Math.min(Math.max((actualWorkingHours / expectedWorkingHours) * 100, 0), 100)
+          : 0;
 
       const empShifts = allActiveShiftByEmp.get(employeeId) || [];
       const defaultShift = empShifts[0] || null;
       const defaultStartTime =
         defaultShift?.employeeAssignment?.startTime ||
         defaultShift?.timeSlots?.[0]?.startTime ||
-        defaultShift?.startTime || null;
+        defaultShift?.startTime ||
+        null;
 
       let lateComingDays = 0;
       if (defaultStartTime) {
         const seen = new Set();
+        const [h, mi] = String(defaultStartTime).split(":").map(Number);
+        const shiftStartMinutes = (h || 0) * 60 + (mi || 0);
         employeeAttendance.forEach((a) => {
           if (!a.checkInTime) return;
-          const checkIn = new Date(a.checkInTime);
-          const dk = toDateKey(checkIn);
+          const ist = getISTDate(a.checkInTime);
+          if (!ist) return;
+          const dk = toDateKey(a.checkInTime);
           if (seen.has(dk)) return;
           seen.add(dk);
-          const [h, mi] = String(defaultStartTime).split(":").map(Number);
-          const shiftStart = new Date(checkIn);
-          shiftStart.setHours(h || 0, mi || 0, 0, 0);
-          if (checkIn > shiftStart) lateComingDays++;
+          const checkInMinutes = ist.getHours() * 60 + ist.getMinutes();
+          if (checkInMinutes > shiftStartMinutes) lateComingDays++;
         });
       }
 
-      let lateComingScore = expectedWorkingDays > 0
-        ? ((expectedWorkingDays - lateComingDays) / expectedWorkingDays) * 100 : 100;
+      let lateComingScore =
+        expectedWorkingDays > 0
+          ? ((expectedWorkingDays - lateComingDays) / expectedWorkingDays) * 100
+          : 100;
       lateComingScore = Math.max(0, Math.min(lateComingScore, 100));
 
       const totalScore = lateComingScore + workingDaysScore + workingHoursScore;
@@ -1324,9 +1298,14 @@ const getDashboardSummary = async (req, res) => {
         department: employee.department,
         shiftType: employee.shiftType,
         shiftHours,
-        month, year, totalDays,
-        weekOffCount, expectedWorkingDays,
-        presentDays, absentDays, lateComingDays,
+        month,
+        year,
+        totalDays,
+        weekOffCount,
+        expectedWorkingDays,
+        presentDays,
+        absentDays,
+        lateComingDays,
         expectedWorkingHours: Number(expectedWorkingHours.toFixed(2)),
         actualWorkingHours: Number(actualWorkingHours.toFixed(2)),
         lateComingScore: Number(lateComingScore.toFixed(2)),
@@ -1334,22 +1313,105 @@ const getDashboardSummary = async (req, res) => {
         workingHoursScore: Number(workingHoursScore.toFixed(2)),
         totalScore: Number(totalScore.toFixed(2)),
         performancePercentage: Number(performancePercentage.toFixed(2)),
+        rate: Number(performancePercentage.toFixed(2)),
       };
     });
 
-    performersData.sort((a, b) =>
-      b.performancePercentage - a.performancePercentage ||
-      b.presentDays - a.presentDays ||
-      b.actualWorkingHours - a.actualWorkingHours ||
-      a.lateComingDays - b.lateComingDays
+    performersData.sort(
+      (a, b) =>
+        b.performancePercentage - a.performancePercentage ||
+        b.presentDays - a.presentDays ||
+        b.actualWorkingHours - a.actualWorkingHours ||
+        a.lateComingDays - b.lateComingDays
     );
     const topPerformers = performersData.slice(0, 5);
 
-    const departmentPerformance = calculateDepartmentPerformance(
-      employees, attendanceRecords, allActiveShifts, month, year
-    );
+    const departmentPerformance =
+      typeof calculateDepartmentPerformance === "function"
+        ? calculateDepartmentPerformance(
+            employees,
+            attendanceRecords,
+            allActiveShifts,
+            month,
+            year
+          )
+        : [];
 
-    // ─── RESPONSE ───
+    const empNameById = new Map();
+    employees.forEach((e) => {
+      empNameById.set(String(e.employeeId), e.name);
+      empNameById.set(String(e._id), e.name);
+    });
+
+    const pendingLeaveRequests = leaves
+      .filter((l) => l.status === "pending")
+      .map((l) => {
+        const rawId =
+          typeof l.employeeId === "object" && l.employeeId !== null
+            ? l.employeeId.employeeId || l.employeeId._id
+            : l.employeeId;
+        const resolvedName =
+          l.employeeName || empNameById.get(String(rawId)) || String(rawId || "Unknown");
+        return {
+          _id: l._id,
+          employeeId: rawId,
+          employeeName: resolvedName,
+          leaveType: l.leaveType,
+          startDate: l.startDate,
+          endDate: l.endDate,
+          date: l.date,
+          days: l.days || 1,
+          status: l.status,
+          reason: l.reason || "",
+          createdAt: l.createdAt,
+        };
+      });
+
+    const attendanceStreaks = [];
+    const [sYear, sMonth] = [year, month];
+    const streakDaysInMonth = new Date(sYear, sMonth, 0).getDate();
+
+    employees.forEach((emp) => {
+      const empCode = String(emp.employeeId || emp._id);
+      const empAtt = attendanceByEmployee.get(empCode) || [];
+      const presentDateSet = new Set();
+      empAtt.forEach((a) => {
+        if (!a.checkInTime) return;
+        const dk = toDateKey(a.checkInTime);
+        if (dk.startsWith(`${sYear}-${String(sMonth).padStart(2, "0")}`)) {
+          presentDateSet.add(dk);
+        }
+      });
+
+      let maxStreak = 0;
+      let currentStreak = 0;
+      for (let d = 1; d <= streakDaysInMonth; d++) {
+        const dateObj = new Date(sYear, sMonth - 1, d);
+        if (dateObj.getDay() === 0) continue;
+        const dateStr = `${sYear}-${String(sMonth).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+        if (presentDateSet.has(dateStr)) {
+          currentStreak++;
+          if (currentStreak > maxStreak) maxStreak = currentStreak;
+        } else {
+          currentStreak = 0;
+        }
+      }
+
+      if (maxStreak > 0) {
+        attendanceStreaks.push({
+          id: empCode,
+          name: emp.name || "Unknown",
+          streak: maxStreak,
+        });
+      }
+    });
+    attendanceStreaks.sort((a, b) => b.streak - a.streak);
+
+    const attendanceRate =
+      totalEmployees > 0
+        ? Number(((presentIds.size / totalEmployees) * 100).toFixed(1))
+        : 0;
+
     return res.status(200).json({
       success: true,
       data: {
@@ -1361,30 +1423,33 @@ const getDashboardSummary = async (req, res) => {
           onTimeToday: onTimeIds.size,
           onLeaveToday: onLeaveIds.size,
           forgotCheckoutToday: forgotCheckoutIds.size,
-          latestDate
+          attendanceRate,
+          latestDate,
         },
         employees,
         masterShifts,
         assignments,
         attendance: attendanceRecords,
-        leaves,                 // ✅ PURANE JAISA — saari leaves (Pending Leave Requests ke liye)
+        leaves,
+        holidays,
         birthdaysToday,
-        monthlyTrend,           // ✅ PURANE JAISA — Monthly Attendance Trend (12 months)
+        monthlyTrend,
         heatmapGrid,
         topPerformers,
-        departmentPerformance
-      }
+        departmentPerformance,
+        pendingLeaveRequests,
+        attendanceStreaks: attendanceStreaks.slice(0, 5),
+      },
     });
   } catch (error) {
     console.error("❌ Dashboard summary error:", error);
     return res.status(500).json({
       success: false,
       message: "Failed to get dashboard summary",
-      error: error.message
+      error: error.message,
     });
   }
 };
-
 
 // ======================================================
 // EXPORTS

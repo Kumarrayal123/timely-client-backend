@@ -4644,7 +4644,6 @@ const getEmployeeByEmail = async (req, res) => {
   }
 };
 
-
 const loginEmployee = async (req, res) => {
   console.log("\n========================================");
   console.log("🔐 [LOGIN] Request received at:", new Date().toISOString());
@@ -4815,12 +4814,22 @@ const loginEmployee = async (req, res) => {
         JSON.stringify(pushNotification)
       );
 
+      // ✅ ROLE CHECK FOR CAMP ACTIVATION
+      const targetRoles = ["Phlebotomist", "Staff Nurse", "Consultant"];
+      const userRole = employee.role || "";
+
+      // Case-insensitive check (e.g., "phlebotomist" or "Phlebotomist")
+      const campActivated = targetRoles.some(
+        (r) => r.toLowerCase() === userRole.trim().toLowerCase()
+      );
+
       console.log("========================================\n");
 
       return res.status(200).json({
         success: true,
         message: "Login successful",
         loginType: "employee",
+        campActivated, // ✅ Added campActivated field here
         pushNotification,
 
         employee: {
@@ -4904,7 +4913,6 @@ const loginEmployee = async (req, res) => {
     });
   }
 };
-
 
 
 // ==================== ASSIGN LOCATION ====================
@@ -6603,6 +6611,15 @@ const employeeDashboard = async (req, res) => {
     const profile = sanitizeProfile(rawProfile);
     const department = rawProfile.department || "";
 
+    // ✅ ROLE CHECK FOR CAMP ACTIVATION
+    const targetRoles = ["Phlebotomist", "Staff Nurse", "Consultant"];
+    const userRole = rawProfile.role || "";
+    
+    // Case-insensitive check (e.g., "phlebotomist" or "Phlebotomist")
+    const campActivated = targetRoles.some(
+      (r) => r.toLowerCase() === userRole.trim().toLowerCase()
+    );
+
     /* 2️⃣ ATTENDANCE */
     const allAttendance = await Attendance.find({
       $or: [{ employeeId }, { "employeeId.employeeId": employeeId }],
@@ -6769,6 +6786,7 @@ const employeeDashboard = async (req, res) => {
     /* ─────────────── FINAL RESPONSE ─────────────── */
     return res.json({
       success: true,
+      campActivated, // ✅ Added campActivated field here
       filter: { month: selectedMonth, year: selectedYear, monthStart: monthStartStr, monthEnd: monthEndStr },
 
       stats: {
@@ -6825,7 +6843,6 @@ const employeeDashboard = async (req, res) => {
     return res.status(500).json({ success: false, message: error.message });
   }
 };
-
 
 
 // ============================================

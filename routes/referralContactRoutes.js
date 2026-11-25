@@ -8,12 +8,15 @@ const {
   deleteReferralContact,
   updateOffer,
   addOffer,
-  deleteOffer
+  deleteOffer,
+  getAllReferralContactsWithoutPagination
 } = require('../controller/referralContactController');
 const upload = require('../middleware/uploadPaymentQr'); // ✅ Multer
 
 // GET all referral contacts
 router.get('/getallreferralcontacts', getAllReferralContacts);
+
+router.get("/getallreferralcontactswithoutpagination", getAllReferralContactsWithoutPagination);
 
 // POST add referral contact
 router.post('/addreferralcontact', upload.single('paymentQrImage'), addReferralContact);

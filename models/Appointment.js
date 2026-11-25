@@ -97,6 +97,7 @@ const appointmentSchema = new mongoose.Schema(
     patientPhone: { type: String },
     patientEmail: { type: String, default: "" },
     patientAddress: { type: String, default: "" },
+    patientLandmark: { type: String, default: "" },
     patientCity: { type: String, default: "" },
     patientPincode: { type: String, default: "" },
 
@@ -320,6 +321,10 @@ labItems: [{
         serviceId: { type: String },
         name: { type: String },
         price: { type: Number, default: 0 },
+        discount: { type: Number, default: 0 },                // ✅ NEW: per-service discount
+        discountType: { type: String, default: "₹" },          // ✅ NEW: "₹" | "%"
+        paidAmount: { type: Number, default: 0 },              // ✅ NEW: is service me kitna paid
+        transactionId: { type: String, default: "" },          // ✅ NEW
         description: { type: String, default: "" },
         category: { type: String, default: "" },
         paymentMode: { type: String, default: "" },
@@ -571,10 +576,12 @@ appointmentSchema.methods.updateServicePaymentStatus = function (serviceId, paym
 };
 
 appointmentSchema.methods.recalculateTotals = function () {
-  const servicesTotal = this.services.reduce(
-    (sum, s) => sum + (Number(s.price) || 0),
-    0
-  );
+  const servicesTotal = this.services.reduce((sum, s) => {
+    const price = Number(s.price) || 0;
+    const d = Number(s.discount) || 0;
+    const disc = s.discountType === "%" ? (price * d) / 100 : d;
+    return sum + Math.max(0, price - disc);   // ✅ per-service discount ke baad
+  }, 0);
   const medTotal = Number(this.medicineTotal) || 0;
   const labT = Number(this.labTotal) || 0;
   const commissionPercent = parseFloat(this.referralCommission) || 0;
@@ -702,10 +709,12 @@ appointmentSchema.statics.getInactiveAppointments = function () {
 // ✅ PRE-SAVE MIDDLEWARE — CENTRAL CALCULATION
 // =============================================
 appointmentSchema.pre('save', function (next) {
-  const servicesTotal = (this.services || []).reduce(
-    (sum, service) => sum + (Number(service.price) || 0),
-    0
-  );
+  const servicesTotal = (this.services || []).reduce((sum, service) => {
+    const price = Number(service.price) || 0;
+    const d = Number(service.discount) || 0;
+    const disc = service.discountType === "%" ? (price * d) / 100 : d;
+    return sum + Math.max(0, price - disc);   // ✅ per-service discount ke baad
+  }, 0);
 
   const medTotal = Number(this.medicineTotal) || 0;
   const labT = Number(this.labTotal) || 0;

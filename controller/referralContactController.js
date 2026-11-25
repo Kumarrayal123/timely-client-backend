@@ -93,6 +93,99 @@ const getAllReferralContacts = async (req, res) => {
   }
 };
 
+const getAllReferralContactsWithoutPagination = async (req, res) => {
+  try {
+    const {
+      type = "all", // 👈 1. Default "all" kar diya
+      search = "",
+      status = "All",
+      month = "",
+      tzOffset = 0,
+    } = req.query;
+
+    console.log("========== GET ALL REFERRAL CONTACTS ==========");
+    console.log("Type:", type);
+
+    // ---- Validation ----
+    // 👈 2. Validation mein "all" add kar diya
+    if (!["customer", "doctor", "all"].includes(type)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid type. Must be customer, doctor, or all",
+      });
+    }
+
+    if (status !== "All" && !["active", "inactive"].includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid status",
+      });
+    }
+
+    // ---- Filters ----
+    // 👈 3. Agar type "all" hai toh query mein referralType mat dalo (sab data aayega)
+    let query = {};
+    if (type !== "all") {
+      query.referralType = type;
+    }
+
+    if (status !== "All") {
+      query.status = status;
+    }
+
+    // ---- Month Filter ----
+    if (/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
+      const [y, m] = month.split("-").map(Number);
+      const off = (parseInt(tzOffset, 10) || 0) * 60000;
+
+      query.createdAt = {
+        $gte: new Date(Date.UTC(y, m - 1, 1) + off),
+        $lt: new Date(Date.UTC(y, m, 1) + off),
+      };
+    }
+
+    // ---- Search Filter ----
+    const q = String(search).trim();
+    if (q) {
+      const rx = new RegExp(
+        q.slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+        "i"
+      );
+
+      const fields =
+        type === "doctor"
+          ? ["doctorName", "doctorPhone", "doctorOrganization", "doctorSpecialization"]
+          : type === "customer"
+          ? ["customerName", "customerPhone", "customerAddress", "customerOrganization"]
+          : ["doctorName", "customerName"]; // "all" me dono me search karega
+
+      query.$or = fields.map((field) => ({
+        [field]: rx,
+      }));
+    }
+
+    // ---- Fetch All Records (No Pagination) ----
+    const records = await ReferralContact.find(query, { __v: 0 })
+      .sort({ createdAt: -1 })
+      .lean();
+
+    console.log("Total Records:", records.length);
+    console.log("========== REFERRAL CONTACTS SUCCESS ==========");
+
+    return res.status(200).json({
+      success: true,
+      data: records,
+    });
+
+  } catch (error) {
+    console.error("GET ALL REFERRAL CONTACTS ERROR:", error);
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+};
+
 
 // ==================== GET BY ID ====================
 const getReferralContactById = async (req, res) => {
@@ -468,5 +561,6 @@ module.exports = {
   deleteReferralContact,
   addOffer,
   updateOffer,
-  deleteOffer
+  deleteOffer,
+  getAllReferralContactsWithoutPagination
 };
