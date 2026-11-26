@@ -11164,9 +11164,9 @@ exports.getEditedAttendanceRecords = async (req, res) => {
 // ============================================================================
 // 🚀 BULK PAYROLL DATA API
 // ============================================================================
-
 exports.getBulkPayrollData = async (req, res) => {
   try {
+    const t0 = Date.now();
     const { month } = req.query;
 
     if (!month || !month.match(/^\d{4}-\d{2}$/)) {
@@ -11191,14 +11191,33 @@ exports.getBulkPayrollData = async (req, res) => {
     const statusMap              = parseJSONSafe(body.statusMap            || query.statusMap, {});
     const statusTimeMap          = parseJSONSafe(body.statusTimeMap        || query.statusTimeMap, {});
 
+    // ✅ slim=1 => sirf records + cards (fast, chhota response). Dashboard ko yahi chahiye.
+    const slim = String(query.slim) === "1" || body.slim === true || body.slim === "1";
+
     const selectedOTSet = new Set(
       (Array.isArray(selectedOTEmployeesRaw) ? selectedOTEmployeesRaw : []).map(String)
     );
 
     const [year, monthNum] = month.split("-").map(Number);
-    const startDate = new Date(year, monthNum - 1, 1);
-    const endDate = new Date(year, monthNum, 0, 23, 59, 59, 999);
-    const daysInMonth = new Date(year, monthNum, 0).getDate();
+    // ✅ SERVER TIMEZONE SE INDEPENDENT: sab kuch IST (UTC+5:30) me calculate hota hai.
+    //    Local (IST) aur deployed (UTC) server dono me same date/amount aayega.
+    const IST_MS = 330 * 60 * 1000;
+    const toDateKey = (date) => {
+      const t = new Date(date).getTime();
+      if (isNaN(t)) return "";
+      return new Date(t + IST_MS).toISOString().slice(0, 10);
+    };
+    const addDaysKey = (key, n) => {
+      const [y, m, d] = key.split("-").map(Number);
+      return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
+    };
+    const todayKey = toDateKey(Date.now());
+    const startDate = new Date(Date.UTC(year, monthNum - 1, 1) - IST_MS);
+    const endDate = new Date(Date.UTC(year, monthNum, 1) - IST_MS - 1);
+    const daysInMonth = new Date(Date.UTC(year, monthNum, 0)).getUTCDate();
+
+    const EMP_FIELDS = "employeeId name department role designation joinDate joiningDate salaryPerMonth originalSalary salaryIncrements shiftHours weekOffDay weekOffPerMonth weekOffType bankAccount bankAccountNo panCard panNumber pfNumber pfNo uanNumber uanNo esicNumber esicNo branch basicPay hra conveyanceAllowance medicalAllowance performanceAllowance specialAllowance gmc gmcAmount ptax profTax otherDeductions status isActive isHidden hidden";
+    const ATT_FIELDS = "employeeId date checkInTime checkOutTime totalHours workingHours hours";
 
     const Employee = require("../models/Employee");
     const Attendance = require("../models/Attendance");
@@ -11213,40 +11232,55 @@ exports.getBulkPayrollData = async (req, res) => {
     }
     if (!OTClaim) console.warn("⚠️ OT claim model nahi mila — approved OT 0 aayega. models/ ka sahi file naam check karo.");
 
+    const empQuery = Employee.find({});
+    empQuery.select(EMP_FIELDS);
+    const attQuery = Attendance.find({ checkInTime: { $gte: startDate, $lte: endDate } });
+    attQuery.select(ATT_FIELDS);
+
+    const tDb0 = Date.now();
     const [
       employees, attendanceRecords, leaves, holidays, summaries, compOffs, weekOffRecords, approvedOTClaims
     ] = await Promise.all([
-      Employee.find({}).lean(),
-      Attendance.find({ checkInTime: { $gte: startDate, $lte: endDate } }).lean(),
+      empQuery.lean(),
+      attQuery.lean(),
       Leave.find({
         status: "approved",
         $or: [
           { startDate: { $regex: `^${month}` } },
           { endDate: { $regex: `^${month}` } }
         ]
-      }).lean(),
+      }).select("employeeId startDate endDate leaveType reason status").lean(),
       Holiday.find({
         isActive: { $ne: false },
         $or: [
           { fromDate: { $regex: `^${month}` } },
           { toDate: { $regex: `^${month}` } }
         ]
-      }).lean(),
-      AttendanceSummary.find({ month }).lean(),
+      }).select("name fromDate toDate type departments department isActive").lean(),
+      AttendanceSummary.find({ month }).select("employeeId month paymentStatus overTimeHours role fullDayNotWorking statusUpdatedAt updatedAt").lean(),
       (async () => {
         try {
           const CompOff = require("../models/CompOff");
-          return await CompOff.find({ status: "approved", workDate: { $regex: `^${month}` } }).lean();
+          return await CompOff.find({ status: "approved", workDate: { $regex: `^${month}` } }).select("employeeId workDate count reason").lean();
         } catch (e) { return []; }
       })(),
       WeekOff.find().sort({ createdAt: -1 }).lean(),
-      OTClaim ? OTClaim.find({ status: { $regex: /^approved$/i } }).lean() : Promise.resolve([])
+      (async () => {
+        if (!OTClaim) return [];
+        const statusQ = { $regex: /^approved$/i };
+        try {
+          // sirf is month ke (±2 din buffer) claims — poora collection nahi
+          const from = new Date(startDate.getTime() - 2 * 86400000);
+          const to = new Date(endDate.getTime() + 2 * 86400000);
+          const rows = await OTClaim.find({ status: statusQ, date: { $gte: from, $lte: to } }).lean();
+          if (rows.length > 0) return rows;
+        } catch (e) { /* date type alag ho to neeche fallback */ }
+        return OTClaim.find({ status: statusQ }).lean();
+      })()
     ]);
+    const dbMs = Date.now() - tDb0;
 
-    const formatDateLocal = (date) => {
-      const d = new Date(date);
-      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-    };
+    const formatDateLocal = toDateKey; // IST date key (YYYY-MM-DD)
 
     const isEmployeeHidden = (emp) => {
       if (!emp) return false;
@@ -11383,9 +11417,8 @@ exports.getBulkPayrollData = async (req, res) => {
     });
 
     const approvedOTMap = {};
-    approvedOTClaims
-      .filter(c => c.employeeId && c.date && formatDateLocal(c.date).startsWith(month))
-      .forEach(claim => {
+    const monthClaims = approvedOTClaims.filter(c => c.employeeId && c.date && formatDateLocal(c.date).startsWith(month));
+    monthClaims.forEach(claim => {
       if (!approvedOTMap[claim.employeeId]) {
         approvedOTMap[claim.employeeId] = { totalOTHours: 0, totalOTAmount: 0 };
       }
@@ -11403,21 +11436,20 @@ exports.getBulkPayrollData = async (req, res) => {
     });
 
     const cardRecords = [];
-    const now = new Date();
-    const currentYear = now.getFullYear();
-    const currentMonth = now.getMonth() + 1;
+    const currentYear = Number(todayKey.slice(0, 4));
+    const currentMonth = Number(todayKey.slice(5, 7));
     const isHistorical = year < currentYear || (year === currentYear && monthNum < currentMonth);
     const isCurrent = year === currentYear && monthNum === currentMonth;
 
     const employeesForMonth = employees.filter((emp) => {
       const jdRaw = emp.joinDate || emp.joiningDate;
       if (!jdRaw) return true;
-      const jd = new Date(jdRaw);
-      if (isNaN(jd.getTime())) return true;
-      return !(jd.getFullYear() > year || (jd.getFullYear() === year && jd.getMonth() + 1 > monthNum));
+      const jk = formatDateLocal(jdRaw);
+      if (!jk) return true;
+      const jy = Number(jk.slice(0, 4)), jm = Number(jk.slice(5, 7));
+      return !(jy > year || (jy === year && jm > monthNum));
     });
 
-    const todayZero = new Date(); todayZero.setHours(0, 0, 0, 0);
     const monthPrefix = `${year}-${String(monthNum).padStart(2, "0")}`;
 
     employeesForMonth.forEach((emp) => {
@@ -11435,11 +11467,10 @@ exports.getBulkPayrollData = async (req, res) => {
       // ✅ Salary increment
       let salaryForMonth = emp.salaryPerMonth || 0;
       if (Array.isArray(emp.salaryIncrements) && emp.salaryIncrements.length > 0) {
-        const targetDate = new Date(year, monthNum - 1, 15);
+        const targetKey = `${monthPrefix}-15`;
         let applicable = emp.originalSalary || emp.salaryPerMonth;
         emp.salaryIncrements.forEach(inc => {
-          const eff = new Date(inc.effectiveFrom);
-          if (eff <= targetDate && inc.newSalary) applicable = inc.newSalary;
+          if (inc.effectiveFrom && formatDateLocal(inc.effectiveFrom) <= targetKey && inc.newSalary) applicable = inc.newSalary;
         });
         salaryForMonth = applicable;
       }
@@ -11464,13 +11495,9 @@ exports.getBulkPayrollData = async (req, res) => {
 
       // ✅ Present / half
       let presentDays = 0, halfDays = 0, totalWorkingDays = 0;
-      const firstDay = new Date(year, monthNum - 1, 1);
-      const lastDay = new Date(year, monthNum, 0);
-
-      for (let d = new Date(firstDay); d <= lastDay; d.setDate(d.getDate() + 1)) {
-        const dk = formatDateLocal(d);
-        const checkDate = new Date(d); checkDate.setHours(0, 0, 0, 0);
-        if (checkDate > todayZero) continue;
+      for (let dayNo = 1; dayNo <= daysInMonth; dayNo++) {
+        const dk = `${monthPrefix}-${String(dayNo).padStart(2, "0")}`;
+        if (dk > todayKey) continue;
         if (isLeaveDay(dk)) continue;
         const hrs = attendanceMap.get(dk);
         if (hrs !== undefined && hrs > 0) {
@@ -11503,10 +11530,11 @@ exports.getBulkPayrollData = async (req, res) => {
         if (h.isActive === false) return;
         if (!holidayApplies(h, emp.department)) return;
         if (!h.fromDate || !h.toDate) return;
-        for (let d = new Date(h.fromDate + "T00:00:00"); d <= new Date(h.toDate + "T00:00:00"); d.setDate(d.getDate() + 1)) {
-          const dk = formatDateLocal(d);
+        const endKey = String(h.toDate).slice(0, 10);
+        let dk = String(h.fromDate).slice(0, 10);
+        for (let guard = 0; dk <= endKey && guard < 400; guard++, dk = addDaysKey(dk, 1)) {
           if (!dk.startsWith(monthPrefix)) continue;
-          if (new Date(dk + "T00:00:00") > todayZero) continue;
+          if (dk > todayKey) continue;
           if (attendanceMap.has(dk) && attendanceMap.get(dk) > 0) continue;
           if (weekOffSet.has(dk)) continue;
           if (isLeaveDay(dk)) continue;
@@ -11785,12 +11813,41 @@ exports.getBulkPayrollData = async (req, res) => {
       };
     };
 
-    res.json({
+    const cards = {
+      active: buildCardStats("active"),
+      inactive: buildCardStats("inactive"),
+      all: buildCardStats("all"),
+    };
+
+    const totalMs = Date.now() - t0;
+    console.log(`⏱️ Bulk Payroll API took ${totalMs}ms (db ${dbMs}ms)`);
+    const computeMs = totalMs - dbMs;
+    res.set("Server-Timing", `db;dur=${dbMs}, compute;dur=${computeMs}, total;dur=${totalMs}`);
+
+    const response = {
       success: true,
       month,
       daysInMonth,
-      records: cardRecords,   // ✅ frontend seedha isse table + cards dikhaye
-      data: {
+      records: cardRecords,
+      cards: { dashboard: cards.active, payrollPage: cards.all, ...cards }, // hamesha saare 5 keys (slim me bhi)
+      meta: {
+        slim,
+        timezone: "IST (forced in code)",
+        todayKey,
+        timingsMs: { db: dbMs, compute: computeMs, total: totalMs },
+        // local vs deployed compare karne ke liye:
+        otModelLoaded: !!OTClaim,
+        approvedClaimsThisMonth: monthClaims.length,
+        inputsReceived: {
+          manualDeductions: Object.keys(manualDeductionMap).length,
+          otApplied: Object.keys(otAppliedMap).length,
+          statusOverrides: Object.keys(statusMap).length,
+        },
+      },
+    };
+
+    if (!slim) {
+      response.data = {
         employees: employees.map(emp => {
           const cleanId = String(emp.employeeId || "").trim();
           const summary = summaryMap[cleanId] || summaryMap[cleanId.toUpperCase()] || {};
@@ -11839,15 +11896,10 @@ exports.getBulkPayrollData = async (req, res) => {
         summaryMap,
         holidays,
         shifts: []
-      },
-      cards: {
-        dashboard: buildCardStats("active"),
-        payrollPage: buildCardStats("all"),
-        active: buildCardStats("active"),
-        inactive: buildCardStats("inactive"),
-        all: buildCardStats("all"),
-      }
-    });
+      };
+    }
+
+    res.json(response);
 
   } catch (error) {
     console.error("❌ Bulk payroll error:", error);
