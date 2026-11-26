@@ -1572,14 +1572,33 @@ const addToBucket = (bucket, mode, amount) => {
   else if (m === "insurance") bucket.insurance += amount;
 };
 
+// per-service / per-item discount ke baad ka net price
+const svcNet = (s) => {
+  const price = Number(s?.price) || 0;
+  const d = Number(s?.discount) || 0;
+  const disc = s?.discountType === "%" ? (price * d) / 100 : d;
+  return Math.max(0, price - disc);
+};
+const itemNet = (i) => Math.max(0, (Number(i?.price) || 0) - (Number(i?.discount) || 0));
+
+// chhota in-memory cache (same filters pe repeat calls ms me)
+const DASH_CACHE_TTL = 15 * 1000;
+const dashCache = new Map();
+
 const emptyCat = () => ({ total: 0, cash: 0, online: 0, card: 0, insurance: 0, due: 0, footFall: 0 });
 
 // ═══════════════════════════════════════════════════════
 // GET /api/op-dashboard-stats
 // ⚡ FAST — aggregated data only, no bookings array
 // ═══════════════════════════════════════════════════════
+
+
 router.get("/op-dashboard-stats", async (req, res) => {
   try {
+    const cacheKey = JSON.stringify(req.query || {});
+    const hit = dashCache.get(cacheKey);
+    if (hit && Date.now() - hit.t < DASH_CACHE_TTL) return res.status(200).json(hit.v);
+
     const {
       apptFrom, apptTo, regFrom, regTo, month,
       doctor, paymentType, paymentStatus, bookingType,
@@ -1655,30 +1674,22 @@ router.get("/op-dashboard-stats", async (req, res) => {
       ];
     }
 
+    // sirf wahi fields jo calculation me lagte hain (payload chhota = fast)
     const projection = {
-      patientName: 1, patientPhone: 1, patientGender: 1, patientAge: 1,
-      patientTitle: 1, customPID: 1,
-      date: 1, appointmentDate: 1, startTime: 1, endTime: 1,
-      "slotDetails.doctorName": 1, "slotDetails.date": 1, "slotDetails.startTime": 1, "slotDetails.endTime": 1,
-      doctorName: 1, purpose: 1,
-      paymentStatus: 1, paymentType: 1, status: 1,
+      patientName: 1, patientPhone: 1, patientGender: 1,
+      paymentStatus: 1, paymentType: 1,
       services: 1, serviceItems: 1,
       labItems: 1, medicineItems: 1,
       labTotal: 1, medicineTotal: 1,
-      subtotal: 1, discount: 1, commissionAmount: 1,
-      finalPayable: 1, finalPayableAmount: 1, grandTotal: 1, totalAmount: 1,
-      amountPaid: 1, balanceAmount: 1,
       categoryPayment: 1,
-      offerApplied: 1, offerDeduction: 1,
-      reviews: 1, isReviewed: 1, reviewDate: 1,
-      isOP: 1, isActive: 1,
-      createdAt: 1, bookedAt: 1,
-      referredByCustomer: 1, referredByDoctor: 1,
+      offerApplied: 1,
+      reviews: 1, isReviewed: 1,
+      isActive: 1, createdAt: 1,
     };
 
-    const bookings = await Appointment.find(mongoQuery, projection)
-      .sort({ createdAt: -1 })
-      .lean(); 
+    // cursor se stream: poori list memory me nahi, aur sort ki zaroorat nahi
+    const cursor = Appointment.find(mongoQuery, projection).lean().cursor({ batchSize: 1000 });
+    let bookingCount = 0;
 
     // ═══════════════════════════════════════════════════════
     // AGGREGATE STATS
@@ -1727,7 +1738,8 @@ router.get("/op-dashboard-stats", async (req, res) => {
     // ═══════════════════════════════════════════════════════
     // LOOP BOOKINGS
     // ═══════════════════════════════════════════════════════
-    for (const b of bookings) {
+    for await (const b of cursor) {
+      bookingCount++;
       const patientKey = (b.patientPhone || b.patientName || "").toString().trim();
       if (patientKey) uniquePatients.add(patientKey);
 
@@ -1738,7 +1750,7 @@ router.get("/op-dashboard-stats", async (req, res) => {
 
       let clinic = 0, lab = 0, pharmacy = 0;
       baseServices.forEach((s) => {
-        const price = Number(s.price) || 0;
+        const price = svcNet(s);
         if (price <= 0) return;
         const cat = classifyService(s);
         if (cat === "lab") lab += price;
@@ -1752,13 +1764,13 @@ router.get("/op-dashboard-stats", async (req, res) => {
       const hasMedItems = medItemsArr.length > 0;
 
       if (hasLabItems) {
-        lab = labItemsArr.reduce((sum, it) => sum + (Number(it.price) || 0), 0);
+        lab = labItemsArr.reduce((sum, it) => sum + itemNet(it), 0);
       } else {
         lab = Math.max(lab, Number(b.labTotal) || 0);
       }
 
       if (hasMedItems) {
-        pharmacy = medItemsArr.reduce((sum, it) => sum + (Number(it.price) || 0), 0);
+        pharmacy = medItemsArr.reduce((sum, it) => sum + itemNet(it), 0);
       } else {
         pharmacy = Math.max(pharmacy, Number(b.medicineTotal) || 0);
       }
@@ -1773,11 +1785,11 @@ router.get("/op-dashboard-stats", async (req, res) => {
       const clinicPaid = Number(cp.clinic?.paidAmount) || 0;
 
       const labPaid = hasLabItems
-        ? labItemsArr.reduce((sum, it) => sum + ((it.paymentStatus || "").toLowerCase() === "paid" ? (Number(it.price) || 0) : 0), 0)
+        ? labItemsArr.reduce((sum, it) => sum + ((it.paymentStatus || "").toLowerCase() === "paid" ? itemNet(it) : 0), 0)
         : (Number(cp.lab?.paidAmount) || 0);
 
       const pharmacyPaid = hasMedItems
-        ? medItemsArr.reduce((sum, it) => sum + ((it.paymentStatus || "").toLowerCase() === "paid" ? (Number(it.price) || 0) : 0), 0)
+        ? medItemsArr.reduce((sum, it) => sum + ((it.paymentStatus || "").toLowerCase() === "paid" ? itemNet(it) : 0), 0)
         : (Number(cp.pharmacy?.paidAmount) || 0);
 
       const clinicDue = Math.max(0, clinic - clinicPaid);
@@ -1815,7 +1827,7 @@ router.get("/op-dashboard-stats", async (req, res) => {
       if (hasExplicitClinicMode) {
         clinicServicesForMode.forEach((svc) => {
           if ((svc.paymentStatus || "").toLowerCase() !== "paid") return;
-          const price = Number(svc.price) || 0;
+          const price = svcNet(svc);
           addToBucket(categoryBreakdown.clinic, svc.paymentMode, price);
           clinicPaidDistributed += price;
         });
@@ -1829,7 +1841,7 @@ router.get("/op-dashboard-stats", async (req, res) => {
       if (hasLabItems) {
         labItemsArr.forEach((it) => {
           if ((it.paymentStatus || "").toLowerCase() !== "paid") return;
-          addToBucket(categoryBreakdown.lab, it.paymentMode || fallbackMode, Number(it.price) || 0);
+          addToBucket(categoryBreakdown.lab, it.paymentMode || fallbackMode, itemNet(it));
         });
       } else if (labPaid > 0) {
         addToBucket(categoryBreakdown.lab, fallbackMode, labPaid);
@@ -1841,7 +1853,7 @@ router.get("/op-dashboard-stats", async (req, res) => {
       if (hasMedItems) {
         medItemsArr.forEach((it) => {
           if ((it.paymentStatus || "").toLowerCase() !== "paid") return;
-          addToBucket(categoryBreakdown.pharmacy, it.paymentMode || fallbackMode, Number(it.price) || 0);
+          addToBucket(categoryBreakdown.pharmacy, it.paymentMode || fallbackMode, itemNet(it));
         });
       } else if (pharmacyPaid > 0) {
         addToBucket(categoryBreakdown.pharmacy, fallbackMode, pharmacyPaid);
@@ -1906,7 +1918,7 @@ router.get("/op-dashboard-stats", async (req, res) => {
     // 🔥 Convert FY Trend Data to Array
     const trendData = fyMonths.map(m => trendMonthMap[m.key]);
 
-    return res.status(200).json({
+    const payload = {
       success: true,
       stats: {
         ...stats,
@@ -1934,7 +1946,7 @@ router.get("/op-dashboard-stats", async (req, res) => {
       trend: {
         monthLabel: `FY ${trendYear}`,
         daysData: trendData, // Ab isme FY ka data hoga
-        totalMonthPatients: bookings.length,
+        totalMonthPatients: bookingCount,
         totalMonthRevenue: Math.round(totalCollected),
         peakDay: "-",
       },
@@ -1944,14 +1956,16 @@ router.get("/op-dashboard-stats", async (req, res) => {
         offersCount,
         totalOfferDeduction: Math.round(totalOfferDeduction),
       },
-      count: bookings.length,
-    });
+      count: bookingCount,
+    };
+    dashCache.set(cacheKey, { t: Date.now(), v: payload });
+    if (dashCache.size > 50) dashCache.delete(dashCache.keys().next().value);
+    return res.status(200).json(payload);
   } catch (error) {
     console.error("Dashboard stats error:", error);
     return res.status(500).json({ success: false, message: "Failed", error: error.message });
   }
 });
-
 
 
 // // ═══════════════════════════════════════════════════════════════════════
@@ -2435,7 +2449,6 @@ router.get("/op-dashboard-stats", async (req, res) => {
 // File: routes/appointmentSlots.js (or wherever your routes are)
 // Add this new route ALONGSIDE your existing /getallbookings route
 // ═══════════════════════════════════════════════════════════════════════
-
 router.get("/revenue-analytics", async (req, res) => {
   try {
     // ═══════════════════════════════════════════════════════════
@@ -2535,6 +2548,17 @@ router.get("/revenue-analytics", async (req, res) => {
   else if (m === "insurance") bucket.insurance += amount;
 };
 
+    // per-service discount ke baad ka net price (₹ ya %)
+    const svcNet = (s) => {
+      const price = Number(s?.price) || 0;
+      const d = Number(s?.discount) || 0;
+      const disc = s?.discountType === "%" ? (price * d) / 100 : d;
+      return Math.max(0, price - disc);
+    };
+
+    // lab / pharmacy item ka net price (item discount ke baad)
+    const itemNet = (i) => Math.max(0, (Number(i?.price) || 0) - (Number(i?.discount) || 0));
+
     const makeBucket = () => ({
       clinic: { total: 0, cash: 0, online: 0, card: 0, insurance: 0, due: 0, footFall: 0 },
       lab: { total: 0, cash: 0, online: 0, card: 0, insurance: 0, due: 0, footFall: 0 },
@@ -2554,7 +2578,7 @@ router.get("/revenue-analytics", async (req, res) => {
 
       let clinic = 0, lab = 0, pharmacy = 0;
       baseServices.forEach((s) => {
-        const price = Number(s.price) || 0;
+        const price = svcNet(s);
         if (price <= 0) return;
         const cat = classifyService(s);
         if (cat === "lab") lab += price;
@@ -2562,10 +2586,10 @@ router.get("/revenue-analytics", async (req, res) => {
         else clinic += price;
       });
 
-      if (hasLabItems) lab = labItemsArr.reduce((sum, item) => sum + (Number(item.price) || 0), 0);
+      if (hasLabItems) lab = labItemsArr.reduce((sum, item) => sum + itemNet(item), 0);
       else lab = Math.max(lab, Number(b.labTotal) || 0);
 
-      if (hasMedItems) pharmacy = medItemsArr.reduce((sum, item) => sum + (Number(item.price) || 0), 0);
+      if (hasMedItems) pharmacy = medItemsArr.reduce((sum, item) => sum + itemNet(item), 0);
       else pharmacy = Math.max(pharmacy, Number(b.medicineTotal) || 0);
 
       (Array.isArray(b.reviews) ? b.reviews : []).forEach((r) => {
@@ -2580,7 +2604,7 @@ router.get("/revenue-analytics", async (req, res) => {
       const labPaid = Math.min(
         hasLabItems
           ? labItemsArr.reduce((sum, item) =>
-              sum + ((item.paymentStatus || "").toLowerCase() === "paid" ? (Number(item.price) || 0) : 0), 0)
+              sum + ((item.paymentStatus || "").toLowerCase() === "paid" ? itemNet(item) : 0), 0)
           : (Number(cp.lab?.paidAmount) || 0),
         lab
       );
@@ -2588,7 +2612,7 @@ router.get("/revenue-analytics", async (req, res) => {
       const pharmacyPaid = Math.min(
         hasMedItems
           ? medItemsArr.reduce((sum, item) =>
-              sum + ((item.paymentStatus || "").toLowerCase() === "paid" ? (Number(item.price) || 0) : 0), 0)
+              sum + ((item.paymentStatus || "").toLowerCase() === "paid" ? itemNet(item) : 0), 0)
           : (Number(cp.pharmacy?.paidAmount) || 0),
         pharmacy
       );
@@ -2610,7 +2634,7 @@ router.get("/revenue-analytics", async (req, res) => {
       if (clinicServicesForMode.length > 0 && clinicServicesForMode.some((s) => s.paymentMode && String(s.paymentMode).trim() !== "")) {
         clinicServicesForMode.forEach((svc) => {
           if ((svc.paymentStatus || "").toLowerCase() !== "paid") return;
-          const price = Number(svc.price) || 0;
+          const price = svcNet(svc);
           addToBucket(categoryBreakdown.clinic, svc.paymentMode, price);
           clinicPaidDistributed += price;
         });
@@ -2623,7 +2647,7 @@ router.get("/revenue-analytics", async (req, res) => {
       if (hasLabItems) {
         labItemsArr.forEach((item) => {
           if ((item.paymentStatus || "").toLowerCase() !== "paid") return;
-          addToBucket(categoryBreakdown.lab, item.paymentMode || fallbackMode, Number(item.price) || 0);
+          addToBucket(categoryBreakdown.lab, item.paymentMode || fallbackMode, itemNet(item));
         });
       } else if (labPaid > 0) {
         addToBucket(categoryBreakdown.lab, fallbackMode, labPaid);
@@ -2634,7 +2658,7 @@ router.get("/revenue-analytics", async (req, res) => {
       if (hasMedItems) {
         medItemsArr.forEach((item) => {
           if ((item.paymentStatus || "").toLowerCase() !== "paid") return;
-          addToBucket(categoryBreakdown.pharmacy, item.paymentMode || fallbackMode, Number(item.price) || 0);
+          addToBucket(categoryBreakdown.pharmacy, item.paymentMode || fallbackMode, itemNet(item));
         });
       } else if (pharmacyPaid > 0) {
         addToBucket(categoryBreakdown.pharmacy, fallbackMode, pharmacyPaid);
@@ -2948,7 +2972,6 @@ const mapCreditDoc = (bc) => ({
     });
   }
 });
-
 
 
 router.post("/save-bank-credit", async (req, res) => {
@@ -3645,7 +3668,6 @@ router.put("/:bookingId/update-partner-payment", async (req, res) => {
 });
 
 
-
 router.get("/getallreferralbookings", async (req, res) => {
   console.log("🟢 FAST CODE v5 —", new Date().toISOString());
   try {
@@ -3766,27 +3788,43 @@ router.get("/getallreferralbookings", async (req, res) => {
         referralCustomerId: 1, referralDoctorId: 1,
         referralCommission: 1, referralCommissionType: 1,
         slotDetails: 1,
+        paymentQrImage: 1, // ✅ YAHAN ADD KIYA (QR IMAGE)
       })
       .lean()
       .sort({ createdAt: -1 })
       .maxTimeMS(5000)
       .exec();
 
-    // ═══════════════════════════════════════════════════════
+      // ═══════════════════════════════════════════════════════
     // 3️⃣ FETCH REFERRAL CONTACTS IN ONE QUERY (no N+1)
     // ═══════════════════════════════════════════════════════
     const refIds = new Set();
+    const refNames = new Set();
+
     bookings.forEach((b) => {
       if (b.referralCustomerId) refIds.add(String(b.referralCustomerId));
       if (b.referralDoctorId) refIds.add(String(b.referralDoctorId));
       if (b.referralContactId) refIds.add(String(b.referralContactId));
+      if (b.referredByCustomer) refNames.add(b.referredByCustomer.trim());
+      if (b.referredByDoctor) refNames.add(b.referredByDoctor.trim());
+      if (b.referredBy) refNames.add(b.referredBy.trim());
     });
 
     let referralMap = new Map();
-    if (refIds.size > 0) {
-      // ✅ .select() excludes paymentQrImage (heavy base64) — main payload killer
+    let referralNameMap = new Map();
+
+    const contactOrFilters = [];
+    // ✅ Safe check: sirf 24-hex valid ObjectId hi query karein
+    const validIds = Array.from(refIds).filter((id) => id && id.length === 24);
+    if (validIds.length > 0) contactOrFilters.push({ _id: { $in: validIds } });
+    if (refNames.size > 0) {
+      contactOrFilters.push({ customerName: { $in: Array.from(refNames) } });
+      contactOrFilters.push({ doctorName: { $in: Array.from(refNames) } });
+    }
+
+    if (contactOrFilters.length > 0) {
       const refContacts = await ReferralContact.find(
-        { _id: { $in: Array.from(refIds) } },
+        { $or: contactOrFilters },
         {
           _id: 1, referralType: 1,
           doctorName: 1, doctorOrganization: 1, doctorPhone: 1, doctorSpecialization: 1,
@@ -3797,10 +3835,15 @@ router.get("/getallreferralbookings", async (req, res) => {
           labCommission: 1, labCommissionType: 1,
           feesCommission: 1, feesCommissionType: 1,
           totalCommission: 1,
+          paymentQrImage: 1, // ✅ Done
         }
       ).lean().maxTimeMS(3000).exec();
 
-      refContacts.forEach((r) => referralMap.set(String(r._id), r));
+      refContacts.forEach((r) => {
+        referralMap.set(String(r._id), r);
+        if (r.customerName) referralNameMap.set(r.customerName.trim().toLowerCase(), r);
+        if (r.doctorName) referralNameMap.set(r.doctorName.trim().toLowerCase(), r);
+      });
     }
 
     // ═══════════════════════════════════════════════════════
@@ -3843,6 +3886,14 @@ router.get("/getallreferralbookings", async (req, res) => {
       return "cash";
     };
 
+    // per-service discount ke baad ka net price (₹ ya %)
+    const svcNet = (s) => {
+      const price = Number(s?.price) || 0;
+      const d = Number(s?.discount) || 0;
+      const disc = s?.discountType === "%" ? (price * d) / 100 : d;
+      return Math.max(0, price - disc);
+    };
+
     // ═══════════════════════════════════════════════════════
     // 5️⃣ TRANSFORM
     // ═══════════════════════════════════════════════════════
@@ -3857,7 +3908,10 @@ router.get("/getallreferralbookings", async (req, res) => {
         serviceId: s.serviceId || s._id || "",
         _id: s.serviceId || s._id || "",
         name: s.name || "Service",
-        price: Number(s.price) || 0,
+        price: svcNet(s),
+        grossPrice: Number(s.price) || 0,
+        discount: Number(s.discount) || 0,
+        discountType: s.discountType || "₹",
         description: s.description || "",
         category: s.category || s.serviceCategory || s.type || "",
         paymentStatus: normalizePaymentStatus(s.paymentStatus || b.paymentStatus || "Pending"),
@@ -3867,7 +3921,7 @@ router.get("/getallreferralbookings", async (req, res) => {
       let serviceAmount = 0, labAmount = 0, pharmacyAmount = 0, feesAmount = 0;
       normalizedServices.forEach((s) => {
         const cat = classifyService(s);
-        const price = Number(s.price) || 0;
+        const price = Number(s.price) || 0; // already net
         if (cat === "lab") labAmount += price;
         else if (cat === "pharmacy") pharmacyAmount += price;
         else if (cat === "fees") feesAmount += price;
@@ -3883,14 +3937,27 @@ router.get("/getallreferralbookings", async (req, res) => {
       const subtotal = Number(b.subtotal) || (servicesTotal + manualMedicineTotal + manualLabTotal);
       const commissionAmount = Number(b.commissionAmount) || 0;
       const discountAmount = Number(b.discount) || 0;
-      const finalPayable =
+      let finalPayable =
         Number(b.finalPayable) || Number(b.finalPayableAmount) ||
         Number(b.grandTotal) || Number(b.totalAmount) ||
         (subtotal - commissionAmount - discountAmount) || 0;
-      const amountPaid = Number(b.amountPaid) || 0;
-      const balanceAmount = Number(b.balanceAmount) || Math.max(0, finalPayable - amountPaid);
 
-      // ✅ Referral contact from map (no populate)
+      // service-level discount: stored total gross ho to net category total pe le aao
+      const svcDiscountTotal = normalizedServices.reduce((sum, s) => sum + Math.max(0, (Number(s.grossPrice) || 0) - (Number(s.price) || 0)), 0);
+      if (svcDiscountTotal > 0) {
+        const netCatTotal = serviceAmount + labAmount + pharmacyAmount + feesAmount;
+        if (finalPayable > netCatTotal + 0.5) finalPayable = netCatTotal;
+      }
+      let amountPaid = Number(b.amountPaid) || 0;
+      let balanceAmount = Number(b.balanceAmount) || Math.max(0, finalPayable - amountPaid);
+
+      if (svcDiscountTotal > 0) {
+        if (normalizePaymentStatus(b.paymentStatus) === "Paid") amountPaid = finalPayable;
+        else amountPaid = Math.min(amountPaid, finalPayable);
+        balanceAmount = Math.max(0, finalPayable - amountPaid);
+      }
+
+       // ✅ Referral contact from map (Pehle ID se dhundo, nahi toh Name se dhundo)
       const rc = (() => {
         const ids = [b.referralCustomerId, b.referralDoctorId, b.referralContactId];
         for (const id of ids) {
@@ -3899,6 +3966,9 @@ router.get("/getallreferralbookings", async (req, res) => {
             if (found) return found;
           }
         }
+        // Agar ID se nahi mila toh Name se match karein
+        const name = (b.referredByCustomer || b.referredByDoctor || b.referredBy || "").trim().toLowerCase();
+        if (name && referralNameMap.has(name)) return referralNameMap.get(name);
         return null;
       })();
 
@@ -3987,6 +4057,8 @@ router.get("/getallreferralbookings", async (req, res) => {
         referralCommission: b.referralCommission || "",
         referralCommissionType: b.referralCommissionType || "",
         referralType: rc?.referralType || "",
+              referralType: rc?.referralType || "",
+        paymentQrImage: rc?.paymentQrImage || "", // ✅ TOP LEVEL FIELD
         referralContactDetails: rc
           ? {
             _id: rc._id,
@@ -3999,6 +4071,7 @@ router.get("/getallreferralbookings", async (req, res) => {
             serviceCommissionType,
             clinicCommission: serviceCommissionVal,
             clinicCommissionType: serviceCommissionType,
+            paymentQrImage: rc.paymentQrImage || "", // ✅ DETAILS LEVEL FIELD
             pharmacyCommission: pharmacyCommissionVal,
             pharmacyCommissionType,
             labCommission: labCommissionVal,
@@ -5823,6 +5896,62 @@ router.post("/book", async (req, res) => {
 
 
 
+router.delete("/delete-booking/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!id || !mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid booking ID",
+      });
+    }
+
+    const booking = await Appointment.findById(id);
+    if (!booking) {
+      return res.status(404).json({
+        success: false,
+        message: "Booking not found (already deleted?)",
+      });
+    }
+
+    // ── Step 1: Free up linked slot (best-effort, non-blocking) ──
+    if (booking.slotId) {
+      try {
+        const linkedSlot = await AppointmentSlot.findById(booking.slotId);
+        if (linkedSlot) {
+          linkedSlot.status = "available";
+          // slot.date ko clear karo taaki dobara book ho sake
+          linkedSlot.date = undefined;
+          await linkedSlot.save();
+        }
+      } catch (slotErr) {
+        console.warn("⚠️ Slot free-up failed (ignored):", slotErr.message);
+      }
+    }
+
+    // ── Step 2: Delete booking ──
+    await Appointment.findByIdAndDelete(id);
+
+    console.log(`🗑️ Booking deleted: ${id} | PID: ${booking.customPID || "N/A"}`);
+
+    return res.status(200).json({
+      success: true,
+      message: "✅ Booking deleted successfully",
+      deletedId: id,
+      customPID: booking.customPID || null,
+    });
+  } catch (error) {
+    console.error("❌ Error deleting booking:", error);
+    return res.status(500).json({
+      success: false,
+      message: error.message || "Failed to delete booking",
+    });
+  }
+});
+
+
+
 
 // ============================================================
 // POST /appointment-slots/book-online — Online Booking + Razorpay + WhatsApp
@@ -6537,7 +6666,6 @@ router.post("/book-online", onlineUploadFields, async (req, res) => {
   }
 });
 
-
 router.put("/updateop/:bookingId", async (req, res) => {
   try {
     const { bookingId } = req.params;
@@ -6557,6 +6685,7 @@ router.put("/updateop/:bookingId", async (req, res) => {
       patientAddress, patientLandmark, patientCity, patientPincode, purpose, symptoms, paymentType, paymentStatus, partialAmount,
       referredByCustomer, referredByDoctor, referralCustomerId, referralDoctorId, referralContactId, referredBy,
       referralCommission, referralCommissionType, discount, discountType,
+      removeReferral, replaceReferral,
       subtotal: clientSubtotal, commissionAmount: clientCommissionAmount, finalPayable: clientFinalPayable,
       finalPayableAmount: clientFinalPayableAmount, grandTotal: clientGrandTotal, totalAmount: clientTotalAmount,
       amountPaid: clientAmountPaid, balanceAmount: clientBalanceAmount,
@@ -6566,22 +6695,50 @@ router.put("/updateop/:bookingId", async (req, res) => {
     } = req.body;
 
     // ===== NORMALIZE REFERRALS =====
+    // removeReferral=true  -> referral ke saare details DB se clean
+    // replaceReferral=true -> body ke referral fields hi final (purane ids/naam overwrite)
+    // dono nahi (payment-update jaise flows) -> existing referral untouched
+    const toObjId = (v) => {
+      const raw = v && typeof v === "object" && v._id ? v._id : v;
+      return raw && mongoose.Types.ObjectId.isValid(String(raw)) ? String(raw) : null;
+    };
+    const isRemove = removeReferral === true || removeReferral === "true";
+    const isReplace = isRemove || replaceReferral === true || replaceReferral === "true";
+
     let finalReferralContactId = existing.referralContactId || null;
     let finalReferralCustomerId = existing.referralCustomerId || null;
     let finalReferralDoctorId = existing.referralDoctorId || null;
+    let finalReferredByCustomer = existing.referredByCustomer || "";
+    let finalReferredByDoctor = existing.referredByDoctor || "";
+    let finalReferredBy = existing.referredBy || "";
+    let finalReferralCommission = existing.referralCommission || "";
+    let finalReferralCommissionType = existing.referralCommissionType || "";
 
-    if (referralDoctorId && mongoose.Types.ObjectId.isValid(referralDoctorId)) {
-      finalReferralDoctorId = referralDoctorId;
-      finalReferralContactId = referralDoctorId;
+    if (isRemove) {
+      finalReferralContactId = null; finalReferralCustomerId = null; finalReferralDoctorId = null;
+      finalReferredByCustomer = ""; finalReferredByDoctor = ""; finalReferredBy = "";
+      finalReferralCommission = ""; finalReferralCommissionType = "";
+    } else if (isReplace) {
+      finalReferralDoctorId = toObjId(referralDoctorId);
+      finalReferralCustomerId = toObjId(referralCustomerId);
+      finalReferralContactId = finalReferralDoctorId || finalReferralCustomerId || null;
+      finalReferredByCustomer = referredByCustomer || "";
+      finalReferredByDoctor = referredByDoctor || "";
+      finalReferredBy = finalReferredByDoctor || finalReferredByCustomer || "";
+      const hasAnyReferral = !!(finalReferralContactId || finalReferredByCustomer || finalReferredByDoctor);
+      finalReferralCommission = hasAnyReferral ? (referralCommission ?? "") : "";
+      finalReferralCommissionType = hasAnyReferral ? (referralCommissionType || "") : "";
+    } else {
+      const d = toObjId(referralDoctorId), cu = toObjId(referralCustomerId), ct = toObjId(referralContactId);
+      if (d) { finalReferralDoctorId = d; finalReferralContactId = d; }
+      if (cu) { finalReferralCustomerId = cu; if (!finalReferralContactId) finalReferralContactId = cu; }
+      if (!finalReferralContactId && ct) finalReferralContactId = ct;
+      if (referredByCustomer) finalReferredByCustomer = referredByCustomer;
+      if (referredByDoctor) finalReferredByDoctor = referredByDoctor;
+      finalReferredBy = referredByDoctor || referredByCustomer || referredBy || existing.referredBy || "";
+      if (referralCommission !== undefined) finalReferralCommission = referralCommission || "";
+      if (referralCommissionType !== undefined) finalReferralCommissionType = referralCommissionType || "";
     }
-    if (referralCustomerId && mongoose.Types.ObjectId.isValid(referralCustomerId)) {
-      finalReferralCustomerId = referralCustomerId;
-      if (!finalReferralContactId) finalReferralContactId = referralCustomerId;
-    }
-    if (!finalReferralContactId && referralContactId && mongoose.Types.ObjectId.isValid(referralContactId)) {
-      finalReferralContactId = referralContactId;
-    }
-    const finalReferredBy = referredByDoctor || referredByCustomer || referredBy || "";
 
     // ===== NORMALIZE SERVICES =====
     const finalServices = (Array.isArray(serviceItems) && serviceItems.length > 0 && serviceItems) || (Array.isArray(services) && services.length > 0 && services) || [];
@@ -6681,14 +6838,16 @@ router.put("/updateop/:bookingId", async (req, res) => {
       ? computedLabFromItems
       : (reqLabTotal !== undefined && reqLabTotal !== null ? Number(reqLabTotal) : Number(existing.labTotal) || 0);
 
-    const commissionPercent = parseFloat(referralCommission) || 0;
+    const commissionPercent = parseFloat(finalReferralCommission) || 0;
     const serverSubtotal = servicesTotal + medicineTotal + labTotal;
     const serverCommissionAmount = (serverSubtotal * commissionPercent) / 100;
     const serverDiscountAmount = Number(discount) || 0;
     const serverFinalPayable = Math.max(0, serverSubtotal - serverCommissionAmount - serverDiscountAmount);
 
     const subtotal = Number.isFinite(Number(clientSubtotal)) && Number(clientSubtotal) > 0 ? Number(clientSubtotal) : serverSubtotal;
-    const commissionAmount = Number.isFinite(Number(clientCommissionAmount)) ? Number(clientCommissionAmount) : serverCommissionAmount;
+    const commissionAmount = isRemove ? 0
+      : (isReplace && !(finalReferralContactId || finalReferredByCustomer || finalReferredByDoctor)) ? 0
+      : (Number.isFinite(Number(clientCommissionAmount)) ? Number(clientCommissionAmount) : serverCommissionAmount);
     const discountAmount = Number(discount) || 0;
 
     const finalPayableFromClient = Number(clientFinalPayable) || Number(clientFinalPayableAmount) || Number(clientGrandTotal) || Number(clientTotalAmount) || 0;
@@ -6731,8 +6890,8 @@ router.put("/updateop/:bookingId", async (req, res) => {
       partialAmount: finalAmountPaid, amountPaid: finalAmountPaid, balanceAmount: finalBalanceAmount,
       referredBy: finalReferredBy, referralContactId: finalReferralContactId,
       referralCustomerId: finalReferralCustomerId, referralDoctorId: finalReferralDoctorId,
-      referredByCustomer: referredByCustomer || "", referredByDoctor: referredByDoctor || "",
-      referralCommission: referralCommission || "", referralCommissionType: referralCommissionType || "",
+      referredByCustomer: finalReferredByCustomer, referredByDoctor: finalReferredByDoctor,
+      referralCommission: finalReferralCommission, referralCommissionType: finalReferralCommissionType,
       services: normalizedServices, serviceItems: normalizedServices,
       labItems: normalizedLabItems, medicineItems: normalizedMedicineItems,
       servicesTotal, medicineTotal, labTotal, subtotal, commissionAmount,
@@ -6775,8 +6934,6 @@ router.put("/updateop/:bookingId", async (req, res) => {
     return res.status(500).json({ success: false, message: error.message });
   }
 });
-
-
 
 router.put("/updatecharges/:id", async (req, res) => {
   try {

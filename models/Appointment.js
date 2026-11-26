@@ -484,6 +484,9 @@ appointmentSchema.index({ referralCustomerId: 1, createdAt: -1 });
 appointmentSchema.index({ referralContactId: 1, createdAt: -1 });
 appointmentSchema.index({ "slotDetails.doctorName": 1 });
 
+appointmentSchema.index({ isActive: 1, appointmentDate: 1 });
+appointmentSchema.index({ createdAt: -1 });
+
 // =============================================
 // ✅ VIRTUALS — Only Safe Ones (NO conflict with real fields)
 // =============================================
