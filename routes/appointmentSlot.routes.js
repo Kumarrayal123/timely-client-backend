@@ -3231,6 +3231,247 @@ router.get("/getallinactivebookings", async (req, res) => {
 });
 
 
+router.post("/save-bank-credit", async (req, res) => {
+  try {
+    const {
+      fromDate,
+      toDate,
+      rowKey,
+      bankCredit,
+      cashReceived,
+      grandTotal,
+      creditedDiff,
+      diffStatus,
+      cashDiff,
+      cashStatus,
+      cashDenominations,        // employee-side
+      rcvdCashDenominations,    // ✅ NEW admin-side
+      clinicCashDenominations,  // ✅ NEW clinic cash notes
+      labCashDenominations,     // ✅ NEW lab cash notes
+      clinicCashReceived,
+      labCashReceived,
+      savedBy,
+      notes,
+      retailPharmacy,
+    } = req.body;
+
+    if (!fromDate || !toDate) {
+      return res.status(400).json({ success: false, message: "fromDate and toDate are required" });
+    }
+
+    const bc = bankCredit === undefined || bankCredit === null ? 0 : Number(bankCredit) || 0;
+    if (bc < 0) return res.status(400).json({ success: false, message: "bankCredit cannot be negative" });
+
+    const cr = cashReceived === undefined || cashReceived === null ? 0 : Number(cashReceived) || 0;
+    if (cr < 0) return res.status(400).json({ success: false, message: "cashReceived cannot be negative" });
+
+    const safeNum = (v) => { const n = Number(v); return isNaN(n) ? 0 : n; };
+
+    const rp = retailPharmacy || {};
+    const retailPharmacyData = {
+      cash: safeNum(rp.cash),
+      online: safeNum(rp.online),
+      due: safeNum(rp.due),
+      total: safeNum(rp.total) || safeNum(rp.cash) + safeNum(rp.online),
+      card: safeNum(rp.card),
+      insurance: safeNum(rp.insurance),
+      footFall: safeNum(rp.footFall),
+    };
+
+    const VALID_DENOMS = [500, 200, 100, 50, 20, 10, 5, 2, 1];
+    const sanitizeDenoms = (arr) =>
+      Array.isArray(arr)
+        ? arr
+            .map((d) => {
+              const denomination = Number(d?.denomination);
+              const qty = Number(d?.qty) || 0;
+              if (!VALID_DENOMS.includes(denomination)) return null;
+              if (qty <= 0) return null;
+              return { denomination, qty, amount: denomination * qty };
+            })
+            .filter(Boolean)
+            .sort((a, b) => b.denomination - a.denomination)
+        : [];
+
+    const gt = Number(grandTotal) || 0;
+
+    const bDiff = creditedDiff !== undefined ? Number(creditedDiff) : bc - gt;
+    const bAbsDiff = Math.abs(bDiff);
+    let bStatus = diffStatus;
+    if (!bStatus) {
+      if (!bc && !gt) bStatus = "—";
+      else if (bAbsDiff < 0.5) bStatus = "MATCHED";
+      else if (bDiff > 0) bStatus = "CREDIT MORE";
+      else bStatus = "CREDIT LESS";
+    }
+
+    const cDiff = cashDiff !== undefined ? Number(cashDiff) : 0;
+    const cAbsDiff = Math.abs(cDiff);
+    let cStatus = cashStatus;
+    if (!cStatus) {
+      if (!cr) cStatus = "—";
+      else if (cAbsDiff < 0.5) cStatus = "MATCHED";
+      else if (cDiff > 0) cStatus = "RCVD MORE";
+      else cStatus = "RCVD LESS";
+    }
+
+    const normalizedRowKey = rowKey ? String(rowKey).trim() : null;
+    const filter = normalizedRowKey
+      ? { rowKey: normalizedRowKey }
+      : { fromDate, toDate, rowKey: null };
+
+    // ✅ Build $set dynamically — sirf wahi fields set honge jo request me bheji gayi hain
+    const setFields = {
+      fromDate,
+      toDate,
+      rowKey: normalizedRowKey,
+      bankCredit: bc,
+      grandTotal: gt,
+      creditedDiff: bDiff,
+      diffStatus: bStatus,
+      savedBy: savedBy || "Admin",
+      savedAt: new Date(),
+      notes: notes || "",
+      retailPharmacy: retailPharmacyData,
+    };
+
+    // ✅ Cash reconciliation fields: sirf tab set honge jab request me aaye (warna purana saved data safe rahe)
+    if (cashReceived !== undefined) setFields.cashReceived = cr;
+    if (cashDiff !== undefined || cashStatus !== undefined || cashReceived !== undefined) {
+      setFields.cashDiff = cDiff;
+      setFields.cashStatus = cStatus;
+    }
+
+    if (Array.isArray(cashDenominations)) {
+      setFields.cashDenominations = sanitizeDenoms(cashDenominations);
+    }
+    if (Array.isArray(rcvdCashDenominations)) {
+      setFields.rcvdCashDenominations = sanitizeDenoms(rcvdCashDenominations);
+    }
+
+    // ✅ Clinic / Lab cash denominations (sirf tab jab bheje gaye)
+    if (Array.isArray(clinicCashDenominations)) {
+      setFields.clinicCashDenominations = sanitizeDenoms(clinicCashDenominations);
+    }
+    if (Array.isArray(labCashDenominations)) {
+      setFields.labCashDenominations = sanitizeDenoms(labCashDenominations);
+    }
+    if (clinicCashReceived !== undefined) setFields.clinicCashReceived = safeNum(clinicCashReceived);
+    if (labCashReceived !== undefined) setFields.labCashReceived = safeNum(labCashReceived);
+
+    const savedRecord = await BankCredit.findOneAndUpdate(
+      filter,
+      { $set: setFields },
+      { new: true, upsert: true, setDefaultsOnInsert: true, runValidators: true }
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: "Bank credit & cash received saved successfully",
+      data: savedRecord,
+    });
+  } catch (error) {
+    console.error("Error saving bank credit:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to save bank credit",
+      error: error.message,
+    });
+  }
+});
+
+// ✅ GET ALL INACTIVE BOOKINGS
+// Route: GET /getallinactivebookings
+router.get("/getallinactivebookings", async (req, res) => {
+  try {
+    // ✅ Sirf INACTIVE bookings — latest created first
+    const bookings = await Appointment.find({
+      isActive: false, // ✅ sirf false wali
+    }).sort({ createdAt: -1 });
+
+    // ✅ Transform each booking — merge review total into finalPayable
+    const transformedBookings = bookings.map((booking) => {
+      const b = booking.toObject ? booking.toObject() : booking;
+
+      // ✅ Calculate review services total
+      const reviewsArray = Array.isArray(b.reviews) ? b.reviews : [];
+      const reviewServicesTotal = reviewsArray.reduce(
+        (sum, r) => sum + (Number(r.price) || 0),
+        0
+      );
+
+      // ✅ Calculate services total
+      const servicesArray = Array.isArray(b.services) ? b.services : [];
+      const servicesTotal = servicesArray.reduce(
+        (sum, s) => sum + (Number(s.price) || 0),
+        0
+      );
+
+      // ✅ Calculate original totals
+      const originalFinalPayable =
+        Number(b.finalPayable) ||
+        Number(b.finalPayableAmount) ||
+        Number(b.grandTotal) ||
+        Number(b.totalAmount) ||
+        servicesTotal ||
+        0;
+
+      // ✅ NEW Total = original finalPayable + review services total
+      const newFinalPayable = originalFinalPayable + reviewServicesTotal;
+      const newTotalAmount = Number(b.totalAmount || 0) + reviewServicesTotal;
+      const newGrandTotal = Number(b.grandTotal || 0) + reviewServicesTotal;
+      const newSubtotal = Number(b.subtotal || 0) + reviewServicesTotal;
+
+      // ✅ Recalculate balance
+      const amountPaid = Number(b.amountPaid) || 0;
+      const newBalanceAmount = Math.max(0, newFinalPayable - amountPaid);
+
+      // ✅ Recalculate payment status based on new total
+      let newPaymentStatus = b.paymentStatus || "Pending";
+      if (newFinalPayable > 0 && amountPaid >= newFinalPayable) {
+        newPaymentStatus = "Paid";
+      } else if (amountPaid > 0 && amountPaid < newFinalPayable) {
+        newPaymentStatus = "Partial";
+      } else if (amountPaid === 0 && newFinalPayable > 0) {
+        newPaymentStatus = b.paymentStatus === "Due" ? "Due" : "Pending";
+      }
+
+      // ✅ Return updated booking with merged amounts
+      return {
+        ...b,
+        _originalFinalPayable: originalFinalPayable,
+        _reviewServicesTotal: reviewServicesTotal,
+
+        finalPayable: newFinalPayable,
+        finalPayableAmount: newFinalPayable,
+        grandTotal: newGrandTotal,
+        totalAmount: newTotalAmount,
+        subtotal: newSubtotal,
+        balanceAmount: newBalanceAmount,
+        paymentStatus: newPaymentStatus,
+        reviewServicesTotal,
+      };
+    });
+
+    return res.status(200).json({
+      success: true,
+      count: transformedBookings.length,
+      message: "All inactive bookings fetched successfully",
+      bookings: transformedBookings,
+    });
+
+  } catch (error) {
+    console.error("Error fetching inactive bookings:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch inactive bookings",
+      error: error.message,
+    });
+  }
+});
+
+
 
 // =============================================
 // 6. CREATE MANUAL CUSTOM SLOT (FIXED with date)
