@@ -51,6 +51,9 @@ const bankCreditSchema = new mongoose.Schema(
       },
     ],
 
+    clinicCashDenominations: [{ denomination: Number, qty: Number, amount: Number }],
+labCashDenominations:    [{ denomination: Number, qty: Number, amount: Number }],
+
     // ── Grand Total (used for diff computation reference) ──
     grandTotal: { type: Number, default: 0 },
 

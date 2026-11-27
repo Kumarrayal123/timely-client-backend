@@ -2819,6 +2819,23 @@ const mapCreditDoc = (bc) => ({
         amount: Number(d.amount) || 0,
       }))
     : [],
+  // ✅ NEW: Clinic / Lab cash denominations
+  clinicCashDenominations: Array.isArray(bc.clinicCashDenominations)
+    ? bc.clinicCashDenominations.map((d) => ({
+        denomination: Number(d.denomination) || 0,
+        qty: Number(d.qty) || 0,
+        amount: Number(d.amount) || 0,
+      }))
+    : [],
+  labCashDenominations: Array.isArray(bc.labCashDenominations)
+    ? bc.labCashDenominations.map((d) => ({
+        denomination: Number(d.denomination) || 0,
+        qty: Number(d.qty) || 0,
+        amount: Number(d.amount) || 0,
+      }))
+    : [],
+  clinicCashReceived: Number(bc.clinicCashReceived) || 0,
+  labCashReceived: Number(bc.labCashReceived) || 0,
   retailPharmacy: bc.retailPharmacy || {},
   savedBy: bc.savedBy || "Admin",
   savedAt: bc.savedAt || null,
@@ -2973,7 +2990,6 @@ const mapCreditDoc = (bc) => ({
   }
 });
 
-
 router.post("/save-bank-credit", async (req, res) => {
   try {
     const {
@@ -2989,6 +3005,10 @@ router.post("/save-bank-credit", async (req, res) => {
       cashStatus,
       cashDenominations,        // employee-side
       rcvdCashDenominations,    // ✅ NEW admin-side
+      clinicCashDenominations,  // ✅ NEW clinic cash notes
+      labCashDenominations,     // ✅ NEW lab cash notes
+      clinicCashReceived,
+      labCashReceived,
       savedBy,
       notes,
       retailPharmacy,
@@ -3065,17 +3085,21 @@ router.post("/save-bank-credit", async (req, res) => {
       toDate,
       rowKey: normalizedRowKey,
       bankCredit: bc,
-      cashReceived: cr,
       grandTotal: gt,
       creditedDiff: bDiff,
       diffStatus: bStatus,
-      cashDiff: cDiff,
-      cashStatus: cStatus,
       savedBy: savedBy || "Admin",
       savedAt: new Date(),
       notes: notes || "",
       retailPharmacy: retailPharmacyData,
     };
+
+    // ✅ Cash reconciliation fields: sirf tab set honge jab request me aaye (warna purana saved data safe rahe)
+    if (cashReceived !== undefined) setFields.cashReceived = cr;
+    if (cashDiff !== undefined || cashStatus !== undefined || cashReceived !== undefined) {
+      setFields.cashDiff = cDiff;
+      setFields.cashStatus = cStatus;
+    }
 
     if (Array.isArray(cashDenominations)) {
       setFields.cashDenominations = sanitizeDenoms(cashDenominations);
@@ -3083,6 +3107,16 @@ router.post("/save-bank-credit", async (req, res) => {
     if (Array.isArray(rcvdCashDenominations)) {
       setFields.rcvdCashDenominations = sanitizeDenoms(rcvdCashDenominations);
     }
+
+    // ✅ Clinic / Lab cash denominations (sirf tab jab bheje gaye)
+    if (Array.isArray(clinicCashDenominations)) {
+      setFields.clinicCashDenominations = sanitizeDenoms(clinicCashDenominations);
+    }
+    if (Array.isArray(labCashDenominations)) {
+      setFields.labCashDenominations = sanitizeDenoms(labCashDenominations);
+    }
+    if (clinicCashReceived !== undefined) setFields.clinicCashReceived = safeNum(clinicCashReceived);
+    if (labCashReceived !== undefined) setFields.labCashReceived = safeNum(labCashReceived);
 
     const savedRecord = await BankCredit.findOneAndUpdate(
       filter,
@@ -3104,7 +3138,6 @@ router.post("/save-bank-credit", async (req, res) => {
     });
   }
 });
-
 
 // ✅ GET ALL INACTIVE BOOKINGS
 // Route: GET /getallinactivebookings

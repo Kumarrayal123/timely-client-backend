@@ -1,97 +1,370 @@
 // controllers/referralContactController.js
 const ReferralContact = require('../models/ReferralContact');
+const fs = require('fs');
+const path = require('path');
+
 
 // ==================== GET ALL ====================
 // GET /getallreferralcontacts?type=customer&page=1&limit=10&search=&status=All&month=YYYY-MM&tzOffset=-330
 // all=true -> export ke liye (max 5000)
+
+// =====================================================
+// REFERRAL CONTACT STATS CACHE
+// =====================================================
+
+let referralStatsCache = null;
+let referralStatsCacheTime = 0;
+let referralStatsPromise = null;
+
+const REFERRAL_STATS_CACHE_TTL = 30 * 1000;
+
+// Call this after create/update/delete/status changes
+const invalidateReferralStatsCache = () => {
+  referralStatsCache = null;
+  referralStatsCacheTime = 0;
+};
+
+// =====================================================
+// GET REFERRAL STATS
+// =====================================================
+
+const getReferralStats = async () => {
+  const now = Date.now();
+
+  if (
+    referralStatsCache &&
+    now - referralStatsCacheTime < REFERRAL_STATS_CACHE_TTL
+  ) {
+    return referralStatsCache;
+  }
+
+  if (referralStatsPromise) {
+    return referralStatsPromise;
+  }
+
+  referralStatsPromise = (async () => {
+    try {
+      const statsRows = await ReferralContact.aggregate([
+        {
+          $match: {
+            referralType: { $in: ['customer', 'doctor'] },
+          },
+        },
+        {
+          $group: {
+            _id: {
+              type: '$referralType',
+              status: '$status',
+            },
+            count: { $sum: 1 },
+          },
+        },
+      ]);
+
+      const byType = {
+        customer: { total: 0, active: 0, inactive: 0 },
+        doctor: { total: 0, active: 0, inactive: 0 },
+      };
+
+      for (const row of statsRows) {
+        const bucket = byType[row._id.type];
+
+        if (!bucket) continue;
+
+        bucket.total += row.count;
+
+        if (row._id.status === 'active') {
+          bucket.active += row.count;
+        } else if (row._id.status === 'inactive') {
+          bucket.inactive += row.count;
+        }
+      }
+
+      referralStatsCache = byType;
+      referralStatsCacheTime = Date.now();
+
+      return byType;
+    } finally {
+      referralStatsPromise = null;
+    }
+  })();
+
+  return referralStatsPromise;
+};
+
+
+// =====================================================
+// GET ALL REFERRAL CONTACTS
+// =====================================================
+
 const getAllReferralContacts = async (req, res) => {
+  const startTime = Date.now();
+
   try {
     const {
-      type = 'customer', page = 1, limit = 10,
-      search = '', status = 'All', month = '', tzOffset = 0, all = 'false',
+      type = 'customer',
+      page = 1,
+      limit = 10,
+      search = '',
+      status = 'All',
+      month = '',
+      tzOffset = 0,
+      all = 'false',
     } = req.query;
 
+    console.log('\n========== REFERRAL CONTACTS START ==========');
+
+    // =====================================================
+    // 1. VALIDATION
+    // =====================================================
+
     if (!['customer', 'doctor'].includes(type)) {
-      return res.status(400).json({ success: false, message: 'Invalid type' });
-    }
-    if (status !== 'All' && !['active', 'inactive'].includes(status)) {
-      return res.status(400).json({ success: false, message: 'Invalid status' });
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid type',
+      });
     }
 
-    // ---- Filters ----
-    const query = { referralType: type };
-    if (status !== 'All') query.status = status;
+    if (
+      status !== 'All' &&
+      !['active', 'inactive'].includes(status)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid status',
+      });
+    }
+
+    // =====================================================
+    // 2. BUILD QUERY
+    // =====================================================
+
+    const query = {
+      referralType: type,
+    };
+
+    if (status !== 'All') {
+      query.status = status;
+    }
+
     let hasExtraFilter = false;
 
+    // MONTH FILTER
+
     if (/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
-      const [y, m] = month.split('-').map(Number);
-      const off = (parseInt(tzOffset, 10) || 0) * 60000;
+      const [year, monthNumber] = month.split('-').map(Number);
+
+      const offset = (parseInt(tzOffset, 10) || 0) * 60000;
+
       query.createdAt = {
-        $gte: new Date(Date.UTC(y, m - 1, 1) + off),
-        $lt: new Date(Date.UTC(y, m, 1) + off),
+        $gte: new Date(
+          Date.UTC(year, monthNumber - 1, 1) + offset
+        ),
+        $lt: new Date(
+          Date.UTC(year, monthNumber, 1) + offset
+        ),
       };
+
       hasExtraFilter = true;
     }
 
-    const q = String(search).trim();
-    if (q) {
-      const rx = new RegExp(q.slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-      const fields = type === 'doctor'
-        ? ['doctorName', 'doctorPhone', 'doctorOrganization', 'doctorSpecialization']
-        : ['customerName', 'customerPhone', 'customerAddress', 'customerOrganization'];
-      query.$or = fields.map((f) => ({ [f]: rx }));
+    // SEARCH FILTER
+
+    const searchText = String(search).trim();
+
+    if (searchText) {
+      const escapedSearch = searchText
+        .slice(0, 100)
+        .replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+      const searchRegex = new RegExp(escapedSearch, 'i');
+
+      const searchFields =
+        type === 'doctor'
+          ? [
+              'doctorName',
+              'doctorPhone',
+              'doctorOrganization',
+              'doctorSpecialization',
+            ]
+          : [
+              'customerName',
+              'customerPhone',
+              'customerAddress',
+              'customerOrganization',
+            ];
+
+      query.$or = searchFields.map((field) => ({
+        [field]: searchRegex,
+      }));
+
       hasExtraFilter = true;
     }
 
-    // ---- Pagination ----
+    // =====================================================
+    // 3. PAGINATION
+    // =====================================================
+
     const exportAll = all === 'true';
-    const pageNum = exportAll ? 1 : Math.max(1, parseInt(page, 10) || 1);
-    const limitNum = exportAll ? 5000 : Math.min(100, Math.max(1, parseInt(limit, 10) || 10));
 
-    // ---- Data + stats (+ count sirf search/month ho tab) parallel ----
-    const [records, statsRows, countedTotal] = await Promise.all([
-      ReferralContact.find(query, { __v: 0 })
-        .sort({ createdAt: -1 })
-        .skip((pageNum - 1) * limitNum)
-        .limit(limitNum)
-        .lean(),
-      ReferralContact.aggregate([
-        { $match: { referralType: { $in: ['customer', 'doctor'] } } },
-        { $group: { _id: { t: '$referralType', s: '$status' }, n: { $sum: 1 } } },
-      ]),
-      hasExtraFilter ? ReferralContact.countDocuments(query) : null,
+    const pageNum = exportAll
+      ? 1
+      : Math.max(1, parseInt(page, 10) || 1);
+
+    const limitNum = exportAll
+      ? 5000
+      : Math.min(
+          100,
+          Math.max(1, parseInt(limit, 10) || 10)
+        );
+
+    const skip = (pageNum - 1) * limitNum;
+
+    // =====================================================
+    // 4. PARALLEL DATABASE OPERATIONS
+    // =====================================================
+
+    const findStart = Date.now();
+
+    const [records, byType, countedTotal] = await Promise.all([
+
+      // RECORDS
+      (async () => {
+        const t = Date.now();
+
+        const result = await ReferralContact.find(
+          query,
+          {
+            __v: 0,
+          }
+        )
+          .sort({
+            createdAt: -1,
+            _id: -1,
+          })
+          .skip(skip)
+          .limit(limitNum)
+          .lean()
+          .exec();
+
+        console.log(
+          'REFERRAL FIND TIME:',
+          Date.now() - t,
+          'ms'
+        );
+
+        return result;
+      })(),
+
+      // STATS
+      (async () => {
+        const t = Date.now();
+
+        const result = await getReferralStats();
+
+        console.log(
+          'REFERRAL STATS TIME:',
+          Date.now() - t,
+          'ms'
+        );
+
+        return result;
+      })(),
+
+      // TOTAL COUNT
+      (async () => {
+        if (hasExtraFilter) {
+          const t = Date.now();
+
+          const result = await ReferralContact
+            .countDocuments(query)
+            .exec();
+
+          console.log(
+            'REFERRAL COUNT TIME:',
+            Date.now() - t,
+            'ms'
+          );
+
+          return result;
+        }
+
+        return null;
+      })(),
+
     ]);
 
-    const byType = {
-      customer: { total: 0, active: 0, inactive: 0 },
-      doctor: { total: 0, active: 0, inactive: 0 },
-    };
-    for (const r of statsRows) {
-      const bucket = byType[r._id.t];
-      if (!bucket) continue;
-      bucket.total += r.n;
-      if (r._id.s === 'active') bucket.active += r.n;
-      else if (r._id.s === 'inactive') bucket.inactive += r.n;
-    }
-    const stats = byType[type];
-    const counts = { customer: byType.customer.total, doctor: byType.doctor.total };
-    const total = hasExtraFilter ? countedTotal : (status === 'All' ? stats.total : stats[status]);
+    console.log(
+      'ALL DB OPERATIONS:',
+      Date.now() - findStart,
+      'ms'
+    );
 
-    res.status(200).json({
+    // =====================================================
+    // 5. CALCULATE STATS
+    // =====================================================
+
+    const stats = byType[type];
+
+    const counts = {
+      customer: byType.customer.total,
+      doctor: byType.doctor.total,
+    };
+
+    const total = hasExtraFilter
+      ? countedTotal
+      : status === 'All'
+        ? stats.total
+        : stats[status];
+
+    // =====================================================
+    // 6. RESPONSE
+    // =====================================================
+
+    const response = {
       success: true,
       data: records,
-      stats,   // { total, active, inactive } (selected type ke)
-      counts,  // { customer, doctor } (tab badges)
+      stats,
+      counts,
       pagination: {
-        page: pageNum, limit: limitNum, total,
-        totalPages: Math.max(1, Math.ceil(total / limitNum)),
+        page: pageNum,
+        limit: limitNum,
+        total,
+        totalPages: Math.max(
+          1,
+          Math.ceil(total / limitNum)
+        ),
         returned: records.length,
       },
-    });
+    };
+
+    console.log('TYPE:', type);
+    console.log('PAGE:', pageNum);
+    console.log('SKIP:', skip);
+    console.log('RECORDS:', records.length);
+
+    console.log(
+      'TOTAL RESPONSE TIME:',
+      Date.now() - startTime,
+      'ms'
+    );
+
+    console.log('========== REFERRAL CONTACTS END ==========\n');
+
+    return res.status(200).json(response);
+
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    console.error('GET REFERRAL CONTACTS ERROR:', error);
+
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+    });
   }
 };
+
+
+
 
 const getAllReferralContactsWithoutPagination = async (req, res) => {
   try {
