@@ -124,7 +124,7 @@ const patientRoutes = require("./routes/patients");
 const referralContactRoutes = require('./routes/referralContactRoutes');
 const timelyPlanRoutes = require("./routes/timelyPlanRoutes");
 const timelyClientRoutes = require("./routes/timelyClientRoutes");
-
+const workTypeRoutes = require("./routes/workTypeRoutes");
 
 
 
@@ -153,7 +153,7 @@ app.use("/api/patients", patientRoutes);
 
 
 app.use("/api/targetrev", require("./routes/revenueTargetRoutes"));
-
+app.use("/api/work-types", workTypeRoutes);
 
 // ✅ Simple Test Route to verify server update
 app.get("/api/test-application-routes", (req, res) => {

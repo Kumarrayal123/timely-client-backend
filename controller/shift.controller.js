@@ -1518,6 +1518,7 @@ exports.updateMasterShift = async (req, res) => {
   }
 };
 
+// ✅ 4. GET ALL EMPLOYEE ASSIGNMENTS
 exports.getEmployeeAssignments = async (req, res) => {
   try {
     // 1. Fetch New Assignments
@@ -1610,12 +1611,34 @@ exports.getEmployeeAssignments = async (req, res) => {
     });
   }
 };
+
 // ✅ 5. ASSIGN OR UPDATE SHIFT FOR EMPLOYEE
 exports.assignShiftToEmployee = async (req, res) => {
   try {
-    const { employeeId, employeeName, shiftType, selectedSlotId, selectedTimeRange, selectedDescription, startTime, endTime } = req.body;
+    const {
+      employeeId,
+      employeeName,
+      shiftType,
+      selectedSlotId,
+      selectedTimeRange,
+      selectedDescription,
+      startTime,
+      endTime,
+      assignmentMode,
+      fromDate,
+      toDate,
+      selectedMonths,
+      weekwiseShifts
+    } = req.body;
 
-    if (!employeeId || !employeeName || !shiftType) {
+    const cleanMode = ['standard', 'weekly', 'monthly'].includes(assignmentMode) ? assignmentMode : 'standard';
+    const rawWeekwise = Array.isArray(weekwiseShifts)
+      ? weekwiseShifts.filter((w) => w && Number(w.week) >= 1 && Number(w.week) <= 5 && w.shiftType)
+      : [];
+
+    const primaryShiftInput = shiftType || (rawWeekwise[0]?.shiftType || '');
+
+    if (!employeeId || !employeeName || !primaryShiftInput) {
       return res.status(400).json({ 
         success: false, 
         message: "Employee ID, Name and Shift Type are required" 
@@ -1623,7 +1646,26 @@ exports.assignShiftToEmployee = async (req, res) => {
     }
 
     const cleanEmpId = String(employeeId).trim();
-    const cleanShiftType = String(shiftType).toUpperCase().trim();
+    const cleanShiftType = String(primaryShiftInput).toUpperCase().trim();
+
+    // Enrich weekwiseShifts with shiftName & timeRange
+    const enrichedWeekwise = [];
+    for (const item of rawWeekwise) {
+      const wType = String(item.shiftType).toUpperCase().trim();
+      const details = await getMasterShiftDetails(wType);
+      enrichedWeekwise.push({
+        week: Number(item.week),
+        shiftType: wType,
+        shiftName: details.masterShift?.shiftName || `Shift ${wType}`,
+        timeRange: details.timeRange || 'Not specified'
+      });
+    }
+
+    const cleanSelectedMonths = Array.isArray(selectedMonths)
+      ? selectedMonths.map((m) => String(m).trim()).filter(Boolean)
+      : [];
+    const parsedFromDate = fromDate ? new Date(fromDate) : null;
+    const parsedToDate = toDate ? new Date(toDate) : null;
 
     const existingNewAssignment = await Shift.findOne({ 
       "employeeAssignment.employeeId": { $regex: new RegExp(`^${cleanEmpId}$`, "i") },
@@ -1665,6 +1707,11 @@ exports.assignShiftToEmployee = async (req, res) => {
       assignment.employeeAssignment.selectedDescription = description;
       assignment.employeeAssignment.assignedDate = assignment.employeeAssignment.assignedDate || new Date();
       assignment.employeeAssignment.effectiveFrom = new Date();
+      assignment.employeeAssignment.assignmentMode = cleanMode;
+      assignment.employeeAssignment.fromDate = parsedFromDate && !isNaN(parsedFromDate.getTime()) ? parsedFromDate : null;
+      assignment.employeeAssignment.toDate = parsedToDate && !isNaN(parsedToDate.getTime()) ? parsedToDate : null;
+      assignment.employeeAssignment.selectedMonths = cleanSelectedMonths;
+      assignment.employeeAssignment.weekwiseShifts = enrichedWeekwise;
       delete assignment.employeeAssignment.scheduledChange;
       assignment.markModified("employeeAssignment");
 
@@ -1683,7 +1730,12 @@ exports.assignShiftToEmployee = async (req, res) => {
           selectedTimeRange: timeRange,
           selectedDescription: description,
           assignedDate: new Date(),
-          effectiveFrom: new Date()
+          effectiveFrom: new Date(),
+          assignmentMode: cleanMode,
+          fromDate: parsedFromDate && !isNaN(parsedFromDate.getTime()) ? parsedFromDate : null,
+          toDate: parsedToDate && !isNaN(parsedToDate.getTime()) ? parsedToDate : null,
+          selectedMonths: cleanSelectedMonths,
+          weekwiseShifts: enrichedWeekwise
         },
         isMasterShift: false,
         isActive: true
@@ -2333,6 +2385,7 @@ exports.getShiftDetails = async (req, res) => {
 };
 
 // ✅ 15. SAVE WEEK OFF
+// ✅ 15. SAVE WEEK OFF (with past-month guard + Sunday default)
 exports.saveWeekOff = async (req, res) => {
   try {
     const { selectedEmployees, weekOffDays, specificDates, selectAllEmployees, selectedMonths, selectionMode, weekwiseSelection, monthlyPattern } = req.body;
@@ -2356,31 +2409,53 @@ exports.saveWeekOff = async (req, res) => {
       });
     }
 
+    // ✅ PAST MONTH GUARD
     const now = new Date();
     const currentMonthStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    if (Array.isArray(selectedMonths) && selectedMonths.length > 0) {
+      const hasPast = selectedMonths.some(m => m < currentMonthStr);
+      if (hasPast) {
+        return res.status(400).json({
+          success: false,
+          message: "Cannot assign week-offs to past months. Please select current or future months only."
+        });
+      }
+    }
+
+    // ✅ SUNDAY DEFAULT FALLBACK
+    const mode = selectionMode || 'weekly';
+    let finalWeekOffDays = weekOffDays || [];
+    let finalWeekwiseSelection = weekwiseSelection || [];
+    if (mode === 'weekly' && finalWeekOffDays.length === 0) {
+      finalWeekOffDays = ['Sunday'];
+    }
+    if (mode === 'weekwise' && finalWeekwiseSelection.length === 0) {
+      finalWeekwiseSelection = [1, 2, 3, 4, 5].map(w => ({ week: w, day: 'Sunday' }));
+    }
+
     const monthsToSave = (Array.isArray(selectedMonths) && selectedMonths.length > 0)
       ? selectedMonths
       : [currentMonthStr];
 
     const newWeekOff = new WeekOff({
       selectedEmployees: selectedEmployees || [],
-      weekOffDays: weekOffDays || [],
+      weekOffDays: finalWeekOffDays,
       specificDates: specificDates || [],
       selectAllEmployees: selectAllEmployees || false,
       selectedMonths: monthsToSave,
-      selectionMode: selectionMode || 'weekly',
-      weekwiseSelection: weekwiseSelection || [],
+      selectionMode: mode,
+      weekwiseSelection: finalWeekwiseSelection,
       monthlyPattern: monthlyPattern || []
     });
 
     await newWeekOff.save();
 
     let patternSummary = "";
-    if (selectionMode === 'weekly' && hasWeeklyPattern) {
-      patternSummary = weekOffDays.join(', ');
-    } else if (selectionMode === 'weekwise' && hasWeekwisePattern) {
-      patternSummary = weekwiseSelection.map(item => `Week ${item.week} ${item.day}`).join(', ');
-    } else if (selectionMode === 'monthly' && hasMonthlyPattern) {
+    if (mode === 'weekly' && finalWeekOffDays.length > 0) {
+      patternSummary = finalWeekOffDays.join(', ');
+    } else if (mode === 'weekwise' && finalWeekwiseSelection.length > 0) {
+      patternSummary = finalWeekwiseSelection.map(item => `Week ${item.week} ${item.day}`).join(', ');
+    } else if (mode === 'monthly' && hasMonthlyPattern) {
       patternSummary = monthlyPattern.map(item => `${item.occurrence} ${item.day}`).join(', ');
     } else if (hasSpecificDates) {
       patternSummary = specificDates.join(', ');
@@ -2394,7 +2469,7 @@ exports.saveWeekOff = async (req, res) => {
           title: "Week Off Assigned",
           message: `You have been assigned week off: ${patternSummary || 'Scheduled week off'}`,
           type: "attendance"
-        });
+        }).catch(() => {});
         
         sendPushToUser(emp.employeeId, {
           title: "Week Off Assigned",
@@ -2420,22 +2495,168 @@ exports.saveWeekOff = async (req, res) => {
 };
 
 // ✅ 16. GET ALL WEEK OFF RECORDS
-exports.getWeekOffRecords = async (req, res) => {
-  try {
-    const weekOffRecords = await WeekOff.find().sort({ createdAt: -1 });
+// ✅ 16. GET ALL WEEK OFF RECORDS (with employee shift populated)
 
-    res.status(200).json({ 
-      success: true,
-      data: weekOffRecords
+exports.getWeekOffRecords = async (req, res) => {
+  const startTime = process.hrtime.bigint();
+
+  try {
+    // 1. Fetch week off records
+    const weekOffRecords = await WeekOff.find()
+      .sort({ createdAt: -1 })
+      .lean();
+
+    // 2. Collect unique employee IDs
+    const empIds = [
+      ...new Set(
+        weekOffRecords
+          .filter(r => !r.selectAllEmployees)
+          .flatMap(r =>
+            (r.selectedEmployees || []).map(e =>
+              String(e.employeeId)
+            )
+          )
+      )
+    ];
+
+    if (!empIds.length) {
+      const endTime = process.hrtime.bigint();
+
+      return res.status(200).json({
+        success: true,
+        data: weekOffRecords,
+        responseTime: `${Number(endTime - startTime) / 1e6} ms`
+      });
+    }
+
+    // 3. Fetch employees and shifts in parallel
+    const [employees, newAssignments, legacyAssignments] =
+      await Promise.all([
+        Employee.find({
+          employeeId: { $in: empIds }
+        })
+          .select("employeeId name department designation")
+          .lean(),
+
+        Shift.find({
+          isMasterShift: false,
+          isActive: true,
+          "employeeAssignment.employeeId": { $in: empIds }
+        }).lean(),
+
+        Shift.find({
+          employeeId: { $in: empIds },
+          isMasterShift: { $exists: false }
+        }).lean()
+      ]);
+
+    // 4. Create employee lookup map
+    const employeeMap = new Map(
+      employees.map(emp => [
+        String(emp.employeeId),
+        emp
+      ])
+    );
+
+    // 5. Create shift lookup map
+    const shiftMap = new Map();
+
+    [...newAssignments, ...legacyAssignments].forEach(asgn => {
+      const eId = String(
+        asgn.employeeAssignment?.employeeId ||
+        asgn.employeeId ||
+        ""
+      );
+
+      if (!eId || shiftMap.has(eId)) return;
+
+      const emp = employeeMap.get(eId);
+
+      let timeRange = "Not specified";
+
+      if (asgn.employeeAssignment?.selectedTimeRange) {
+        timeRange = asgn.employeeAssignment.selectedTimeRange;
+      } else if (asgn.startTime && asgn.endTime) {
+        timeRange = `${asgn.startTime} - ${asgn.endTime}`;
+      } else if (asgn.timeSlots?.length > 0) {
+        timeRange =
+          asgn.isBrakeShift && asgn.timeSlots.length > 1
+            ? `${asgn.timeSlots[0].timeRange} - ${asgn.timeSlots[1].timeRange}`
+            : asgn.timeSlots[0].timeRange;
+      }
+
+      shiftMap.set(eId, {
+        shiftType: asgn.shiftType,
+        shiftName: asgn.shiftName || `Shift ${asgn.shiftType}`,
+        timeRange,
+        department: emp?.department || "-",
+        designation: emp?.designation || "-"
+      });
     });
+
+    // 6. Add employee details even without shift
+    employees.forEach(emp => {
+      const eId = String(emp.employeeId);
+
+      if (!shiftMap.has(eId)) {
+        shiftMap.set(eId, {
+          shiftType: null,
+          shiftName: null,
+          timeRange: null,
+          department: emp.department || "-",
+          designation: emp.designation || "-"
+        });
+      }
+    });
+
+    // 7. Enrich week off records
+    const enriched = weekOffRecords.map(record => ({
+      ...record,
+      selectedEmployees: (record.selectedEmployees || []).map(emp => {
+        const info = shiftMap.get(String(emp.employeeId)) || {};
+
+        return {
+          ...emp,
+          shift: info.shiftName
+            ? {
+                shiftType: info.shiftType,
+                shiftName: info.shiftName,
+                timeRange: info.timeRange
+              }
+            : null,
+          department: info.department || "-",
+          designation: info.designation || "-"
+        };
+      })
+    }));
+
+    // 8. Calculate response time
+    const endTime = process.hrtime.bigint();
+
+    const responseTime =
+      Number(endTime - startTime) / 1e6;
+
+    console.log(
+      `WeekOff API Response Time: ${responseTime.toFixed(2)} ms`
+    );
+
+    return res.status(200).json({
+      success: true,
+      data: enriched,
+      responseTime: `${responseTime.toFixed(2)} ms`
+    });
+
   } catch (error) {
-    console.error("❌ GET WEEK OFF RECORDS ERROR:", error);
-    res.status(500).json({ 
+    console.error("GET WEEK OFF RECORDS ERROR:", error);
+
+    return res.status(500).json({
       success: false,
-      message: "Server error"
+      message: "Server error",
+      error: error.message
     });
   }
 };
+
 
 // ✅ 17. DELETE WEEK OFF RECORD
 exports.deleteWeekOff = async (req, res) => {
@@ -2462,7 +2683,8 @@ exports.deleteWeekOff = async (req, res) => {
   }
 };
 
-// ✅ 17B. UPDATE WEEK OFF RECORD
+
+// ✅ 17B. UPDATE WEEK OFF RECORD (with past-month guard + Sunday default)
 exports.updateWeekOff = async (req, res) => {
   try {
     const { id } = req.params;
@@ -2495,30 +2717,52 @@ exports.updateWeekOff = async (req, res) => {
       });
     }
 
+    // ✅ PAST MONTH GUARD
     const now = new Date();
     const currentMonthStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    if (Array.isArray(selectedMonths) && selectedMonths.length > 0) {
+      const hasPast = selectedMonths.some(m => m < currentMonthStr);
+      if (hasPast) {
+        return res.status(400).json({
+          success: false,
+          message: "Cannot assign week-offs to past months. Please select current or future months only."
+        });
+      }
+    }
+
+    // ✅ SUNDAY DEFAULT FALLBACK
+    const mode = selectionMode || 'weekly';
+    let finalWeekOffDays = weekOffDays || [];
+    let finalWeekwiseSelection = weekwiseSelection || [];
+    if (mode === 'weekly' && finalWeekOffDays.length === 0) {
+      finalWeekOffDays = ['Sunday'];
+    }
+    if (mode === 'weekwise' && finalWeekwiseSelection.length === 0) {
+      finalWeekwiseSelection = [1, 2, 3, 4, 5].map(w => ({ week: w, day: 'Sunday' }));
+    }
+
     const monthsToSave = (Array.isArray(selectedMonths) && selectedMonths.length > 0)
       ? selectedMonths
       : (existingWeekOff.selectedMonths && existingWeekOff.selectedMonths.length > 0 ? existingWeekOff.selectedMonths : [currentMonthStr]);
 
     existingWeekOff.selectedEmployees = selectedEmployees || [];
-    existingWeekOff.weekOffDays = weekOffDays || [];
+    existingWeekOff.weekOffDays = finalWeekOffDays;
     existingWeekOff.specificDates = specificDates || [];
     existingWeekOff.selectAllEmployees = selectAllEmployees || false;
     existingWeekOff.selectedMonths = monthsToSave;
-    existingWeekOff.selectionMode = selectionMode || 'weekly';
-    existingWeekOff.weekwiseSelection = weekwiseSelection || [];
+    existingWeekOff.selectionMode = mode;
+    existingWeekOff.weekwiseSelection = finalWeekwiseSelection;
     existingWeekOff.monthlyPattern = monthlyPattern || [];
     existingWeekOff.updatedAt = new Date();
 
     await existingWeekOff.save();
 
     let patternSummary = "";
-    if (selectionMode === 'weekly' && hasWeeklyPattern) {
-      patternSummary = weekOffDays.join(', ');
-    } else if (selectionMode === 'weekwise' && hasWeekwisePattern) {
-      patternSummary = weekwiseSelection.map(item => `Week ${item.week} ${item.day}`).join(', ');
-    } else if (selectionMode === 'monthly' && hasMonthlyPattern) {
+    if (mode === 'weekly' && finalWeekOffDays.length > 0) {
+      patternSummary = finalWeekOffDays.join(', ');
+    } else if (mode === 'weekwise' && finalWeekwiseSelection.length > 0) {
+      patternSummary = finalWeekwiseSelection.map(item => `Week ${item.week} ${item.day}`).join(', ');
+    } else if (mode === 'monthly' && hasMonthlyPattern) {
       patternSummary = monthlyPattern.map(item => `${item.occurrence} ${item.day}`).join(', ');
     } else if (hasSpecificDates) {
       patternSummary = specificDates.join(', ');

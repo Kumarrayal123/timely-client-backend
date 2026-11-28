@@ -629,6 +629,22 @@ router.put("/updatecharges/:id", async (req, res) => {
 //    (koi param nahi)         -> OLD behaviour: saari bookings + stats  (dusre pages ke liye safe)
 // =====================================================================
 
+// =====================================================================
+//  GET /appointment-slots/getallbookings
+//  ✅ Server-side PAGINATION (fast)  +  calculations bilkul pehle jaise
+//
+//  👉 Apni routes file me purana  router.get("/getallbookings", ...)  poora hata ke
+//     YE POORA BLOCK paste karo (helpers + route dono).  `Appointment` model us file me
+//     pehle se import hona chahiye (purane route me bhi wahi use ho raha tha).
+//
+//  Modes (query params se):
+//    ?options=true            -> dropdown options (Doctors / Referred By / Booked By) - light
+//    ?summary=true + filters  -> cards ke stats + category revenue (poore filtered set pe)
+//    ?page=1&limit=10 + filters (+ narrow=1)  -> sirf ek PAGE ki bookings + pagination
+//    ?unpaged=true + filters  -> saari bookings (CSV export / calculation popup / doctor login)
+//    (koi param nahi)         -> OLD behaviour: saari bookings + stats  (dusre pages ke liye safe)
+// =====================================================================
+
 // ---------- fields jo stats / filters ko chahiye (baaki heavy fields nahi uthate) ----------
 const GB_PROJECTION =
   "isActive paymentStatus paymentType amountPaid categoryPayment services serviceItems " +
@@ -644,6 +660,13 @@ const gbSvcNet = (s) => {
   const d = Number(s?.discount) || 0;
   const disc = s?.discountType === "%" ? (price * d) / 100 : d;
   return Math.max(0, price - disc);
+};
+
+// item me kitna paisa mila: Paid => poora price, Partial => paidAmount (price se cap)
+const gbItemPaid = (item) => {
+  const price = Number(item?.price) || 0;
+  if ((item?.paymentStatus || "").toLowerCase() === "paid") return price;
+  return Math.min(Number(item?.paidAmount) || 0, price);
 };
 
 const gbClassifyService = (svc) => {
@@ -762,10 +785,10 @@ const gbDerive = (b) => {
     const cp = b.categoryPayment || {};
     const clinicPaid = Number(cp.clinic?.paidAmount) || 0;
     const labPaid = hasLabItems
-      ? labItemsArr.reduce((sum, item) => sum + ((item.paymentStatus || "").toLowerCase() === "paid" ? (Number(item.price) || 0) : 0), 0)
+      ? labItemsArr.reduce((sum, item) => sum + gbItemPaid(item), 0)
       : (Number(cp.lab?.paidAmount) || 0);
     const pharmacyPaid = hasMedItems
-      ? medItemsArr.reduce((sum, item) => sum + ((item.paymentStatus || "").toLowerCase() === "paid" ? (Number(item.price) || 0) : 0), 0)
+      ? medItemsArr.reduce((sum, item) => sum + gbItemPaid(item), 0)
       : (Number(cp.pharmacy?.paidAmount) || 0);
     amountPaid = clinicPaid + labPaid + pharmacyPaid;
   }
@@ -1065,7 +1088,7 @@ const gbGetCategoryStatuses = (booking) => {
         return m && m !== "n/a";
       });
       if (hasExplicit) {
-        paidAmt = booking.labItems.reduce((sum, item) => sum + ((item.paymentStatus || "").toLowerCase() === "paid" ? (Number(item.price) || 0) : 0), 0);
+        paidAmt = booking.labItems.reduce((sum, item) => sum + gbItemPaid(item), 0);
       } else {
         paidAmt = Number(stored?.lab?.paidAmount) || 0;
       }
@@ -1075,7 +1098,7 @@ const gbGetCategoryStatuses = (booking) => {
         return m && m !== "n/a";
       });
       if (hasExplicit) {
-        paidAmt = booking.medicineItems.reduce((sum, item) => sum + ((item.paymentStatus || "").toLowerCase() === "paid" ? (Number(item.price) || 0) : 0), 0);
+        paidAmt = booking.medicineItems.reduce((sum, item) => sum + gbItemPaid(item), 0);
       } else {
         paidAmt = Number(stored?.pharmacy?.paidAmount) || 0;
       }
@@ -1320,10 +1343,10 @@ const gbSummarize = (docs) => {
     const cp = b.categoryPayment || {};
     const clinicPaid = Number(cp.clinic?.paidAmount) || 0;
     const labPaid = hasLabItems
-      ? labItemsArr.reduce((sum, item) => sum + ((item.paymentStatus || "").toLowerCase() === "paid" ? (Number(item.price) || 0) : 0), 0)
+      ? labItemsArr.reduce((sum, item) => sum + gbItemPaid(item), 0)
       : (Number(cp.lab?.paidAmount) || 0);
     const pharmacyPaid = hasMedItems
-      ? medItemsArr.reduce((sum, item) => sum + ((item.paymentStatus || "").toLowerCase() === "paid" ? (Number(item.price) || 0) : 0), 0)
+      ? medItemsArr.reduce((sum, item) => sum + gbItemPaid(item), 0)
       : (Number(cp.pharmacy?.paidAmount) || 0);
 
     const clinicDue = Math.max(0, clinic - clinicPaid);
@@ -1372,8 +1395,9 @@ const gbSummarize = (docs) => {
     categoryBreakdown.lab.due += labDue;
     if (hasLabItems) {
       labItemsArr.forEach((item) => {
-        if ((item.paymentStatus || "").toLowerCase() !== "paid") return;
-        addToBucket(categoryBreakdown.lab, item.paymentMode || fallbackMode, Number(item.price) || 0);
+        const paidAmt = gbItemPaid(item);
+        if (paidAmt <= 0) return;
+        addToBucket(categoryBreakdown.lab, item.paymentMode || fallbackMode, paidAmt);
       });
     } else if (labPaid > 0) {
       addToBucket(categoryBreakdown.lab, fallbackMode, labPaid);
@@ -1383,8 +1407,9 @@ const gbSummarize = (docs) => {
     categoryBreakdown.pharmacy.due += pharmacyDue;
     if (hasMedItems) {
       medItemsArr.forEach((item) => {
-        if ((item.paymentStatus || "").toLowerCase() !== "paid") return;
-        addToBucket(categoryBreakdown.pharmacy, item.paymentMode || fallbackMode, Number(item.price) || 0);
+        const paidAmt = gbItemPaid(item);
+        if (paidAmt <= 0) return;
+        addToBucket(categoryBreakdown.pharmacy, item.paymentMode || fallbackMode, paidAmt);
       });
     } else if (pharmacyPaid > 0) {
       addToBucket(categoryBreakdown.pharmacy, fallbackMode, pharmacyPaid);
@@ -2449,6 +2474,16 @@ router.get("/op-dashboard-stats", async (req, res) => {
 // File: routes/appointmentSlots.js (or wherever your routes are)
 // Add this new route ALONGSIDE your existing /getallbookings route
 // ═══════════════════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════════════════
+// NEW: Optimized Revenue Analytics API
+// File: routes/appointmentSlots.js (or wherever your routes are)
+// Add this new route ALONGSIDE your existing /getallbookings route
+// ═══════════════════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════════════════
+// NEW: Optimized Revenue Analytics API
+// File: routes/appointmentSlots.js (or wherever your routes are)
+// Add this new route ALONGSIDE your existing /getallbookings route
+// ═══════════════════════════════════════════════════════════════════════
 router.get("/revenue-analytics", async (req, res) => {
   try {
     // ═══════════════════════════════════════════════════════════
@@ -2559,6 +2594,13 @@ router.get("/revenue-analytics", async (req, res) => {
     // lab / pharmacy item ka net price (item discount ke baad)
     const itemNet = (i) => Math.max(0, (Number(i?.price) || 0) - (Number(i?.discount) || 0));
 
+    // item me kitna paisa mila: Paid => poora net, Partial => paidAmount (net se cap)
+    const itemPaid = (i) => {
+      const net = itemNet(i);
+      if ((i?.paymentStatus || "").toLowerCase() === "paid") return net;
+      return Math.min(Number(i?.paidAmount) || 0, net);
+    };
+
     const makeBucket = () => ({
       clinic: { total: 0, cash: 0, online: 0, card: 0, insurance: 0, due: 0, footFall: 0 },
       lab: { total: 0, cash: 0, online: 0, card: 0, insurance: 0, due: 0, footFall: 0 },
@@ -2603,16 +2645,14 @@ router.get("/revenue-analytics", async (req, res) => {
 
       const labPaid = Math.min(
         hasLabItems
-          ? labItemsArr.reduce((sum, item) =>
-              sum + ((item.paymentStatus || "").toLowerCase() === "paid" ? itemNet(item) : 0), 0)
+          ? labItemsArr.reduce((sum, item) => sum + itemPaid(item), 0)
           : (Number(cp.lab?.paidAmount) || 0),
         lab
       );
 
       const pharmacyPaid = Math.min(
         hasMedItems
-          ? medItemsArr.reduce((sum, item) =>
-              sum + ((item.paymentStatus || "").toLowerCase() === "paid" ? itemNet(item) : 0), 0)
+          ? medItemsArr.reduce((sum, item) => sum + itemPaid(item), 0)
           : (Number(cp.pharmacy?.paidAmount) || 0),
         pharmacy
       );
@@ -2646,8 +2686,9 @@ router.get("/revenue-analytics", async (req, res) => {
       categoryBreakdown.lab.due += labDue;
       if (hasLabItems) {
         labItemsArr.forEach((item) => {
-          if ((item.paymentStatus || "").toLowerCase() !== "paid") return;
-          addToBucket(categoryBreakdown.lab, item.paymentMode || fallbackMode, itemNet(item));
+          const paidAmt = itemPaid(item);
+          if (paidAmt <= 0) return;
+          addToBucket(categoryBreakdown.lab, item.paymentMode || fallbackMode, paidAmt);
         });
       } else if (labPaid > 0) {
         addToBucket(categoryBreakdown.lab, fallbackMode, labPaid);
@@ -2657,8 +2698,9 @@ router.get("/revenue-analytics", async (req, res) => {
       categoryBreakdown.pharmacy.due += pharmacyDue;
       if (hasMedItems) {
         medItemsArr.forEach((item) => {
-          if ((item.paymentStatus || "").toLowerCase() !== "paid") return;
-          addToBucket(categoryBreakdown.pharmacy, item.paymentMode || fallbackMode, itemNet(item));
+          const paidAmt = itemPaid(item);
+          if (paidAmt <= 0) return;
+          addToBucket(categoryBreakdown.pharmacy, item.paymentMode || fallbackMode, paidAmt);
         });
       } else if (pharmacyPaid > 0) {
         addToBucket(categoryBreakdown.pharmacy, fallbackMode, pharmacyPaid);
@@ -2834,6 +2876,22 @@ const mapCreditDoc = (bc) => ({
         amount: Number(d.amount) || 0,
       }))
     : [],
+  clinicRcvdCashDenominations: Array.isArray(bc.clinicRcvdCashDenominations)
+    ? bc.clinicRcvdCashDenominations.map((d) => ({
+        denomination: Number(d.denomination) || 0,
+        qty: Number(d.qty) || 0,
+        amount: Number(d.amount) || 0,
+      }))
+    : [],
+  labRcvdCashDenominations: Array.isArray(bc.labRcvdCashDenominations)
+    ? bc.labRcvdCashDenominations.map((d) => ({
+        denomination: Number(d.denomination) || 0,
+        qty: Number(d.qty) || 0,
+        amount: Number(d.amount) || 0,
+      }))
+    : [],
+  clinicRcvdCashReceived: Number(bc.clinicRcvdCashReceived) || 0,
+  labRcvdCashReceived: Number(bc.labRcvdCashReceived) || 0,
   clinicCashReceived: Number(bc.clinicCashReceived) || 0,
   labCashReceived: Number(bc.labCashReceived) || 0,
   retailPharmacy: bc.retailPharmacy || {},
@@ -2989,7 +3047,6 @@ const mapCreditDoc = (bc) => ({
     });
   }
 });
-
 router.post("/save-bank-credit", async (req, res) => {
   try {
     const {
@@ -3230,7 +3287,6 @@ router.get("/getallinactivebookings", async (req, res) => {
   }
 });
 
-
 router.post("/save-bank-credit", async (req, res) => {
   try {
     const {
@@ -3247,7 +3303,11 @@ router.post("/save-bank-credit", async (req, res) => {
       cashDenominations,        // employee-side
       rcvdCashDenominations,    // ✅ NEW admin-side
       clinicCashDenominations,  // ✅ NEW clinic cash notes
-      labCashDenominations,     // ✅ NEW lab cash notes
+      labCashDenominations,     // ✅ NEW lab cash notes (employee side)
+      clinicRcvdCashDenominations, // ✅ NEW clinic cash notes (admin received)
+      labRcvdCashDenominations,    // ✅ NEW lab cash notes (admin received)
+      clinicRcvdCashReceived,
+      labRcvdCashReceived,
       clinicCashReceived,
       labCashReceived,
       savedBy,
@@ -3356,6 +3416,14 @@ router.post("/save-bank-credit", async (req, res) => {
     if (Array.isArray(labCashDenominations)) {
       setFields.labCashDenominations = sanitizeDenoms(labCashDenominations);
     }
+    if (Array.isArray(clinicRcvdCashDenominations)) {
+      setFields.clinicRcvdCashDenominations = sanitizeDenoms(clinicRcvdCashDenominations);
+    }
+    if (Array.isArray(labRcvdCashDenominations)) {
+      setFields.labRcvdCashDenominations = sanitizeDenoms(labRcvdCashDenominations);
+    }
+    if (clinicRcvdCashReceived !== undefined) setFields.clinicRcvdCashReceived = safeNum(clinicRcvdCashReceived);
+    if (labRcvdCashReceived !== undefined) setFields.labRcvdCashReceived = safeNum(labRcvdCashReceived);
     if (clinicCashReceived !== undefined) setFields.clinicCashReceived = safeNum(clinicCashReceived);
     if (labCashReceived !== undefined) setFields.labCashReceived = safeNum(labCashReceived);
 
@@ -3379,7 +3447,6 @@ router.post("/save-bank-credit", async (req, res) => {
     });
   }
 });
-
 // ✅ GET ALL INACTIVE BOOKINGS
 // Route: GET /getallinactivebookings
 router.get("/getallinactivebookings", async (req, res) => {

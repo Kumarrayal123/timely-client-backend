@@ -226,6 +226,20 @@ const shiftSchema = new mongoose.Schema(
       endTime: String,
       assignedDate: Date,
       effectiveFrom: Date,
+      assignmentMode: {
+        type: String,
+        enum: ['standard', 'weekly', 'monthly'],
+        default: 'standard'
+      },
+      fromDate: Date,
+      toDate: Date,
+      selectedMonths: [String],
+      weekwiseShifts: [{
+        week: Number,
+        shiftType: String,
+        shiftName: String,
+        timeRange: String
+      }],
       scheduledChange: {
         shiftType: String,
         shiftName: String,

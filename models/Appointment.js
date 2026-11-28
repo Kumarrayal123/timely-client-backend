@@ -248,20 +248,20 @@ const appointmentSchema = new mongoose.Schema(
 
     // Existing schema me sirf ye 2 fields add karo (baaki kuch nahi chhedo)
 
-labItems: [{
-  serviceId: { type: String },
-  name: { type: String },
-  price: { type: Number },
-  discount: { type: Number },
-  discountType: { type: String, default: "₹" },  // 👈 YE LINE ADD KARO
-  paidAmount: { type: Number },
-  dueAmount: { type: Number },
-  transactionId: { type: String },
-  description: { type: String },
-  category: { type: String },
-  paymentMode: { type: String },
-  paymentStatus: { type: String },
-}],
+    labItems: [{
+      serviceId: { type: String },
+      name: { type: String },
+      price: { type: Number },
+      discount: { type: Number },
+      discountType: { type: String, default: "₹" },  // 👈 YE LINE ADD KARO
+      paidAmount: { type: Number },
+      dueAmount: { type: Number },
+      transactionId: { type: String },
+      description: { type: String },
+      category: { type: String },
+      paymentMode: { type: String },
+      paymentStatus: { type: String },
+    }],
 
     medicineItems: [{
       serviceId: String,
@@ -338,6 +338,16 @@ labItems: [{
       }],
       default: []
     },
+
+
+    clinicCashDenominations: [{ denomination: Number, qty: Number, amount: Number, _id: false }], // employee
+    labCashDenominations: [{ denomination: Number, qty: Number, amount: Number, _id: false }], // employee
+    clinicRcvdCashDenominations: [{ denomination: Number, qty: Number, amount: Number, _id: false }], // admin rcvd
+    labRcvdCashDenominations: [{ denomination: Number, qty: Number, amount: Number, _id: false }], // admin rcvd
+    clinicCashReceived: { type: Number, default: 0 },
+    labCashReceived: { type: Number, default: 0 },
+    clinicRcvdCashReceived: { type: Number, default: 0 },
+    labRcvdCashReceived: { type: Number, default: 0 },
 
     // =============================================
     // ✅ CALCULATED FIELDS
