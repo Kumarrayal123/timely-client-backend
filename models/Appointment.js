@@ -21,6 +21,12 @@ const appointmentSchema = new mongoose.Schema(
       doctorSpecialization: { type: String }
     },
 
+
+    // models/AppointmentSlot.js mein schema ke andar
+    prescriptionUrl: { type: String, default: "" },
+    prescriptionRemarks: { type: String, default: "" },
+    prescriptionUploadedAt: { type: Date, default: null },
+
     // =============================================
     // APPOINTMENT DATE
     // =============================================

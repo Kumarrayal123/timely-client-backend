@@ -7,8 +7,8 @@ const mongoose = require("mongoose");
 const bankCreditSchema = new mongoose.Schema(
   {
     // ── Date Range Reference ──
-    fromDate: { type: String, required: true },
-    toDate: { type: String, required: true },
+    fromDate: { type: String,},
+    toDate: { type: String, },
 
     // rowKey: "YYYY-MM-DD" | "YYYY-MM" | "__total__"
     rowKey: { type: String, default: null },
@@ -42,17 +42,28 @@ const bankCreditSchema = new mongoose.Schema(
     ],
 
 
-        rcvdCashDenominations: [
+    rcvdCashDenominations: [
       {
         _id: false,
-        denomination: { type: Number, required: true },
+        denomination: { type: Number,},
         qty: { type: Number, default: 0 },
         amount: { type: Number, default: 0 },
       },
     ],
 
-    clinicCashDenominations: [{ denomination: Number, qty: Number, amount: Number }],
-labCashDenominations:    [{ denomination: Number, qty: Number, amount: Number }],
+    // ── Clinic / Lab cash denominations — EMPLOYEE side ──
+    clinicCashDenominations: [{ _id: false, denomination: Number, qty: Number, amount: Number }],
+    labCashDenominations: [{ _id: false, denomination: Number, qty: Number, amount: Number }],
+
+    // ── ✅ NEW: Clinic / Lab cash denominations — ADMIN RECEIVED side ──
+    clinicRcvdCashDenominations: [{ _id: false, denomination: Number, qty: Number, amount: Number }],
+    labRcvdCashDenominations: [{ _id: false, denomination: Number, qty: Number, amount: Number }],
+
+    // ── ✅ NEW: Clinic / Lab cash totals (employee + admin received) ──
+    clinicCashReceived: { type: Number, default: 0 },
+    labCashReceived: { type: Number, default: 0 },
+    clinicRcvdCashReceived: { type: Number, default: 0 },
+    labRcvdCashReceived: { type: Number, default: 0 },
 
     // ── Grand Total (used for diff computation reference) ──
     grandTotal: { type: Number, default: 0 },

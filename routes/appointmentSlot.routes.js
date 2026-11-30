@@ -9,7 +9,7 @@ const puppeteer = require("puppeteer");
 const axios = require("axios");
 const BankCredit = require("../models/BankCredit");
 const ReferralContact = require("../models/ReferralContact");
-
+const uploadPrescription = require("../middleware/uploadPrescription");
 
 
 // ===== MSG91 Config =====
@@ -3069,8 +3069,6 @@ const mapCreditDoc = (bc) => ({
 });
 
 
-
-
 router.post("/save-bank-credit", async (req, res) => {
   try {
     const {
@@ -3087,7 +3085,11 @@ router.post("/save-bank-credit", async (req, res) => {
       cashDenominations,        // employee-side
       rcvdCashDenominations,    // ✅ NEW admin-side
       clinicCashDenominations,  // ✅ NEW clinic cash notes
-      labCashDenominations,     // ✅ NEW lab cash notes
+      labCashDenominations,     // ✅ NEW lab cash notes (employee side)
+      clinicRcvdCashDenominations, // ✅ NEW clinic cash notes (admin received)
+      labRcvdCashDenominations,    // ✅ NEW lab cash notes (admin received)
+      clinicRcvdCashReceived,
+      labRcvdCashReceived,
       clinicCashReceived,
       labCashReceived,
       savedBy,
@@ -3169,7 +3171,8 @@ router.post("/save-bank-credit", async (req, res) => {
       grandTotal: gt,
       creditedDiff: bDiff,
       diffStatus: bStatus,
-      savedBy: savedBy || "Admin",
+      // ✅ Kisne save kiya: frontend ka naam → warna logged-in user (agar auth middleware ho) → warna "Admin"
+      savedBy: (typeof savedBy === "string" && savedBy.trim()) || req.user?.name || req.user?.employeeName || "Admin",
       savedAt: new Date(),
       notes: notes || "",
       retailPharmacy: retailPharmacyData,
@@ -3196,6 +3199,14 @@ router.post("/save-bank-credit", async (req, res) => {
     if (Array.isArray(labCashDenominations)) {
       setFields.labCashDenominations = sanitizeDenoms(labCashDenominations);
     }
+    if (Array.isArray(clinicRcvdCashDenominations)) {
+      setFields.clinicRcvdCashDenominations = sanitizeDenoms(clinicRcvdCashDenominations);
+    }
+    if (Array.isArray(labRcvdCashDenominations)) {
+      setFields.labRcvdCashDenominations = sanitizeDenoms(labRcvdCashDenominations);
+    }
+    if (clinicRcvdCashReceived !== undefined) setFields.clinicRcvdCashReceived = safeNum(clinicRcvdCashReceived);
+    if (labRcvdCashReceived !== undefined) setFields.labRcvdCashReceived = safeNum(labRcvdCashReceived);
     if (clinicCashReceived !== undefined) setFields.clinicCashReceived = safeNum(clinicCashReceived);
     if (labCashReceived !== undefined) setFields.labCashReceived = safeNum(labCashReceived);
 
@@ -3916,22 +3927,9 @@ router.put("/:id", async (req, res) => {
     return res.status(500).json({ success: false, message: error.message });
   }
 });
-// 8. DELETE SINGLE SLOT
-router.delete("/:id", async (req, res) => {
-  try {
-    const { id } = req.params;
-    const deletedSlot = await Appointment.findByIdAndDelete(id);
 
-    if (!deletedSlot) {
-      return res.status(404).json({ success: false, message: "Slot not found" });
-    }
 
-    return res.status(200).json({ success: true, message: "Slot deleted successfully!" });
-  } catch (error) {
-    console.error("Error deleting slot:", error);
-    return res.status(500).json({ success: false, message: error.message });
-  }
-});
+
 // 9. CLEAR ALL SLOTS
 router.delete("/clear/all", async (req, res) => {
   try {
@@ -3944,6 +3942,45 @@ router.delete("/clear/all", async (req, res) => {
 });
 
 
+router.delete("/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    console.log("DELETE SLOT ID:", id);
+
+    if (!/^[0-9a-fA-F]{24}$/.test(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid Slot ID"
+      });
+    }
+
+    const deletedSlot = await AppointmentSlot.findByIdAndDelete(id);
+
+    if (!deletedSlot) {
+      return res.status(404).json({
+        success: false,
+        message: "Slot not found"
+      });
+    }
+
+    console.log("Slot deleted successfully:", deletedSlot._id);
+
+    return res.status(200).json({
+      success: true,
+      message: "Slot deleted successfully!",
+      deletedSlot
+    });
+
+  } catch (error) {
+    console.error("DELETE SLOT ERROR:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+});
 
 // ================================================================
 // 2. UPDATE PARTNER PAYMENT STATUS (WITH TIMESTAMP)
@@ -8374,7 +8411,30 @@ router.post("/send-invoice", async (req, res) => {
   }
 });
 
+router.post(
+  "/upload-prescription/:id",
+  uploadPrescription.single("prescription"),
+  async (req, res) => {
+    try {
+      // ✅ AppointmentSlot ki jagah Appointment
+      const booking = await Appointment.findById(req.params.id);
 
+      if (!booking) return res.status(404).json({ success: false, message: "Booking not found" });
+      if (!req.file) return res.status(400).json({ success: false, message: "No file uploaded" });
+
+      const fileUrl = `/uploads/prescriptions/${req.file.filename}`;
+      booking.prescriptionUrl = fileUrl;
+      booking.prescriptionRemarks = req.body.prescriptionRemarks || "";
+      booking.prescriptionUploadedAt = new Date();
+      await booking.save();
+
+      res.json({ success: true, data: booking, url: fileUrl });
+    } catch (err) {
+      console.error("Upload prescription error:", err);
+      res.status(500).json({ success: false, message: err.message });
+    }
+  }
+);
 
 
 module.exports = router;

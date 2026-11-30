@@ -9506,9 +9506,17 @@ const calculateWeekOffData = (
   // ✅ RULE: 5 days working = 1 week off earned
   // ✅ Cap at weekOffPerMonth (assigned week offs)
   // ============================================================================
-  let earnedWeekOffs = Math.floor(totalWorkingDays / 5);
-  const effectiveCap = weekOffPerMonth || 4;
-  earnedWeekOffs = Math.min(earnedWeekOffs, effectiveCap);
+ // ✅ FIX: Week-off cap ab month ki actual week-off dates ke hisaab se
+const weekOffCap = totalWeekOffDaysInMonth > 0
+  ? totalWeekOffDaysInMonth
+  : (weekOffPerMonth || 4);
+
+// ✅ FIX: Week-off divisor month ki Sunday count ke hisaab se
+//    - 4 Sunday wale month: floor(totalWorkingDays / 5) capped at 4
+//    - 5 Sunday wale month: floor(totalWorkingDays / 4) capped at 5
+const weekOffDivisor = weekOffCap === 5 ? 4 : 5;
+let earnedWeekOffs = Math.floor(totalWorkingDays / weekOffDivisor);
+earnedWeekOffs = Math.min(earnedWeekOffs, weekOffCap);
 
   // ============================================================================
   // Step 5: Counts with UWO capped at EWO
@@ -11161,9 +11169,6 @@ exports.getEditedAttendanceRecords = async (req, res) => {
   }
 };
 
-// ============================================================================
-// 🚀 BULK PAYROLL DATA API
-// ============================================================================
 exports.getBulkPayrollData = async (req, res) => {
   try {
     const t0 = Date.now();
@@ -11519,8 +11524,22 @@ exports.getBulkPayrollData = async (req, res) => {
         else rawUsedWeekOffs++;
       });
 
-      const weekOffCap = emp.weekOffPerMonth || 4;
-      const earnedWeekOffs = Math.min(Math.floor(totalWorkingDays / 5), weekOffCap);
+      // ✅ FIX: Week-off cap ab month ki actual week-off dates ke hisaab se
+      //    - 4 Sunday wale month: cap = 4
+      //    - 5 Sunday wale month: cap = 5
+      const weekOffDatesInMonth = Array.from(weekOffSet).filter((dk) => dk.startsWith(monthPrefix)).length;
+      const weekOffCap = weekOffDatesInMonth > 0
+        ? weekOffDatesInMonth
+        : (emp.weekOffPerMonth || 4);
+
+      // ✅ FIX: earned week-off formula
+      //    - 4 Sunday wale month: floor(totalWorkingDays / 5)
+      //    - 5 Sunday wale month: floor(totalWorkingDays / 4)
+      //    (5 Sunday wale month me 4 din kaam par 1 week-off milta hai)
+      const earnedWeekOffs = Math.min(
+        Math.floor(totalWorkingDays / (weekOffCap === 5 ? 4 : 5)),
+        weekOffCap
+      );
       const usedWeekOffs = Math.min(rawUsedWeekOffs, earnedWeekOffs);
       const unearnedAbsentDays = Math.max(0, rawUsedWeekOffs - earnedWeekOffs);
 
@@ -13173,7 +13192,6 @@ exports.deleteAttendanceBackup = async (req, res) => {
 
 
 
-
 exports.getSingleEmployeePayrollData = async (req, res) => {
   try {
     const { month, employeeId, employeeObjectId } = req.query;
@@ -13499,8 +13517,22 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
       }
     }
 
-    let earnedWeekOffs = Math.floor(totalWorkingDays / 5);
-    earnedWeekOffs = Math.min(earnedWeekOffs, weekOffPerMonth);
+    // ✅ FIX: Week-off cap ab month ki actual week-off dates ke hisaab se
+    //    - 4 Sunday wale month: cap = 4
+    //    - 5 Sunday wale month: cap = 5
+    const weekOffDatesInMonth = allWeekOffDates.length;
+    const weekOffCap = weekOffDatesInMonth > 0
+      ? weekOffDatesInMonth
+      : (weekOffPerMonth || 4);
+
+    // ✅ FIX: earned week-off formula
+    //    - 4 Sunday wale month: floor(totalWorkingDays / 5)
+    //    - 5 Sunday wale month: floor(totalWorkingDays / 4)
+    //    (5 Sunday wale month me 4 din kaam par 1 week-off milta hai)
+    const weekOffDivisor = weekOffCap === 5 ? 4 : 5;
+    let earnedWeekOffs = Math.floor(totalWorkingDays / weekOffDivisor);
+    earnedWeekOffs = Math.min(earnedWeekOffs, weekOffCap);
+
     const rawUsedWeekOffs = usedWeekOffDates.length;
     const usedWeekOffs = Math.min(rawUsedWeekOffs, earnedWeekOffs);
     const unearnedAbsentDays = Math.max(0, rawUsedWeekOffs - earnedWeekOffs);
@@ -13680,7 +13712,8 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
       weekOffs: usedWeekOffs,
       earnedWeekOffs,
       defaultWeekOffs: weekOffPerMonth,
-      targetWeekOffCount: weekOffPerMonth,
+      targetWeekOffCount: weekOffCap,      // ✅ FIX: month ki actual week-off count
+      maxAllowedWeekOffs: weekOffCap,      // ✅ FIX: bulk jaisa consistent field
       totalWeekOffDays: allWeekOffDates.length,
       weekOffDates,
       weekOffDay: employee.weekOffDay || "Sunday",
@@ -13751,14 +13784,14 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
       otherDeductions: employee.otherDeductions || 0,
     };
 
-    // ---------- 7. Stats ----------  ✅ FIX: totalOTPay ADD
+    // ---------- 7. Stats ----------
     const stats = {
       totalRecords: 1,
       totalNetPay: recordData.finalPay,
       payslipsAvailable: recordData.canDownload ? 1 : 0,
       avgSalary: recordData.finalPay,
       totalHolidayPay: recordData.holidayPay,
-      totalOTPay: recordData.approvedOTAmount,   // ✅ YE NAYI LINE
+      totalOTPay: recordData.approvedOTAmount,
     };
 
     return res.json({
