@@ -268,6 +268,7 @@ const appointmentSchema = new mongoose.Schema(
       name: String,
       price: { type: Number, default: 0 },
       discount: { type: Number, default: 0 },
+      discountType: { type: String, default: "₹" },   // ✅ NAYA: "₹" | "%"
       paidAmount: { type: Number, default: 0 },
       dueAmount: { type: Number, default: 0 },
       transactionId: String,

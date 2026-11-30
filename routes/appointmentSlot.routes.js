@@ -645,6 +645,22 @@ router.put("/updatecharges/:id", async (req, res) => {
 //    (koi param nahi)         -> OLD behaviour: saari bookings + stats  (dusre pages ke liye safe)
 // =====================================================================
 
+// =====================================================================
+//  GET /appointment-slots/getallbookings
+//  ✅ Server-side PAGINATION (fast)  +  calculations bilkul pehle jaise
+//
+//  👉 Apni routes file me purana  router.get("/getallbookings", ...)  poora hata ke
+//     YE POORA BLOCK paste karo (helpers + route dono).  `Appointment` model us file me
+//     pehle se import hona chahiye (purane route me bhi wahi use ho raha tha).
+//
+//  Modes (query params se):
+//    ?options=true            -> dropdown options (Doctors / Referred By / Booked By) - light
+//    ?summary=true + filters  -> cards ke stats + category revenue (poore filtered set pe)
+//    ?page=1&limit=10 + filters (+ narrow=1)  -> sirf ek PAGE ki bookings + pagination
+//    ?unpaged=true + filters  -> saari bookings (CSV export / calculation popup / doctor login)
+//    (koi param nahi)         -> OLD behaviour: saari bookings + stats  (dusre pages ke liye safe)
+// =====================================================================
+
 // ---------- fields jo stats / filters ko chahiye (baaki heavy fields nahi uthate) ----------
 const GB_PROJECTION =
   "isActive paymentStatus paymentType amountPaid categoryPayment services serviceItems " +
@@ -663,10 +679,16 @@ const gbSvcNet = (s) => {
 };
 
 // item me kitna paisa mila: Paid => poora price, Partial => paidAmount (price se cap)
-const gbItemPaid = (item) => {
+const gbItemNet = (item) => {
   const price = Number(item?.price) || 0;
-  if ((item?.paymentStatus || "").toLowerCase() === "paid") return price;
-  return Math.min(Number(item?.paidAmount) || 0, price);
+  const d = Number(item?.discount) || 0;
+  const disc = item?.discountType === "%" ? (price * d) / 100 : d;
+  return Math.max(0, price - disc);
+};
+const gbItemPaid = (item) => {
+  const net = gbItemNet(item);
+  if ((item?.paymentStatus || "").toLowerCase() === "paid") return net;
+  return Math.min(Number(item?.paidAmount) || 0, net);
 };
 
 const gbClassifyService = (svc) => {
@@ -1148,6 +1170,7 @@ const gbToClientShape = (b, d) => {
         name: item.name || defName,
         price: Number(item.price) || 0,
         discount: Number(item.discount) || 0,
+        discountType: item.discountType === "%" ? "%" : "₹",
         paidAmount: Number(item.paidAmount) || 0,
         dueAmount: Number(item.dueAmount) || 0,
         category: cat,
@@ -1236,7 +1259,7 @@ const gbAccumulateCategoryRevenue = (result, booking) => {
 
     if (items.length > 0) {
       items.forEach((item) => {
-        const netAmt = Math.max(0, (Number(item.price) || 0) - (Number(item.discount) || 0));
+        const netAmt = gbItemNet(item);
         if (netAmt <= 0) return;
         const paidAmt = Number(item.paidAmount) || 0;
         const itemDue = Number(item.dueAmount) || 0;
@@ -1332,22 +1355,27 @@ const gbSummarize = (docs) => {
       else clinic += price;
     });
 
-    if (hasLabItems) lab = labItemsArr.reduce((sum, item) => sum + (Number(item.price) || 0), 0);
+    if (hasLabItems) lab = labItemsArr.reduce((sum, item) => sum + gbItemNet(item), 0);
     else lab = Math.max(lab, Number(b.labTotal) || 0);
 
-    if (hasMedItems) pharmacy = medItemsArr.reduce((sum, item) => sum + (Number(item.price) || 0), 0);
+    if (hasMedItems) pharmacy = medItemsArr.reduce((sum, item) => sum + gbItemNet(item), 0);
     else pharmacy = Math.max(pharmacy, Number(b.medicineTotal) || 0);
 
     (Array.isArray(b.reviews) ? b.reviews : []).forEach((r) => { clinic += Number(r.price) || 0; });
 
     const cp = b.categoryPayment || {};
-    const clinicPaid = Number(cp.clinic?.paidAmount) || 0;
-    const labPaid = hasLabItems
+    const bookingMarkedPaid = (b.paymentStatus || "").toString().toLowerCase() === "paid";
+    let clinicPaid = Number(cp.clinic?.paidAmount) || 0;
+    if (bookingMarkedPaid && clinicPaid <= 0 && clinic > 0) clinicPaid = clinic;
+    let labPaid = hasLabItems
       ? labItemsArr.reduce((sum, item) => sum + gbItemPaid(item), 0)
       : (Number(cp.lab?.paidAmount) || 0);
-    const pharmacyPaid = hasMedItems
+    let pharmacyPaid = hasMedItems
       ? medItemsArr.reduce((sum, item) => sum + gbItemPaid(item), 0)
       : (Number(cp.pharmacy?.paidAmount) || 0);
+    // items nahi hain (sirf manual total) + booking Paid => UI jaisa full paid maano
+    if (bookingMarkedPaid && !hasLabItems && labPaid <= 0 && lab > 0) labPaid = lab;
+    if (bookingMarkedPaid && !hasMedItems && pharmacyPaid <= 0 && pharmacy > 0) pharmacyPaid = pharmacy;
 
     const clinicDue = Math.max(0, clinic - clinicPaid);
     const labDue = Math.max(0, lab - labPaid);
@@ -1575,7 +1603,6 @@ router.get("/getallbookings", async (req, res) => {
     });
   }
 });
-
 // ═══════════════════════════════════════════════════════
 // HELPERS (backend-side)
 // ═══════════════════════════════════════════════════════
@@ -2474,16 +2501,6 @@ router.get("/op-dashboard-stats", async (req, res) => {
 // File: routes/appointmentSlots.js (or wherever your routes are)
 // Add this new route ALONGSIDE your existing /getallbookings route
 // ═══════════════════════════════════════════════════════════════════════
-// ═══════════════════════════════════════════════════════════════════════
-// NEW: Optimized Revenue Analytics API
-// File: routes/appointmentSlots.js (or wherever your routes are)
-// Add this new route ALONGSIDE your existing /getallbookings route
-// ═══════════════════════════════════════════════════════════════════════
-// ═══════════════════════════════════════════════════════════════════════
-// NEW: Optimized Revenue Analytics API
-// File: routes/appointmentSlots.js (or wherever your routes are)
-// Add this new route ALONGSIDE your existing /getallbookings route
-// ═══════════════════════════════════════════════════════════════════════
 router.get("/revenue-analytics", async (req, res) => {
   try {
     // ═══════════════════════════════════════════════════════════
@@ -2592,7 +2609,10 @@ router.get("/revenue-analytics", async (req, res) => {
     };
 
     // lab / pharmacy item ka net price (item discount ke baad)
-    const itemNet = (i) => Math.max(0, (Number(i?.price) || 0) - (Number(i?.discount) || 0));
+    const itemNet = (i) => {
+      const p = Number(i?.price) || 0, d = Number(i?.discount) || 0;
+      return Math.max(0, p - (i?.discountType === "%" ? (p * d) / 100 : d));
+    };
 
     // item me kitna paisa mila: Paid => poora net, Partial => paidAmount (net se cap)
     const itemPaid = (i) => {
@@ -3047,6 +3067,10 @@ const mapCreditDoc = (bc) => ({
     });
   }
 });
+
+
+
+
 router.post("/save-bank-credit", async (req, res) => {
   try {
     const {
@@ -5487,7 +5511,6 @@ router.put("/updatelabtotal/:id", async (req, res) => {
 // ✅ OFFER APPLIED SUPPORT
 // ✅ "Pending" replaced with "Due" everywhere
 // ============================================================
-
 router.post("/book", async (req, res) => {
   try {
     const {
@@ -5701,10 +5724,13 @@ router.post("/book", async (req, res) => {
 
     // ===== ✅ COMPUTE FINANCIALS — TRUST FRONTEND FIRST =====
     const finalServices = serviceItems || services || [];
-    const servicesTotal = finalServices.reduce(
-      (sum, s) => sum + (Number(s.price) || 0),
-      0
-    );
+    // ✅ per-service discount (₹ ya %) minus karke net total
+    const servicesTotal = finalServices.reduce((sum, s) => {
+      const p = Number(s.price) || 0;
+      const d = Number(s.discount) || 0;
+      const disc = s.discountType === "%" ? (p * d) / 100 : d;
+      return sum + Math.max(0, p - disc);
+    }, 0);
 
     // ===== ✅ LAB / PHARMACY ITEMS NORMALIZE =====
     const normalizeCatItems = (arr, category) =>
@@ -6234,7 +6260,6 @@ router.post("/book", async (req, res) => {
     });
   }
 });
-
 
 
 router.delete("/delete-booking/:id", async (req, res) => {
@@ -7007,6 +7032,15 @@ router.post("/book-online", onlineUploadFields, async (req, res) => {
   }
 });
 
+
+
+
+// ✅ item net amount — discount ₹ ya % (clinic / lab / pharmacy sab ke liye)
+const itemNetAmount = (price, discount, discountType) => {
+  const p = Number(price) || 0, d = Number(discount) || 0;
+  const disc = discountType === "%" ? (p * d) / 100 : d;
+  return Math.max(0, p - disc);
+};
 router.put("/updateop/:bookingId", async (req, res) => {
   try {
     const { bookingId } = req.params;
@@ -7139,8 +7173,9 @@ router.put("/updateop/:bookingId", async (req, res) => {
       ? reqMedicineItems.map((item) => {
         const price = Number(item.price) || 0;
         const discount = Number(item.discount) || 0;
+        const discountType = item.discountType === "%" ? "%" : "₹";
         const paidAmount = Number(item.paidAmount) || 0;
-        const netAmount = Math.max(0, price - discount);
+        const netAmount = itemNetAmount(price, discount, discountType);
         const dueAmount = Math.max(0, netAmount - paidAmount); // ✅ Calculate Due
 
         return {
@@ -7148,6 +7183,7 @@ router.put("/updateop/:bookingId", async (req, res) => {
           name: item.name || "Medicine",
           price: price,
           discount: discount,
+          discountType: discountType,
           paidAmount: paidAmount,
           dueAmount: dueAmount, // ✅ Save Due
           transactionId: item.transactionId || "",
@@ -7169,7 +7205,7 @@ router.put("/updateop/:bookingId", async (req, res) => {
       const discountAmt = dType === "%" ? (price * discountVal) / 100 : discountVal;
       return sum + Math.max(0, price - discountAmt);
     }, 0);
-    const computedMedFromItems = normalizedMedicineItems.reduce((sum, x) => sum + Math.max(0, (x.price || 0) - (x.discount || 0)), 0);
+    const computedMedFromItems = normalizedMedicineItems.reduce((sum, x) => sum + itemNetAmount(x.price, x.discount, x.discountType), 0);
 
     const medicineTotal = normalizedMedicineItems.length > 0
       ? computedMedFromItems
@@ -7273,6 +7309,162 @@ router.put("/updateop/:bookingId", async (req, res) => {
   } catch (error) {
     console.error("❌ Error updating appointment:", error);
     return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+router.put("/updatecharges/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { medicineTotal, labTotal, labItems, medicineItems } = req.body;
+
+    if (medicineTotal === undefined && labTotal === undefined && labItems === undefined && medicineItems === undefined) {
+      return res.status(400).json({ success: false, message: "At least one of medicineTotal, labTotal, labItems, or medicineItems is required" });
+    }
+
+    const booking = await Appointment.findById(id);
+    if (!booking) return res.status(404).json({ success: false, message: "Booking not found" });
+
+    // NORMALIZE LAB ITEMS
+       // NORMALIZE LAB ITEMS
+    let normalizedLabItems = null;
+    let computedLabFromItems = 0;
+    let labPaidSum = 0;
+    if (Array.isArray(labItems)) {
+      normalizedLabItems = labItems.map((item) => {
+        const price = Number(item.price) || 0;
+        const discount = Number(item.discount) || 0;
+        const discountType = item.discountType === "%" ? "%" : "₹";
+        const paidAmount = Number(item.paidAmount) || 0;
+        const netAmount = itemNetAmount(price, discount, discountType);
+        const dueAmount = Math.max(0, netAmount - paidAmount); // ✅ Calculate Due
+
+        return {
+          serviceId: item.serviceId || item._id || "",
+          name: item.name || "Lab Test",
+          price: price,
+          discount: discount,
+          discountType: discountType,
+          paidAmount: paidAmount,
+          dueAmount: dueAmount, // ✅ Save Due
+          transactionId: item.transactionId || "",
+          description: item.description || "",
+          category: "lab",
+          paymentMode: item.paymentMode || "",
+          paymentStatus: item.paymentStatus || "Due",
+        };
+      });
+      computedLabFromItems = normalizedLabItems.reduce((sum, x) => sum + itemNetAmount(x.price, x.discount, x.discountType), 0);
+      labPaidSum = normalizedLabItems.reduce((sum, x) => sum + (Number(x.paidAmount) || 0), 0);
+    }
+
+    // NORMALIZE MEDICINE ITEMS
+    let normalizedMedicineItems = null;
+    let computedMedFromItems = 0;
+    let pharmacyPaidSum = 0;
+    if (Array.isArray(medicineItems)) {
+      normalizedMedicineItems = medicineItems.map((item) => {
+        const price = Number(item.price) || 0;
+        const discount = Number(item.discount) || 0;
+        const discountType = item.discountType === "%" ? "%" : "₹";
+        const paidAmount = Number(item.paidAmount) || 0;
+        const netAmount = itemNetAmount(price, discount, discountType);
+        const dueAmount = Math.max(0, netAmount - paidAmount); // ✅ Calculate Due
+
+        return {
+          serviceId: item.serviceId || item._id || "",
+          name: item.name || "Medicine",
+          price: price,
+          discount: discount,
+          discountType: discountType,
+          paidAmount: paidAmount,
+          dueAmount: dueAmount, // ✅ Save Due
+          transactionId: item.transactionId || "",
+          description: item.description || "",
+          category: "pharmacy",
+          paymentMode: item.paymentMode || "",
+          paymentStatus: item.paymentStatus || "Due",
+        };
+      });
+      computedMedFromItems = normalizedMedicineItems.reduce((sum, x) => sum + itemNetAmount(x.price, x.discount, x.discountType), 0);
+      pharmacyPaidSum = normalizedMedicineItems.reduce((sum, x) => sum + (Number(x.paidAmount) || 0), 0);
+    }
+    // FINAL TOTALS
+    const finalMedicineTotal = normalizedMedicineItems !== null ? computedMedFromItems : (medicineTotal !== undefined ? Number(medicineTotal) || 0 : Number(booking.medicineTotal) || 0);
+    const finalLabTotal = normalizedLabItems !== null ? computedLabFromItems : (labTotal !== undefined ? Number(labTotal) || 0 : Number(booking.labTotal) || 0);
+
+    // CALCULATE FINANCIALS
+    const servicesTotal = Array.isArray(booking.services)
+      ? booking.services.reduce((sum, s) => sum + itemNetAmount(s.price, s.discount, s.discountType), 0)
+      : 0;
+
+    const subtotal = servicesTotal + finalLabTotal + finalMedicineTotal;
+    const commissionPercent = parseFloat(booking.referralCommission) || 0;
+    const commissionAmount = (subtotal * commissionPercent) / 100;
+    const discountAmount = Number(booking.discount) || 0;
+    const finalPayable = Math.max(0, subtotal - commissionAmount - discountAmount);
+
+    // PAID AMOUNTS
+    let clinicPaidSum = 0;
+    if (Array.isArray(booking.services)) {
+      clinicPaidSum = booking.services.reduce((sum, s) => sum + (Number(s.paidAmount) || (s.paymentStatus === "Paid" ? itemNetAmount(s.price, s.discount, s.discountType) : 0)), 0);
+    }
+
+    const finalLabPaid = normalizedLabItems !== null ? labPaidSum : (Number(booking.categoryPayment?.lab?.paidAmount) || 0);
+    const finalPharmacyPaid = normalizedMedicineItems !== null ? pharmacyPaidSum : (Number(booking.categoryPayment?.pharmacy?.paidAmount) || 0);
+
+    const computedCategoryPayment = {
+      clinic: { paidAmount: clinicPaidSum },
+      lab: { paidAmount: finalLabPaid },
+      pharmacy: { paidAmount: finalPharmacyPaid },
+    };
+
+    const totalPaidAll = clinicPaidSum + finalLabPaid + finalPharmacyPaid;
+    let finalAmountPaid = Math.min(totalPaidAll, finalPayable);
+    let finalBalanceAmount = Math.max(0, finalPayable - finalAmountPaid);
+    let finalPaymentStatus = "Due";
+
+    if (finalAmountPaid > 0 && finalBalanceAmount <= 0.5) {
+      finalPaymentStatus = "Paid";
+      finalAmountPaid = finalPayable;
+      finalBalanceAmount = 0;
+    } else if (finalAmountPaid > 0) {
+      finalPaymentStatus = "Partial";
+    }
+
+    const setData = {
+      medicineTotal: finalMedicineTotal,
+      labTotal: finalLabTotal,
+      servicesTotal,
+      subtotal,
+      commissionAmount,
+      discount: discountAmount,
+      finalPayable,
+      finalPayableAmount: finalPayable,
+      grandTotal: finalPayable,
+      totalAmount: finalPayable,
+      totalFee: finalPayable,
+      amountPaid: finalAmountPaid,
+      balanceAmount: finalBalanceAmount,
+      partialAmount: finalAmountPaid,
+      paymentStatus: finalPaymentStatus,
+      categoryPayment: computedCategoryPayment,
+    };
+
+    if (normalizedLabItems !== null) setData.labItems = normalizedLabItems;
+    if (normalizedMedicineItems !== null) setData.medicineItems = normalizedMedicineItems;
+
+    await Appointment.updateOne({ _id: id }, { $set: setData });
+
+    const updated = await Appointment.findById(id);
+
+    return res.status(200).json({
+      success: true,
+      message: `Charges updated. New total: ₹${updated.grandTotal}`,
+      data: updated,
+    });
+  } catch (error) {
+    console.error("❌ Error updating charges:", error);
+    return res.status(500).json({ success: false, message: error.message || "Failed to update charges" });
   }
 });
 
