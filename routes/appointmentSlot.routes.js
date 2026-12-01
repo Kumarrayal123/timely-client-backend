@@ -2501,6 +2501,13 @@ router.get("/op-dashboard-stats", async (req, res) => {
 // File: routes/appointmentSlots.js (or wherever your routes are)
 // Add this new route ALONGSIDE your existing /getallbookings route
 // ═══════════════════════════════════════════════════════════════════════
+
+
+// ═══════════════════════════════════════════════════════════════════════
+// NEW: Optimized Revenue Analytics API
+// File: routes/appointmentSlots.js (or wherever your routes are)
+// Add this new route ALONGSIDE your existing /getallbookings route
+// ═══════════════════════════════════════════════════════════════════════
 router.get("/revenue-analytics", async (req, res) => {
   try {
     // ═══════════════════════════════════════════════════════════
@@ -2917,6 +2924,8 @@ const mapCreditDoc = (bc) => ({
   retailPharmacy: bc.retailPharmacy || {},
   savedBy: bc.savedBy || "Admin",
   savedAt: bc.savedAt || null,
+  reconciledBy: bc.reconciledBy || "",
+  reconciledAt: bc.reconciledAt || null,
 });
     if (rows.length > 0) {
       try {
@@ -3067,8 +3076,6 @@ const mapCreditDoc = (bc) => ({
     });
   }
 });
-
-
 router.post("/save-bank-credit", async (req, res) => {
   try {
     const {
@@ -3093,6 +3100,7 @@ router.post("/save-bank-credit", async (req, res) => {
       clinicCashReceived,
       labCashReceived,
       savedBy,
+      reconciledBy, // ✅ NEW: reconcile karne wale ka naam
       notes,
       retailPharmacy,
     } = req.body;
@@ -3171,12 +3179,25 @@ router.post("/save-bank-credit", async (req, res) => {
       grandTotal: gt,
       creditedDiff: bDiff,
       diffStatus: bStatus,
-      // ✅ Kisne save kiya: frontend ka naam → warna logged-in user (agar auth middleware ho) → warna "Admin"
-      savedBy: (typeof savedBy === "string" && savedBy.trim()) || req.user?.name || req.user?.employeeName || "Admin",
-      savedAt: new Date(),
       notes: notes || "",
       retailPharmacy: retailPharmacyData,
     };
+
+    // ✅ Kisne save kiya (savedBy) — sirf tab update hoga jab bheja gaya ho; reconcile-only save me purana savedBy safe rahe
+    const savedByName = typeof savedBy === "string" ? savedBy.trim() : "";
+    const reconciledByName = typeof reconciledBy === "string" ? reconciledBy.trim() : "";
+    if (savedByName) {
+      setFields.savedBy = savedByName;
+      setFields.savedAt = new Date();
+    } else if (!reconciledByName) {
+      setFields.savedBy = req.user?.name || req.user?.employeeName || "Admin";
+      setFields.savedAt = new Date();
+    }
+    // ✅ Reconciled By (+ time)
+    if (reconciledByName) {
+      setFields.reconciledBy = reconciledByName;
+      setFields.reconciledAt = new Date();
+    }
 
     // ✅ Cash reconciliation fields: sirf tab set honge jab request me aaye (warna purana saved data safe rahe)
     if (cashReceived !== undefined) setFields.cashReceived = cr;
@@ -3230,7 +3251,6 @@ router.post("/save-bank-credit", async (req, res) => {
     });
   }
 });
-
 // ✅ GET ALL INACTIVE BOOKINGS
 // Route: GET /getallinactivebookings
 router.get("/getallinactivebookings", async (req, res) => {

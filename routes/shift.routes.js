@@ -156,6 +156,10 @@
 const express = require('express');
 const router = express.Router();
 const shiftController = require('../controller/shift.controller');
+const workTypeController = require('../controller/workTypeController');
+
+// Unified Workspace Data (fast cached payload for WeekOff / Shift / Roster)
+router.get('/workspace-data', workTypeController.getUnifiedWorkspaceData);
 
 // Master Shifts
 router.post('/create', shiftController.createMasterShift);

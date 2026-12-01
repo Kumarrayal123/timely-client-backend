@@ -30,6 +30,7 @@ const cacheSet = (key, value, ttl = CACHE_TTL) => {
 
 // ✅ Call this AFTER any create/update/delete in this file
 const clearWorkspaceCache = () => workspaceCache.clear();
+exports.clearWorkspaceCache = clearWorkspaceCache;
 
 // ==========================================
 // 1. CREATE WORK TYPE
@@ -735,7 +736,7 @@ exports.getUnifiedWorkspaceData = async (req, res) => {
       newShiftAssignments,
       legacyShiftAssignments,
       masterShifts,
-      totalEmployees,
+      allEmployeesList,
       totalActiveShifts,
       onShiftToday,
     ] = await Promise.all([
@@ -768,8 +769,10 @@ exports.getUnifiedWorkspaceData = async (req, res) => {
         .select("-__v")
         .lean(),
 
-      // 6. KPI: total active employees
-      Employee.countDocuments({ status: { $ne: "inactive" } }),
+      // 6. All employees (used for both KPI and WeekOff/Roster employee lists)
+      Employee.find({})
+        .select("employeeId _id name employeeName department designation role status weekOffDay profilePicture")
+        .lean(),
 
       // 7. KPI: active master shifts
       Shift.countDocuments({ isMasterShift: true }),
@@ -781,6 +784,8 @@ exports.getUnifiedWorkspaceData = async (req, res) => {
         "employeeAssignment.effectiveFrom": { $lt: tomorrow },
       }),
     ]);
+
+    const totalEmployees = allEmployeesList.filter((e) => e.status !== "inactive").length;
 
     // ── Apply scheduled changes (sirf pending) ──
     try {
@@ -838,22 +843,7 @@ exports.getUnifiedWorkspaceData = async (req, res) => {
       });
     });
 
-    // ── Single employee fetch ──
-    const empOr = [];
-    if (empIdSet.size > 0) empOr.push({ employeeId: { $in: [...empIdSet] } });
-    if (workAssignObjectIds.size > 0) {
-      empOr.push({
-        _id: {
-          $in: [...workAssignObjectIds].map((id) => new mongoose.Types.ObjectId(id)),
-        },
-      });
-    }
-
-    const employees = empOr.length
-      ? await Employee.find({ $or: empOr })
-          .select("employeeId _id name department designation status")
-          .lean()
-      : [];
+    const employees = allEmployeesList;
 
     const empByEmpId = new Map();
     const empByObjectId = new Map();
@@ -1036,6 +1026,10 @@ exports.getUnifiedWorkspaceData = async (req, res) => {
         },
         masterShifts: {
           data: masterShifts,
+        },
+        employees: {
+          count: allEmployeesList.length,
+          data: allEmployeesList,
         },
       },
       meta: {

@@ -892,6 +892,7 @@ const WeekOff = require("../models/WeekOff");
 const Attendance = require("../models/Attendance");
 const Leave = require("../models/Leave");
 const { sendPushToUser } = require("./notification.controller");
+const { clearWorkspaceCache } = require("./workTypeController");
 
 console.log("✅ Shift Controller Loaded");
 
@@ -1341,6 +1342,7 @@ exports.createMasterShift = async (req, res) => {
     });
 
     await newShift.save();
+    clearWorkspaceCache();
     
     console.log("✅ MASTER SHIFT CREATED:", newShift);
     
@@ -1501,6 +1503,8 @@ exports.updateMasterShift = async (req, res) => {
         });
       }
     }
+
+    clearWorkspaceCache();
 
     res.status(200).json({
       success: true,
@@ -1749,6 +1753,7 @@ exports.assignShiftToEmployee = async (req, res) => {
       { employeeId: { $regex: new RegExp(`^${cleanEmpId}$`, "i") } },
       { shiftType: cleanShiftType }
     );
+    clearWorkspaceCache();
 
     await Notification.create({
       userId: cleanEmpId,
@@ -1851,6 +1856,8 @@ exports.updateAssignment = async (req, res) => {
       });
     }
     
+    clearWorkspaceCache();
+
     res.status(200).json({ 
       success: true,
       message: scheduleForFuture
@@ -2003,6 +2010,8 @@ exports.deleteMasterShift = async (req, res) => {
       });
     }
 
+    clearWorkspaceCache();
+
     res.status(200).json({
       success: true,
       message: "Master shift deleted successfully"
@@ -2031,6 +2040,8 @@ exports.deleteAssignment = async (req, res) => {
         message: "Assignment not found"
       });
     }
+
+    clearWorkspaceCache();
 
     res.status(200).json({
       success: true,
@@ -2265,6 +2276,7 @@ exports.createDefaultShifts = async (req, res) => {
         });
         
         await newShift.save();
+    clearWorkspaceCache();
         createdCount++;
       }
     }
@@ -2409,15 +2421,23 @@ exports.saveWeekOff = async (req, res) => {
       });
     }
 
-    // ✅ PAST MONTH GUARD
+       // ✅ PAST MONTH GUARD (New)
     const now = new Date();
     const currentMonthStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    const prevMonthDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+    const prevMonthStr = `${prevMonthDate.getFullYear()}-${String(prevMonthDate.getMonth() + 1).padStart(2, '0')}`;
+
     if (Array.isArray(selectedMonths) && selectedMonths.length > 0) {
-      const hasPast = selectedMonths.some(m => m < currentMonthStr);
-      if (hasPast) {
+      const hasInvalidPast = selectedMonths.some(m => {
+        if (m >= currentMonthStr) return false; 
+        if (m === prevMonthStr && now.getDate() <= 15) return false; 
+        return true; 
+      });
+
+      if (hasInvalidPast) {
         return res.status(400).json({
           success: false,
-          message: "Cannot assign week-offs to past months. Please select current or future months only."
+          message: "Cannot assign week-offs to past months. Only previous month is allowed till the 15th."
         });
       }
     }
@@ -2449,6 +2469,7 @@ exports.saveWeekOff = async (req, res) => {
     });
 
     await newWeekOff.save();
+    clearWorkspaceCache();
 
     let patternSummary = "";
     if (mode === 'weekly' && finalWeekOffDays.length > 0) {
@@ -2669,6 +2690,7 @@ exports.deleteWeekOff = async (req, res) => {
         message: "Week off record not found"
       });
     }
+    clearWorkspaceCache();
     res.status(200).json({
       success: true,
       message: "Week off record deleted successfully"
@@ -2717,15 +2739,23 @@ exports.updateWeekOff = async (req, res) => {
       });
     }
 
-    // ✅ PAST MONTH GUARD
-    const now = new Date();
+          // ✅ PAST MONTH GUARD (With 15th Date Edit Window)
+    const now = new Date(); // 👈 YE LINE ZAROORI HAI
     const currentMonthStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    const prevMonthDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+    const prevMonthStr = `${prevMonthDate.getFullYear()}-${String(prevMonthDate.getMonth() + 1).padStart(2, '0')}`;
+
     if (Array.isArray(selectedMonths) && selectedMonths.length > 0) {
-      const hasPast = selectedMonths.some(m => m < currentMonthStr);
-      if (hasPast) {
+      const hasInvalidPast = selectedMonths.some(m => {
+        if (m >= currentMonthStr) return false; 
+        if (m === prevMonthStr && now.getDate() <= 15) return false; 
+        return true; 
+      });
+
+      if (hasInvalidPast) {
         return res.status(400).json({
           success: false,
-          message: "Cannot assign week-offs to past months. Please select current or future months only."
+          message: "Cannot assign week-offs to past months. Only previous month is allowed till the 15th."
         });
       }
     }
@@ -2756,6 +2786,7 @@ exports.updateWeekOff = async (req, res) => {
     existingWeekOff.updatedAt = new Date();
 
     await existingWeekOff.save();
+    clearWorkspaceCache();
 
     let patternSummary = "";
     if (mode === 'weekly' && finalWeekOffDays.length > 0) {

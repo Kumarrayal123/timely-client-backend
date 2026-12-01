@@ -83,6 +83,10 @@ const bankCreditSchema = new mongoose.Schema(
     savedBy: { type: String, default: "Admin" },
     savedAt: { type: Date, default: Date.now },
 
+    // ── ✅ NEW: Reconciled By (Cash Rcvd reconcile karne wala) ──
+    reconciledBy: { type: String, default: "" },
+    reconciledAt: { type: Date, default: null },
+
     // ── Notes (optional) ──
     notes: { type: String, default: "" },
   },
