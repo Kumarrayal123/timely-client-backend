@@ -6149,6 +6149,10 @@ const sanitizeProfile = (p) => {
    SHIFT START RESOLVER
    ══════════════════════════════════════════════ */
 const resolveShiftStartMinutes = (shift, profile) => {
+  if (shift?.startTime) {
+    const p = parseShiftTimeStr(shift.startTime);
+    if (p) return p.totalMinutes;
+  }
   if (shift?.endTime && profile?.shiftHours) {
     const e = parseShiftTimeStr(shift.endTime);
     if (e) {
@@ -6157,15 +6161,30 @@ const resolveShiftStartMinutes = (shift, profile) => {
       return start;
     }
   }
-  if (shift?.startTime) {
-    const p = parseShiftTimeStr(shift.startTime);
-    if (p) return p.totalMinutes;
-  }
   return null;
 };
 
-/* ────────── GRAPH 1: LATE MINUTES ────────── */
-const buildLateGraph = (attendance, shiftStartMinutes, selectedYear, selectedMonth) => {
+
+
+const resolveShiftStartMinutesForDay = (shift, profile, dayNum, defaultMins = null) => {
+  if (
+    shift?.assignmentMode === "weekly" &&
+    Array.isArray(shift.weekwiseShifts) &&
+    shift.weekwiseShifts.length > 0 &&
+    dayNum
+  ) {
+    const weekNum = Math.min(5, Math.ceil(dayNum / 7));
+    const ws = shift.weekwiseShifts.find((w) => Number(w.week) === weekNum && w.timeRange);
+    if (ws) {
+      const firstPart = String(ws.timeRange).split(/[-]| to /i)[0]?.trim();
+      const parsed = parseShiftTimeStr(firstPart);
+      if (parsed) return parsed.totalMinutes;
+    }
+  }
+  return defaultMins != null ? defaultMins : resolveShiftStartMinutes(shift, profile);
+};
+
+const buildLateGraph = (attendance, shiftStartMinutes, selectedYear, selectedMonth, shift = null, profile = null) => {
   const daysInMonth = new Date(selectedYear, selectedMonth, 0).getDate();
   const targetYM = `${selectedYear}-${String(selectedMonth).padStart(2, "0")}`;
   const GRACE = 10;
@@ -6191,8 +6210,9 @@ const buildLateGraph = (attendance, shiftStartMinutes, selectedYear, selectedMon
       if (typeof a.lateMinutes === "number" && a.lateMinutes > 0) { totalLate += a.lateMinutes; return; }
       if (typeof a.lateBy === "number" && a.lateBy > 0) { totalLate += a.lateBy; return; }
       if (a.status === "late") { totalLate += 15; return; }
-      if (shiftStartMinutes != null) {
-        const diff = p.totalMinutes - shiftStartMinutes - GRACE;
+      const dayShiftStartMins = resolveShiftStartMinutesForDay(shift, profile, p.day, shiftStartMinutes);
+      if (dayShiftStartMins != null) {
+        const diff = p.totalMinutes - dayShiftStartMins - GRACE;
         if (diff > 0) totalLate += diff;
       }
     });
@@ -6200,7 +6220,6 @@ const buildLateGraph = (attendance, shiftStartMinutes, selectedYear, selectedMon
     return { week: w.label, lateMinutes: Math.round(totalLate * 100) / 100 };
   });
 };
-
 /* ────────── GRAPH 2: ABSENT DAYS (FIXED) ────────── */
 const buildAbsentGraph = (
   attendance,
@@ -6374,7 +6393,6 @@ const applyScheduledChangeIfDueLocal = async (shiftDoc) => {
   }
 };
 
-/* ────────── LOCAL: fetch employee shift ────────── */
 const fetchEmployeeShiftLocal = async (employeeId) => {
   try {
     if (!employeeId || !Shift) return null;
@@ -6405,6 +6423,14 @@ const fetchEmployeeShiftLocal = async (employeeId) => {
 
     if (!employeeShift) return null;
 
+    const ea = employeeShift.employeeAssignment || {};
+    const assignmentMode = ea.assignmentMode || "standard";
+    const weekwiseShifts = Array.isArray(ea.weekwiseShifts) ? ea.weekwiseShifts : [];
+
+    const todayISTStr = toISTDateStr(new Date());
+    const todayDayNum = parseInt(todayISTStr.slice(8, 10), 10) || 1;
+    const currentWeek = Math.min(5, Math.ceil(todayDayNum / 7));
+
     const responseData = {
       _id: employeeShift._id,
       shiftType: employeeShift.shiftType,
@@ -6412,13 +6438,57 @@ const fetchEmployeeShiftLocal = async (employeeId) => {
       shiftCategory: employeeShift.shiftCategory || "Regular",
       isBrakeShift: employeeShift.isBrakeShift || false,
       isAssigned: true,
+      assignmentMode,
+      weekwiseShifts,
+      selectedMonths: Array.isArray(ea.selectedMonths) ? ea.selectedMonths : [],
+      fromDate: ea.fromDate || null,
+      toDate: ea.toDate || null,
+      currentWeek,
     };
 
-    if (employeeShift.employeeAssignment) {
+    const parseRangeEdgesLocal = (rawRange, masterObj = null) => {
+      if (masterObj?.isBrakeShift && Array.isArray(masterObj.timeSlots) && masterObj.timeSlots.length >= 2) {
+        const p1 = String(masterObj.timeSlots[0]?.timeRange || "").split(/[-]| to /i).map((s) => s.trim());
+        const p2 = String(masterObj.timeSlots[1]?.timeRange || "").split(/[-]| to /i).map((s) => s.trim());
+        if (p1[0] && p2[p2.length - 1]) return { start: p1[0], end: p2[p2.length - 1] };
+      }
+      if (rawRange) {
+        const parts = String(rawRange).split(/[-]| to /i).map((s) => s.trim()).filter(Boolean);
+        if (parts.length >= 2) return { start: parts[0], end: parts[parts.length - 1] };
+      }
+      return { start: "10:00", end: "19:00" };
+    };
+
+    const weekShift = assignmentMode === "weekly"
+      ? weekwiseShifts.find((w) => Number(w.week) === currentWeek && w.shiftType)
+      : null;
+
+    if (weekShift) {
+      const wType = String(weekShift.shiftType).toUpperCase().trim();
+      const wMaster = await Shift.findOne({ shiftType: wType, isMasterShift: true }).lean();
+      let effectiveRange = weekShift.timeRange || "10:00 - 19:00";
+      if (wMaster?.timeSlots?.length) {
+        effectiveRange = wMaster.isBrakeShift && wMaster.timeSlots.length > 1
+          ? `${wMaster.timeSlots[0].timeRange} - ${wMaster.timeSlots[1].timeRange}`
+          : wMaster.timeSlots[0].timeRange;
+      }
+      const { start, end } = parseRangeEdgesLocal(effectiveRange, wMaster);
+      responseData.shiftType = wType;
+      responseData.shiftName = wMaster?.shiftName || weekShift.shiftName || `Shift ${wType}`;
+      responseData.shiftCategory = wMaster?.shiftCategory || responseData.shiftCategory;
+      responseData.isBrakeShift = Boolean(wMaster?.isBrakeShift);
+      responseData.startTime = start;
+      responseData.endTime = end;
+      responseData.timeRange = effectiveRange;
+      responseData.description = `Week ${currentWeek} Shift`;
+      responseData.assignedDate = ea.assignedDate;
+      responseData.effectiveFrom = ea.effectiveFrom;
+      responseData.scheduledChange = ea.scheduledChange || null;
+    } else if (employeeShift.employeeAssignment) {
       const timeRange = employeeShift.employeeAssignment.selectedTimeRange || "10:00 - 19:00";
-      const [startTime, endTime] = timeRange.split(" - ");
-      responseData.startTime = startTime ? startTime.trim() : "10:00";
-      responseData.endTime = endTime ? endTime.trim() : "19:00";
+      const { start, end } = parseRangeEdgesLocal(timeRange, employeeShift);
+      responseData.startTime = start;
+      responseData.endTime = end;
       responseData.timeRange = timeRange;
       responseData.description = employeeShift.employeeAssignment.selectedDescription || "Shift timing";
       responseData.assignedDate = employeeShift.employeeAssignment.assignedDate;
@@ -6444,7 +6514,6 @@ const fetchEmployeeShiftLocal = async (employeeId) => {
     return null;
   }
 };
-
 /* ══════════════════════════════════════════════
    ✅ FIXED: INLINE STATS CALCULATOR (IST aware)
    - WeekOffs excluded from working days
@@ -6544,10 +6613,11 @@ const calculateEmployeeStatsIST = (
     if (a.status === "late") { lateThisMonth++; return; }
     if (typeof a.lateMinutes === "number" && a.lateMinutes > 0) { lateThisMonth++; return; }
     if (typeof a.lateBy === "number" && a.lateBy > 0) { lateThisMonth++; return; }
-    if (shiftStartMins != null) {
-      const ist = toISTParts(a.checkInTime || a.date || a.attendanceDate);
-      if (!ist) return;
-      if (ist.totalMinutes > shiftStartMins + GRACE) lateThisMonth++;
+    const ist = toISTParts(a.checkInTime || a.date || a.attendanceDate);
+    if (!ist) return;
+    const dayShiftStartMins = resolveShiftStartMinutesForDay(shift, profile, ist.day, shiftStartMins);
+    if (dayShiftStartMins != null && ist.totalMinutes > dayShiftStartMins + GRACE) {
+      lateThisMonth++;
     }
   });
 
@@ -6578,7 +6648,6 @@ const calculateEmployeeStatsIST = (
   };
 };
 
-/* ────────── MAIN CONTROLLER ────────── */
 const employeeDashboard = async (req, res) => {
   try {
     const { employeeId } = req.params;
@@ -6610,15 +6679,6 @@ const employeeDashboard = async (req, res) => {
     }
     const profile = sanitizeProfile(rawProfile);
     const department = rawProfile.department || "";
-
-    // ✅ ROLE CHECK FOR CAMP ACTIVATION
-    const targetRoles = ["Phlebotomist", "Staff Nurse", "Consultant"];
-    const userRole = rawProfile.role || "";
-    
-    // Case-insensitive check (e.g., "phlebotomist" or "Phlebotomist")
-    const campActivated = targetRoles.some(
-      (r) => r.toLowerCase() === userRole.trim().toLowerCase()
-    );
 
     /* 2️⃣ ATTENDANCE */
     const allAttendance = await Attendance.find({
@@ -6705,7 +6765,7 @@ const employeeDashboard = async (req, res) => {
     console.log("📊 stats:", stats);
 
     /* 7️⃣.1️⃣ GRAPH 1 */
-    const lateGraph = buildLateGraph(userAttendance, shiftStartMins, selectedYear, selectedMonth);
+    const lateGraph = buildLateGraph(userAttendance, shiftStartMins, selectedYear, selectedMonth, shift, rawProfile);
 
     /* 7️⃣.2️⃣ GRAPH 2 */
     const weekOffCount = Number(rawProfile.weekOffCount) || 4;
@@ -6786,7 +6846,6 @@ const employeeDashboard = async (req, res) => {
     /* ─────────────── FINAL RESPONSE ─────────────── */
     return res.json({
       success: true,
-      campActivated, // ✅ Added campActivated field here
       filter: { month: selectedMonth, year: selectedYear, monthStart: monthStartStr, monthEnd: monthEndStr },
 
       stats: {
@@ -6843,7 +6902,6 @@ const employeeDashboard = async (req, res) => {
     return res.status(500).json({ success: false, message: error.message });
   }
 };
-
 
 // ============================================
 // HELPERS (internal)

@@ -9303,6 +9303,8 @@ const formatDateLocal = (date) => {
 // 4. Worked on Week Off = Carry Forward (display only)
 // 5. Salary = Present Days + Used WO + Half×0.5 + Holidays + Comp-offs
 // ============================================================================
+
+
 const calculateWeekOffData = (
   employeeId,
   year,
@@ -9622,6 +9624,40 @@ earnedWeekOffs = Math.min(earnedWeekOffs, weekOffCap);
   };
 };
 
+
+const parseTimeRangePartsGlobal = (timeRange, masterShift = null) => {
+  if (masterShift?.isBrakeShift && Array.isArray(masterShift.timeSlots) && masterShift.timeSlots.length >= 2) {
+    const firstParts = String(masterShift.timeSlots[0]?.timeRange || "").split(/[-]| to /i).map(p => p.trim());
+    const secondParts = String(masterShift.timeSlots[1]?.timeRange || "").split(/[-]| to /i).map(p => p.trim());
+    if (firstParts[0] && secondParts[secondParts.length - 1]) {
+      return { startTime: firstParts[0], endTime: secondParts[secondParts.length - 1] };
+    }
+  }
+  if (masterShift && Array.isArray(masterShift.timeSlots) && masterShift.timeSlots.length > 0 && masterShift.timeSlots[0]?.timeRange) {
+    const parts = String(masterShift.timeSlots[0].timeRange).split(/[-]| to /i).map(p => p.trim());
+    if (parts.length >= 2) {
+      return { startTime: parts[0], endTime: parts[parts.length - 1] };
+    }
+  }
+  if (timeRange) {
+    const parts = String(timeRange).split(/[-]| to /i).map(p => p.trim()).filter(Boolean);
+    if (parts.length >= 2) {
+      return { startTime: parts[0], endTime: parts[parts.length - 1] };
+    }
+  }
+  return { startTime: null, endTime: null };
+};
+
+const resolveDateKeyISTGlobal = (targetDate = null) => {
+  if (typeof targetDate === "string" && /^\d{4}-\d{2}-\d{2}/.test(targetDate.trim())) {
+    return targetDate.trim().slice(0, 10);
+  }
+  if (targetDate instanceof Date && !isNaN(targetDate.getTime())) {
+    return targetDate.toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+  }
+  return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+};
+
 const EMPLOYEE_WEEKOFF_MAP = {
   'EMP001': { weekOffDay: 'Sunday', dayNum: 0, weekOffType: '0+4', weekOffPerMonth: 4 },
   'EMP002': { weekOffDay: 'Sunday', dayNum: 0, weekOffType: '0+4', weekOffPerMonth: 4 },
@@ -9700,33 +9736,83 @@ const getDefaultShiftTime = (shiftType) => {
 
 
 
-const getEmployeeShift = (employeeId, shiftsData = [], masterShifts = [], emp = null) => {
+const getEmployeeShift = (employeeId, shiftsData = [], masterShifts = [], emp = null, targetDate = null) => {
   let startTime = null;
   let endTime = null;
   let shiftName = "General";
   let shiftType = emp?.shiftType || "General";
   let duration = 9;
+  let isBrakeShift = false;
 
+  const cleanEmpId = String(employeeId || "").trim().toUpperCase();
   let assignedShift = Array.isArray(shiftsData) ? shiftsData.find(
     (s) =>
-      s.employeeAssignment &&
-      (s.employeeAssignment.employeeId === employeeId || s.employeeAssignment.employeeId === String(employeeId))
+      !s.isMasterShift &&
+      s.isActive !== false &&
+      s.employeeAssignment?.employeeId &&
+      String(s.employeeAssignment.employeeId).trim().toUpperCase() === cleanEmpId
   ) : null;
 
-  if (assignedShift && assignedShift.employeeAssignment) {
+  if (!assignedShift && Array.isArray(shiftsData)) {
+    assignedShift = shiftsData.find(
+      (s) =>
+        !s.isMasterShift &&
+        ((s.employeeAssignment?.employeeId && String(s.employeeAssignment.employeeId).trim().toUpperCase() === cleanEmpId) ||
+          (s.employeeId && String(s.employeeId).trim().toUpperCase() === cleanEmpId))
+    );
+  }
+
+  const masterList = Array.isArray(masterShifts) ? masterShifts : [];
+  const findMaster = (type) => {
+    if (!type) return null;
+    const upper = String(type).trim().toUpperCase();
+    return masterList.find((m) => String(m.shiftType || "").trim().toUpperCase() === upper) || null;
+  };
+
+  const dateKey = resolveDateKeyISTGlobal(targetDate);
+  const dayNum = parseInt(dateKey.slice(8, 10), 10) || 1;
+  const weekNum = Math.min(5, Math.ceil(dayNum / 7));
+
+  if (assignedShift) {
+    const empAssign = assignedShift.employeeAssignment || {};
     shiftName = assignedShift.shiftName || shiftName;
     shiftType = assignedShift.shiftType || shiftType;
+    isBrakeShift = Boolean(assignedShift.isBrakeShift || assignedShift.shiftCategory === "Brake");
 
-    const empAssign = assignedShift.employeeAssignment;
+    const mode = empAssign.assignmentMode || "standard";
+    const weekShift =
+      mode === "weekly" && Array.isArray(empAssign.weekwiseShifts)
+        ? empAssign.weekwiseShifts.find((w) => Number(w.week) === weekNum && w.shiftType)
+        : null;
 
-    if (empAssign.startTime && empAssign.endTime) {
-      startTime = empAssign.startTime;
-      endTime = empAssign.endTime;
-    } else if (empAssign.selectedTimeRange) {
-      const parts = String(empAssign.selectedTimeRange).split(/[-]| to /i).map(p => p.trim());
-      if (parts.length === 2) {
-        startTime = parts[0];
-        endTime = parts[1];
+    if (weekShift) {
+      shiftType = String(weekShift.shiftType).trim().toUpperCase();
+      shiftName = weekShift.shiftName || shiftName;
+      const weekMaster = findMaster(shiftType);
+      if (weekMaster) {
+        shiftName = weekMaster.shiftName || shiftName;
+        isBrakeShift = Boolean(weekMaster.isBrakeShift || weekMaster.shiftCategory === "Brake");
+      }
+      const parsedWeek = parseTimeRangePartsGlobal(weekShift.timeRange, weekMaster);
+      startTime = parsedWeek.startTime;
+      endTime = parsedWeek.endTime;
+    } else {
+      const baseMaster = findMaster(shiftType);
+      if (empAssign.startTime && empAssign.endTime) {
+        startTime = empAssign.startTime;
+        endTime = empAssign.endTime;
+      } else if (empAssign.selectedTimeRange) {
+        const parsed = parseTimeRangePartsGlobal(empAssign.selectedTimeRange, baseMaster || assignedShift);
+        startTime = parsed.startTime;
+        endTime = parsed.endTime;
+      } else if (assignedShift.startTime && assignedShift.endTime) {
+        startTime = assignedShift.startTime;
+        endTime = assignedShift.endTime;
+      } else if (baseMaster) {
+        const parsed = parseTimeRangePartsGlobal(null, baseMaster);
+        startTime = parsed.startTime;
+        endTime = parsed.endTime;
+        isBrakeShift = Boolean(baseMaster.isBrakeShift || baseMaster.shiftCategory === "Brake");
       }
     }
   }
@@ -9737,12 +9823,21 @@ const getEmployeeShift = (employeeId, shiftsData = [], masterShifts = [], emp = 
       startTime = emp.shiftStart;
       endTime = emp.shiftEnd;
     }
-    if (emp.shiftType) {
+    if (emp.shiftType && !assignedShift) {
       shiftType = emp.shiftType;
     }
   }
 
-  // Fallback to HARDCODED map
+  // Fallback to masterShifts or HARDCODED map
+  if ((!startTime || !endTime) && shiftType) {
+    const m = findMaster(shiftType);
+    if (m) {
+      const parsed = parseTimeRangePartsGlobal(null, m);
+      startTime = startTime || parsed.startTime;
+      endTime = endTime || parsed.endTime;
+      isBrakeShift = isBrakeShift || Boolean(m.isBrakeShift || m.shiftCategory === "Brake");
+    }
+  }
   if ((!startTime || !endTime) && shiftType && HARDCODED_SHIFT_TIMES_GLOBAL[shiftType]) {
     startTime = HARDCODED_SHIFT_TIMES_GLOBAL[shiftType].start;
     endTime = HARDCODED_SHIFT_TIMES_GLOBAL[shiftType].end;
@@ -9769,7 +9864,9 @@ const getEmployeeShift = (employeeId, shiftsData = [], masterShifts = [], emp = 
     endHour: en.h,
     endMinute: en.m,
     duration: (duration > 0 && duration <= 24) ? duration : 9,
-    isBrakeShift: assignedShift ? (assignedShift.isBrakeShift || assignedShift.shiftCategory === 'Brake') : false
+    isBrakeShift,
+    weekNum,
+    assignmentMode: assignedShift?.employeeAssignment?.assignmentMode || "standard"
   };
 };
 
@@ -9973,7 +10070,8 @@ exports.updateAttendance = async (req, res) => {
         if (record) {
           const allShifts = await Shift.find({});
           const masterShifts = allShifts.filter(s => s.isMasterShift);
-          const shiftInfo = getEmployeeShift(record.employeeId, allShifts, masterShifts);
+          const recDate = updateData.checkInTime || record.checkInTime;
+          const shiftInfo = getEmployeeShift(record.employeeId, allShifts, masterShifts, null, recDate ? formatDateLocal(recDate) : null);
           updateData.dayType = calculateShiftDayType(updateData.totalHours, shiftInfo?.duration || 9);
         }
       }
@@ -10053,7 +10151,8 @@ exports.updateAttendance = async (req, res) => {
 
         const allShifts = await Shift.find({});
         const masterShifts = allShifts.filter(s => s.isMasterShift);
-        const shiftInfo = getEmployeeShift(employeeId, allShifts, masterShifts);
+        const empForDay = await Employee.findOne({ employeeId }).lean();
+        const shiftInfo = getEmployeeShift(employeeId, allShifts, masterShifts, empForDay, date);
         updateData.dayType = calculateShiftDayType(totalHours, shiftInfo?.duration || 9);
 
         updatedRecord = await Attendance.findByIdAndUpdate(
@@ -10067,9 +10166,8 @@ exports.updateAttendance = async (req, res) => {
         // ✅ CREATE new record
         const allShifts = await Shift.find({});
         const masterShifts = allShifts.filter(s => s.isMasterShift);
-        const shiftInfo = getEmployeeShift(employeeId, allShifts, masterShifts);
-
         const emp = await Employee.findOne({ employeeId });
+        const shiftInfo = getEmployeeShift(employeeId, allShifts, masterShifts, emp, date);
 
         updatedRecord = await Attendance.create({
           employeeId,
@@ -10112,6 +10210,8 @@ exports.updateAttendance = async (req, res) => {
     } catch (summaryErr) {
       console.error('⚠️ Summary recalc failed (non-fatal):', summaryErr.message);
     }
+
+    summaryCache.flushAll();
 
     res.json({
       success: true,
@@ -10224,9 +10324,9 @@ exports.calculateSummary = async (req, res, directMonth = null, directFromDate =
     });
 
     Object.keys(employeeDateGroups).forEach(employeeId => {
+      const emp = employees.find(e => e.employeeId === employeeId) || {};
       if (!summaryMap[employeeId]) {
-        const emp = employees.find(e => e.employeeId === employeeId) || {};
-        const shiftInfo = getEmployeeShift(employeeId, allShifts, masterShifts) || {
+        const shiftInfo = getEmployeeShift(employeeId, allShifts, masterShifts, emp) || {
           name: 'General', isBrakeShift: false, duration: 9,
           startTime: '10:00', endTime: '19:00'
         };
@@ -10262,9 +10362,14 @@ exports.calculateSummary = async (req, res, directMonth = null, directFromDate =
 
       Object.keys(employeeDateGroups[employeeId]).forEach(dateKey => {
         let recordsForDay = employeeDateGroups[employeeId][dateKey];
+        const dayShiftInfo = getEmployeeShift(employeeId, allShifts, masterShifts, emp, dateKey);
+        const dayShiftDuration = dayShiftInfo?.duration || empSum.shiftDuration;
+        const dayShiftStartTime = dayShiftInfo?.startTime || empSum.shiftStartTime;
+        const dayShiftEndTime = dayShiftInfo?.endTime || empSum.shiftEndTime;
+        const dayShiftName = dayShiftInfo?.name || empSum.shiftName;
 
-        const isBrakeShift = empSum.isBrakeShift ||
-          (empSum.shiftName && (empSum.shiftName.toLowerCase().includes("brake") || empSum.shiftName.toLowerCase().includes("break")));
+        const isBrakeShift = (dayShiftInfo ? dayShiftInfo.isBrakeShift : empSum.isBrakeShift) ||
+          (dayShiftName && (dayShiftName.toLowerCase().includes("brake") || dayShiftName.toLowerCase().includes("break")));
 
         if (!isBrakeShift) {
           recordsForDay = [recordsForDay[recordsForDay.length - 1]];
@@ -10296,7 +10401,7 @@ exports.calculateSummary = async (req, res, directMonth = null, directFromDate =
           if (cin < firstCheckInDate) firstCheckInDate = cin;
         });
 
-        const type = calculateShiftDayType(totalHoursForDay, empSum.shiftDuration);
+        const type = calculateShiftDayType(totalHoursForDay, dayShiftDuration);
 
         if (type === "full") {
           empSum.presentDays += 1;
@@ -10309,11 +10414,11 @@ exports.calculateSummary = async (req, res, directMonth = null, directFromDate =
         }
 
         const lastCheckOutTime = recordsForDay[0].checkOutTime;
-        const ot = calculateShiftOT(lastCheckOutTime, empSum.shiftEndTime, firstCheckInDate, totalHoursForDay, empSum.shiftDuration);
+        const ot = calculateShiftOT(lastCheckOutTime, dayShiftEndTime, firstCheckInDate, totalHoursForDay, dayShiftDuration);
         empSum.overTimeHours += ot;
 
-        if (empSum.shiftStartTime) {
-          const [startH, startM] = empSum.shiftStartTime.split(":").map(Number);
+        if (dayShiftStartTime) {
+          const [startH, startM] = dayShiftStartTime.split(":").map(Number);
           const checkInH = firstCheckInDate.getHours();
           const checkInM = firstCheckInDate.getMinutes();
           if (checkInH > startH || (checkInH === startH && checkInM > startM + 5)) {
@@ -10339,7 +10444,6 @@ exports.calculateSummary = async (req, res, directMonth = null, directFromDate =
         }
       });
 
-      const emp = employees.find(e => e.employeeId === employeeId) || {};
       const empLeaves = allApprovedLeaves.filter(l => l.employeeId === employeeId);
       const empAttendance = attendanceRecords.filter(r => r.employeeId === employeeId);
 
@@ -10439,6 +10543,8 @@ exports.calculateSummary = async (req, res, directMonth = null, directFromDate =
       await AttendanceSummary.insertMany(summariesToSave);
     }
 
+    summaryCache.flushAll();
+
     if (res && typeof res.json === 'function') {
       return res.json({ success: true, summary: summaryArray, month: processedMonth });
     }
@@ -10451,6 +10557,9 @@ exports.calculateSummary = async (req, res, directMonth = null, directFromDate =
     throw err;
   }
 };
+
+
+
 exports.saveSummary = async (req, res) => {
   try {
     const { summaries, fromDate, toDate, month } = req.body;
@@ -10528,6 +10637,7 @@ exports.saveSummary = async (req, res) => {
     });
 
     const result = await AttendanceSummary.insertMany(insertData);
+    summaryCache.flushAll();
 
     res.json({ success: true, message: "Summary saved successfully", count: result.length, data: result });
   } catch (err) {
@@ -10535,7 +10645,6 @@ exports.saveSummary = async (req, res) => {
     res.status(500).json({ success: false, message: err.message });
   }
 };
-
 
 
 
@@ -10628,6 +10737,7 @@ exports.fixSummaryData = async (req, res) => {
       }
     }
 
+    summaryCache.flushAll();
     res.json({ success: true, message: `Fixed ${updateCount} summary records for ${month}`, fixedCount: updateCount });
   } catch (error) {
     console.error('❌ Error fixing summary:', error);
@@ -11090,6 +11200,7 @@ exports.updateAttendanceDynamic = async (req, res) => {
     res.status(500).json({ success: false, message: error.message });
   }
 };
+
 exports.updatePayrollDetails = async (req, res) => {
   try {
     const { employeeId, month, calculatedSalary, extraWork, presentDays, workingDays, halfDayWorking, fullDayNotWorking, weekOffDays, holidays, paymentStatus } = req.body;
@@ -11138,6 +11249,7 @@ exports.updatePayrollDetails = async (req, res) => {
     res.status(500).json({ success: false, message: "Error updating payroll details", error: error.message });
   }
 };
+
 exports.getEditedAttendanceRecords = async (req, res) => {
   try {
     const { month, date } = req.query;
@@ -11168,7 +11280,6 @@ exports.getEditedAttendanceRecords = async (req, res) => {
     res.status(500).json({ success: false, message: 'Error fetching edited records', error: error.message });
   }
 };
-
 exports.getBulkPayrollData = async (req, res) => {
   try {
     const t0 = Date.now();
@@ -11205,7 +11316,6 @@ exports.getBulkPayrollData = async (req, res) => {
 
     const [year, monthNum] = month.split("-").map(Number);
     // ✅ SERVER TIMEZONE SE INDEPENDENT: sab kuch IST (UTC+5:30) me calculate hota hai.
-    //    Local (IST) aur deployed (UTC) server dono me same date/amount aayega.
     const IST_MS = 330 * 60 * 1000;
     const toDateKey = (date) => {
       const t = new Date(date).getTime();
@@ -11231,7 +11341,6 @@ exports.getBulkPayrollData = async (req, res) => {
     const AttendanceSummary = require("../models/AttendanceSummary");
     const WeekOff = require("../models/WeekOff");
     let OTClaim;
-    // ✅ Aapka model ClaimedOT hai (OTClaim nahi) — dono naam try karte hain
     for (const name of ["ClaimedOT", "OTClaim", "ClaimedOt"]) {
       try { OTClaim = require(`../models/${name}`); if (OTClaim) break; } catch (e) {}
     }
@@ -11274,7 +11383,6 @@ exports.getBulkPayrollData = async (req, res) => {
         if (!OTClaim) return [];
         const statusQ = { $regex: /^approved$/i };
         try {
-          // sirf is month ke (±2 din buffer) claims — poora collection nahi
           const from = new Date(startDate.getTime() - 2 * 86400000);
           const to = new Date(endDate.getTime() + 2 * 86400000);
           const rows = await OTClaim.find({ status: statusQ, date: { $gte: from, $lte: to } }).lean();
@@ -11387,7 +11495,6 @@ exports.getBulkPayrollData = async (req, res) => {
       weekOffDatesMap[emp.employeeId] = dates;
     });
 
-    // ✅ Holiday applies helper (frontend holidayAppliesToDepartment jaisa)
     const holidayApplies = (h, dept) => {
       let depts = [];
       if (Array.isArray(h.departments) && h.departments.length > 0) depts = h.departments;
@@ -11466,10 +11573,8 @@ exports.getBulkPayrollData = async (req, res) => {
       const weekOffDates = weekOffDatesMap[emp.employeeId] || [];
       const weekOffSet = new Set(weekOffDates);
 
-      // ✅ FIX 1: frontend jaisa shift hours (pehle getEmployeeShiftHours tha — wahi galat amount ka main reason)
       const shiftHours = emp.shiftHours || 9;
 
-      // ✅ Salary increment
       let salaryForMonth = emp.salaryPerMonth || 0;
       if (Array.isArray(emp.salaryIncrements) && emp.salaryIncrements.length > 0) {
         const targetKey = `${monthPrefix}-15`;
@@ -11481,7 +11586,6 @@ exports.getBulkPayrollData = async (req, res) => {
       }
       const dailyRate = daysInMonth > 0 ? salaryForMonth / daysInMonth : 0;
 
-      // ✅ Attendance map
       const attendanceMap = new Map();
       attendanceForEmployee.forEach((r) => {
         if (!r.date && !r.checkInTime) return;
@@ -11493,12 +11597,10 @@ exports.getBulkPayrollData = async (req, res) => {
         if (h > 0) attendanceMap.set(dk, (attendanceMap.get(dk) || 0) + h);
       });
 
-      // ✅ FIX 2: leave check frontend isLeaveDay jaisa (string range compare)
       const empLeaves = leavesByEmployee[emp.employeeId] || [];
       const isLeaveDay = (dk) =>
         empLeaves.some((lv) => dk >= formatDateLocal(lv.startDate) && dk <= formatDateLocal(lv.endDate));
 
-      // ✅ Present / half
       let presentDays = 0, halfDays = 0, totalWorkingDays = 0;
       for (let dayNo = 1; dayNo <= daysInMonth; dayNo++) {
         const dk = `${monthPrefix}-${String(dayNo).padStart(2, "0")}`;
@@ -11514,7 +11616,6 @@ exports.getBulkPayrollData = async (req, res) => {
       const employeeCompOffs = compOffsByEmployee[emp.employeeId] || [];
       const totalCompOffDays = employeeCompOffs.reduce((s, co) => s + (co.count || 1), 0);
 
-      // ✅ Week-off
       let rawUsedWeekOffs = 0, workedOnWeekOff = 0;
       Array.from(weekOffSet).forEach((dk) => {
         if (!dk.startsWith(monthPrefix)) return;
@@ -11524,18 +11625,11 @@ exports.getBulkPayrollData = async (req, res) => {
         else rawUsedWeekOffs++;
       });
 
-      // ✅ FIX: Week-off cap ab month ki actual week-off dates ke hisaab se
-      //    - 4 Sunday wale month: cap = 4
-      //    - 5 Sunday wale month: cap = 5
       const weekOffDatesInMonth = Array.from(weekOffSet).filter((dk) => dk.startsWith(monthPrefix)).length;
       const weekOffCap = weekOffDatesInMonth > 0
         ? weekOffDatesInMonth
         : (emp.weekOffPerMonth || 4);
 
-      // ✅ FIX: earned week-off formula
-      //    - 4 Sunday wale month: floor(totalWorkingDays / 5)
-      //    - 5 Sunday wale month: floor(totalWorkingDays / 4)
-      //    (5 Sunday wale month me 4 din kaam par 1 week-off milta hai)
       const earnedWeekOffs = Math.min(
         Math.floor(totalWorkingDays / (weekOffCap === 5 ? 4 : 5)),
         weekOffCap
@@ -11543,7 +11637,6 @@ exports.getBulkPayrollData = async (req, res) => {
       const usedWeekOffs = Math.min(rawUsedWeekOffs, earnedWeekOffs);
       const unearnedAbsentDays = Math.max(0, rawUsedWeekOffs - earnedWeekOffs);
 
-      // ✅ Holiday count
       let holidayCount = 0;
       (holidays || []).forEach((h) => {
         if (h.isActive === false) return;
@@ -11569,7 +11662,6 @@ exports.getBulkPayrollData = async (req, res) => {
             : (h.department ? h.department.split(",").map((d) => d.trim()).filter(Boolean) : ["All"]),
         }));
 
-      // ✅ Salary calc
       const payablePresentDays = presentDays + (halfDays * 0.5);
       let calculatedSalary = 0;
       if (salaryForMonth > 0 && daysInMonth > 0) {
@@ -11582,7 +11674,6 @@ exports.getBulkPayrollData = async (req, res) => {
       }
       const baseCalculatedSalary = Math.round(calculatedSalary);
 
-      // ✅ FIX 3: OT hours — frontend jaisa (summary.overTimeHours pehle, 0 ho to calculated)
       let totalOTHours = Number(summary.overTimeHours) || 0;
       let calculatedOTHours = 0;
       attendanceForEmployee.forEach((r) => {
@@ -11600,7 +11691,6 @@ exports.getBulkPayrollData = async (req, res) => {
       const approvedOTHours = approvedOTData.totalOTHours || 0;
       const dashboardOTHours = otAppliedMap[emp.employeeId] !== undefined ? otAppliedMap[emp.employeeId] : null;
 
-      // ✅ OT priority
       const otRatePerHour = shiftHours > 0 ? dailyRate / shiftHours : 0;
       let finalOTAmount = 0;
       let otSource = "none";
@@ -11626,10 +11716,9 @@ exports.getBulkPayrollData = async (req, res) => {
 
       const finalPay = Math.max(0, Math.round(baseCalculatedSalary + finalOTAmount - manualDeductionAmount));
 
-      // ✅ FIX 4: payment status — local statusMap > DB summary > historical default
+      // ✅ FIX: Default fallback ko "Pending" kar diya taaki bina update kiye koi Paid na ho
       const cachedStatus = statusMap[emp.employeeId] || statusMap[cleanId] || statusMap[upperId];
-      let paymentStatus = cachedStatus || summary.paymentStatus;
-      if (!paymentStatus) paymentStatus = isHistorical ? "Paid" : "Pending";
+      let paymentStatus = cachedStatus || summary.paymentStatus || "Pending";
 
       const statusUpdatedAt =
         summary.statusUpdatedAt || summary.updatedAt ||
@@ -11704,7 +11793,6 @@ exports.getBulkPayrollData = async (req, res) => {
         gmcAmount,
         profTax,
         otherDeductions,
-        // ✅ FIX 5: manual deduction bhi include (frontend jaisa)
         deductions: lopAmount + halfDayDeduction + gmcAmount + profTax + otherDeductions + manualDeductionAmount,
 
         basicPay: emp.basicPay || 0,
@@ -11726,7 +11814,6 @@ exports.getBulkPayrollData = async (req, res) => {
       });
     });
 
-    // ✅ Card stats — SAME cardRecords se (active / inactive / all)
     const buildCardStats = (mode = "all") => {
       const activeList = cardRecords.filter((r) => !r.isInactive);
       const inactiveList = cardRecords.filter((r) => r.isInactive);
@@ -11740,7 +11827,6 @@ exports.getBulkPayrollData = async (req, res) => {
       const totalPaidAmount = sum(processedList, "finalPay");
       const totalPendingAmount = sum(pendingList, "finalPay");
 
-      // Status analytics (frontend statusAnalytics jaisa)
       const total = scopedList.length;
       const completedIds = new Set(processedList.map((e) => e.employeeId));
       const notStartedList = scopedList.filter(
@@ -11797,7 +11883,7 @@ exports.getBulkPayrollData = async (req, res) => {
         processedCount: processedList.length,
         pendingCount: pendingList.length,
         totalGrossPayroll,
-        totalNetPay: totalGrossPayroll,   // Total Net Pay card = Gross Payroll amount
+        totalNetPay: totalGrossPayroll,
         totalPaidAmount,
         totalPendingAmount,
         totalDeductions: sum(scopedList, "deductions"),
@@ -11848,13 +11934,12 @@ exports.getBulkPayrollData = async (req, res) => {
       month,
       daysInMonth,
       records: cardRecords,
-      cards: { dashboard: cards.active, payrollPage: cards.all, ...cards }, // hamesha saare 5 keys (slim me bhi)
+      cards: { dashboard: cards.active, payrollPage: cards.all, ...cards },
       meta: {
         slim,
         timezone: "IST (forced in code)",
         todayKey,
         timingsMs: { db: dbMs, compute: computeMs, total: totalMs },
-        // local vs deployed compare karne ke liye:
         otModelLoaded: !!OTClaim,
         approvedClaimsThisMonth: monthClaims.length,
         inputsReceived: {
@@ -11904,7 +11989,8 @@ exports.getBulkPayrollData = async (req, res) => {
             isHidden: emp.isHidden,
             hidden: emp.hidden,
             salaryIncrements: emp.salaryIncrements || [],
-            paymentStatus: summary.paymentStatus || (isHistorical ? "Paid" : "Pending"),
+            // ✅ FIX: Yahan bhi default "Pending" kar diya
+            paymentStatus: summary.paymentStatus || "Pending",
             invoiceUrl: `${req.protocol}://${req.get('host')}/api/attendancesummary/download-invoice/${emp.employeeId}?month=${month}`,
           };
         }),
@@ -11928,11 +12014,20 @@ exports.getBulkPayrollData = async (req, res) => {
 
 
 
-
 exports.getSummaryPageData = async (req, res) => {
+  const reqStart = process.hrtime.bigint();
   try {
-    const { month, fromDate, toDate } = req.query;
+    const {
+      month, fromDate, toDate,
+      page = 1, limit = 20,          // ✅ pagination
+      department, search,           // ✅ filters
+      includePerformers = 'false',  // ✅ heavy section optional
+    } = req.query;
 
+    const pageNum = Math.max(1, parseInt(page));
+    const pageSize = Math.min(500, Math.max(1, parseInt(limit)));
+
+    // ── Month resolution (fast, no DB) ──
     let targetMonth = month;
     if (!targetMonth && fromDate) {
       const d = new Date(fromDate);
@@ -11946,13 +12041,44 @@ exports.getSummaryPageData = async (req, res) => {
     const [year, monthNum] = targetMonth.split('-').map(Number);
     const monthStart = new Date(year, monthNum - 1, 1);
     const monthEnd = new Date(year, monthNum, 0, 23, 59, 59, 999);
-
     const rangeStart = fromDate ? new Date(fromDate) : monthStart;
     const rangeEnd = toDate ? new Date(toDate + 'T23:59:59.999Z') : monthEnd;
 
-    // ── Parallel fetch ──
+    // ── ✅ CACHE KEY ──
+    const cacheKey = `summary:${targetMonth}:${rangeStart.toISOString()}:${rangeEnd.toISOString()}:${pageNum}:${pageSize}:${department || ''}:${search || ''}:${includePerformers}`;
+    const cached = summaryCache.get(cacheKey);
+    if (cached) {
+      const elapsed = Number(process.hrtime.bigint() - reqStart) / 1e6;
+      res.set('X-Cache', 'HIT');
+      res.set('X-Response-Time', `${elapsed.toFixed(2)}ms`);
+      return res.json(cached);
+    }
+
+    // ── ✅ Employee query with filter + pagination ──
+    const empFilter = { status: { $ne: 'inactive' } };
+    if (department) empFilter.department = department;
+    if (search) {
+      empFilter.$or = [
+        { name: { $regex: search, $options: 'i' } },
+        { employeeId: { $regex: search, $options: 'i' } },
+      ];
+    }
+
+    // Count + page employees in parallel
+    const [totalEmployees, employees] = await Promise.all([
+      Employee.countDocuments(empFilter),
+      Employee.find(empFilter)
+        .select('employeeId name department role designation shiftType shiftStart shiftEnd shiftHours weekOffDay')
+        .skip((pageNum - 1) * pageSize)
+        .limit(pageSize)
+        .lean(),
+    ]);
+
+    const empIds = employees.map(e => e.employeeId);
+    const empMap = Object.fromEntries(employees.map(e => [e.employeeId, e]));
+
+    // ── ✅ Parallel fetch — SIRF paginated employees ka data ──
     const [
-      employees,
       attendanceRecords,
       allShifts,
       leaves,
@@ -11960,314 +12086,286 @@ exports.getSummaryPageData = async (req, res) => {
       summaries,
       regularizationRequests,
     ] = await Promise.all([
-      Employee.find({ status: { $ne: 'inactive' } }).lean(),
+      // ✅ sirf current page ke employees ki attendance
       Attendance.find({
+        employeeId: { $in: empIds },
         checkInTime: { $gte: rangeStart, $lte: rangeEnd },
-      }).sort({ checkInTime: -1 }).lean(),
-      Shift.find({}).lean(),
+      })
+        .select('employeeId checkInTime checkOutTime totalHours hours reason onsite')
+        .sort({ checkInTime: -1 })
+        .lean(),
+
+      // ✅ master + active/legacy shifts in one clean fast query
+      Shift.find({
+        $or: [
+          { isMasterShift: true, isActive: true },
+          { isMasterShift: false, isActive: true },
+          { isMasterShift: { $exists: false } },
+        ],
+      }).select('employeeId isMasterShift isActive shiftType shiftName shiftCategory isBrakeShift timeSlots startTime endTime employeeAssignment selectedEmployees')
+        .lean(),
+
       Leave.find({
         status: 'approved',
         $or: [
           { startDate: { $regex: `^${targetMonth}` } },
           { endDate: { $regex: `^${targetMonth}` } },
         ],
-      }).lean(),
-      Holiday.find({
-        $or: [
-          { fromDate: { $regex: `^${targetMonth}` } },
-          { toDate: { $regex: `^${targetMonth}` } },
-        ],
-      }).lean(),
-      AttendanceSummary.find({ month: targetMonth }).lean(),
-      (async () => {
-        try {
-          const RegReq = require('../models/AttendanceEditRequest');
-          return await RegReq.find({}).sort({ createdAt: -1 }).lean();
-        } catch (e) { return []; }
-      })(),
+      }).select('employeeId startDate endDate').lean(),
+
+      Holiday.find({})
+        .select('fromDate toDate name departments department isActive')
+        .lean(),
+
+      AttendanceSummary.find({ month: targetMonth, employeeId: { $in: empIds } })
+        .select('employeeId status').lean(),
+
+      // ✅ model top pe import karo — require() inside async hatao
+      AttendanceEditRequest.find({ employeeId: { $in: empIds } })
+        .select('employeeId status selectedDates createdAt')
+        .sort({ createdAt: -1 })
+        .limit(500)
+        .lean(),
     ]);
 
-    const masterShifts = allShifts.filter((s) => s.isMasterShift);
-
-    const empMap = {};
-    employees.forEach((e) => { empMap[e.employeeId] = e; });
-
-    // ── shiftMap (all formats) ──
+    // ── Master shift map + Employee shift map ──
+    const masterShiftMap = new Map();
     const shiftMap = {};
-    // 1) Legacy shifts first (can be overridden by modern assignments)
     allShifts.forEach((s) => {
-      if (s.employeeId && !s.isMasterShift) {
-        shiftMap[s.employeeId] = s;
+      if (s.isMasterShift) {
+        if (s.shiftType) masterShiftMap.set(String(s.shiftType).trim().toUpperCase(), s);
+        return;
       }
+      if (s.employeeId) shiftMap[s.employeeId] = s;
     });
-
-    // 2) Modern assignments with employeeAssignment (highest priority)
     allShifts.forEach((s) => {
       if (s.isMasterShift) return;
       if (s.employeeAssignment?.employeeId) {
-        const empId = s.employeeAssignment.employeeId;
-        const existing = shiftMap[empId];
-        if (!existing || s.isActive || !existing.employeeAssignment) {
-          shiftMap[empId] = s;
-        }
+        const id = s.employeeAssignment.employeeId;
+        if (!shiftMap[id] || s.isActive || !shiftMap[id].employeeAssignment) shiftMap[id] = s;
       }
-      if (Array.isArray(s.employeeAssignment?.selectedEmployees)) {
-        s.employeeAssignment.selectedEmployees.forEach((emp) => {
-          const empId = typeof emp === 'object' ? emp.employeeId : emp;
-          if (empId) shiftMap[empId] = s;
-        });
-      }
-      if (Array.isArray(s.selectedEmployees)) {
-        s.selectedEmployees.forEach((emp) => {
-          const empId = typeof emp === 'object' ? emp.employeeId : emp;
-          if (empId) shiftMap[empId] = s;
-        });
-      }
+      const addEmp = (emp) => {
+        const id = typeof emp === 'object' ? emp.employeeId : emp;
+        if (id) shiftMap[id] = s;
+      };
+      s.employeeAssignment?.selectedEmployees?.forEach(addEmp);
+      s.selectedEmployees?.forEach(addEmp);
     });
 
-    // ═══════════════════════════════════════════════
-    // ✅ HARDCODED SHIFT TIMES (yeh kaam karega)
-    // ═══════════════════════════════════════════════
-    const HARDCODED = {
-      "A":  { start: "07:00", end: "17:00" },
-      "B":  { start: "10:00", end: "19:00" },
-      "C":  { start: "11:00", end: "20:00" },
-      "D":  { start: "09:00", end: "21:00" },
-      "E":  { start: "07:00", end: "21:30" },
-      "F":  { start: "06:30", end: "22:00" },
-      "G":  { start: "16:00", end: "23:00" },
-      "H":  { start: "17:00", end: "22:00" },
-      "I":  { start: "18:00", end: "22:00" },
-      "J":  { start: "10:00", end: "22:00" },
-      "K":  { start: "10:00", end: "21:30" },
-      "L":  { start: "01:00", end: "12:00" },
-      "M":  { start: "08:00", end: "14:00" },
-      "N":  { start: "18:00", end: "23:00" },
-      "O":  { start: "17:00", end: "23:00" },
-      "P":  { start: "06:30", end: "17:00" },
-      "S":  { start: "06:30", end: "13:00" },
-      "BR": { start: "07:00", end: "21:30" },
-    };
+    const todayISTKey = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    const currentMonthIST = todayISTKey.slice(0, 7);
+    const defaultDateKeyForMonth = targetMonth === currentMonthIST ? todayISTKey : `${targetMonth}-01`;
 
-    const parseHM = (t) => {
-      if (!t) return null;
-      const m = String(t).trim().match(/(\d{1,2})[:.](\d{2})\s*(AM|PM|am|pm)?/i);
-      if (!m) return null;
-      let h = parseInt(m[1]);
-      const mn = parseInt(m[2]);
-      const ampm = m[3] ? m[3].toUpperCase() : null;
-      if (ampm === 'PM' && h < 12) h += 12;
-      if (ampm === 'AM' && h === 12) h = 0;
-      return { h, m: mn };
-    };
+    // ── Timings + hours (date/week/month-aware, precompiled per emp & week) ──
+    const timingCache = {};
+    const getShiftTimings = (employeeId, dateKey = null) => {
+      const effectiveDateKey = (typeof dateKey === 'string' && dateKey.length >= 10) ? dateKey.slice(0, 10) : defaultDateKeyForMonth;
+      const dayNum = parseInt(effectiveDateKey.slice(8, 10), 10) || 1;
+      const weekNum = Math.min(5, Math.ceil(dayNum / 7));
 
-    // ── getShiftTimings — BULLETPROOF ──
-    const getShiftTimings = (employeeId) => {
       const emp = empMap[employeeId];
       const assignment = shiftMap[employeeId];
+      const ea = assignment?.employeeAssignment || {};
+      const assignmentMode = ea.assignmentMode || 'standard';
+
+      const cacheKey = assignmentMode === 'weekly' ? `${employeeId}:w${weekNum}` : employeeId;
+      if (timingCache[cacheKey]) return timingCache[cacheKey];
 
       let start = null, end = null, shiftType = null;
 
-      // Priority 1: Assignment se timing
-      if (assignment) {
-        const empAssign = assignment.employeeAssignment || {};
-        if (empAssign.startTime && empAssign.endTime) {
-          start = String(empAssign.startTime).trim();
-          end = String(empAssign.endTime).trim();
-        } else if (empAssign.selectedTimeRange) {
-          const parts = String(empAssign.selectedTimeRange).split(/[-]| to /i).map(p => p.trim());
-          if (parts.length === 2) { start = parts[0]; end = parts[1]; }
+      const weekShift = (assignmentMode === 'weekly' && Array.isArray(ea.weekwiseShifts))
+        ? ea.weekwiseShifts.find(w => Number(w.week) === weekNum && w.shiftType)
+        : null;
+
+      if (weekShift) {
+        shiftType = String(weekShift.shiftType).trim().toUpperCase();
+        const wMaster = masterShiftMap.get(shiftType);
+        const parsed = parseTimeRangePartsGlobal(weekShift.timeRange, wMaster);
+        start = parsed.startTime;
+        end = parsed.endTime;
+      } else if (assignment) {
+        shiftType = assignment.shiftType || ea.shiftType;
+        const bMaster = shiftType ? masterShiftMap.get(String(shiftType).trim().toUpperCase()) : null;
+        if (ea.startTime && ea.endTime) {
+          start = String(ea.startTime).trim();
+          end = String(ea.endTime).trim();
+        } else if (ea.selectedTimeRange) {
+          const parsed = parseTimeRangePartsGlobal(ea.selectedTimeRange, bMaster || assignment);
+          start = parsed.startTime;
+          end = parsed.endTime;
         } else if (assignment.startTime && assignment.endTime) {
           start = String(assignment.startTime).trim();
           end = String(assignment.endTime).trim();
+        } else if (bMaster) {
+          const parsed = parseTimeRangePartsGlobal(null, bMaster);
+          start = parsed.startTime;
+          end = parsed.endTime;
         }
-        shiftType = assignment.shiftType || empAssign.shiftType;
       }
 
-      // Priority 2: shiftType from employee document
-      if (!shiftType && emp?.shiftType) {
-        shiftType = emp.shiftType;
+      if (!shiftType && emp?.shiftType) shiftType = emp.shiftType;
+      if ((!start || !end) && shiftType) {
+        const mShift = masterShiftMap.get(String(shiftType).trim().toUpperCase());
+        if (mShift) {
+          const parsed = parseTimeRangePartsGlobal(null, mShift);
+          start = start || parsed.startTime;
+          end = end || parsed.endTime;
+        }
       }
-
-      // Priority 3: HARDCODED map
       if ((!start || !end) && shiftType && HARDCODED[shiftType]) {
-        start = HARDCODED[shiftType].start;
-        end = HARDCODED[shiftType].end;
+        start = HARDCODED[shiftType].start; end = HARDCODED[shiftType].end;
       }
-
-      // Priority 4: Employee's own shiftStart/shiftEnd
       if (!start && emp?.shiftStart) start = emp.shiftStart;
       if (!end && emp?.shiftEnd) end = emp.shiftEnd;
-
       if (!start) start = '09:00';
       if (!end) end = '18:00';
 
       const st = parseHM(start) || { h: 9, m: 0 };
       const en = parseHM(end) || { h: 18, m: 0 };
-
-      const formattedStart = `${String(st.h).padStart(2, '0')}:${String(st.m).padStart(2, '0')}`;
-      const formattedEnd = `${String(en.h).padStart(2, '0')}:${String(en.m).padStart(2, '0')}`;
-
-      return { start: formattedStart, end: formattedEnd, rawStart: start, rawEnd: end, startHour: st.h, startMinute: st.m, endHour: en.h, endMinute: en.m, shiftType };
+      const result = {
+        start: `${String(st.h).padStart(2,'0')}:${String(st.m).padStart(2,'0')}`,
+        end: `${String(en.h).padStart(2,'0')}:${String(en.m).padStart(2,'0')}`,
+        startHour: st.h, startMinute: st.m, endHour: en.h, endMinute: en.m,
+        shiftType,
+        assignmentMode,
+        weekNum,
+      };
+      timingCache[cacheKey] = result;
+      return result;
     };
 
-    const getShiftHours = (employeeId) => {
-      const t = getShiftTimings(employeeId);
-      if (t && t.startHour !== undefined && t.endHour !== undefined) {
-        let sm = t.startHour * 60 + t.startMinute;
-        let em = t.endHour * 60 + t.endMinute;
-        if (em <= sm) em += 24 * 60;
-        const h = (em - sm) / 60;
-        if (h > 0 && h < 24) return Number(h.toFixed(2));
-      }
-      const emp = empMap[employeeId];
-      if (emp?.shiftHours > 0) return emp.shiftHours;
-      return 9;
+    const hoursCache = {};
+    const getShiftHours = (employeeId, dateKey = null) => {
+      const t = getShiftTimings(employeeId, dateKey);
+      const cacheKey = t.assignmentMode === 'weekly' ? `${employeeId}:w${t.weekNum}` : employeeId;
+      if (hoursCache[cacheKey] !== undefined) return hoursCache[cacheKey];
+      let sm = t.startHour * 60 + t.startMinute;
+      let em = t.endHour * 60 + t.endMinute;
+      if (em <= sm) em += 1440;
+      const h = (em - sm) / 60;
+      const out = (h > 0 && h < 24) ? +h.toFixed(2) : (empMap[employeeId]?.shiftHours > 0 ? empMap[employeeId].shiftHours : 9);
+      hoursCache[cacheKey] = out;
+      return out;
     };
 
-    const getDayType = (hours, shiftHrs) => {
-      return calculateShiftDayType(hours, shiftHrs);
-    };
-
-    const summaryMap = {};
-    summaries.forEach((s) => { summaryMap[s.employeeId] = s; });
-
+    // ── Group attendance by emp (single pass) ──
     const attendanceByEmp = {};
-    attendanceRecords.forEach((rec) => {
-      if (!rec.employeeId || !rec.checkInTime) return;
-      if (!attendanceByEmp[rec.employeeId]) attendanceByEmp[rec.employeeId] = {};
+    for (const rec of attendanceRecords) {
+      if (!rec.employeeId || !rec.checkInTime) continue;
       const dateKey = new Date(rec.checkInTime).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
-      if (!attendanceByEmp[rec.employeeId][dateKey]) attendanceByEmp[rec.employeeId][dateKey] = [];
-      attendanceByEmp[rec.employeeId][dateKey].push(rec);
-    });
+      (attendanceByEmp[rec.employeeId] ??= {});
+      (attendanceByEmp[rec.employeeId][dateKey] ??= []).push(rec);
+    }
 
-    // ── Enrich ──
+    const summaryMap = Object.fromEntries(summaries.map(s => [s.employeeId, s]));
+
+    // ── Enrich (per-date shift aware) ──
     const enrichedEmployees = employees.map((emp) => {
       const empId = emp.employeeId;
       const shiftHrs = getShiftHours(empId);
       const timings = getShiftTimings(empId);
+      const assignment = shiftMap[empId];
+      const ea = assignment?.employeeAssignment || {};
       const dailyRecords = attendanceByEmp[empId] || {};
 
       let presentDays = 0, halfDays = 0, lateDays = 0;
       let onsiteDays = 0, remoteDays = 0, totalOT = 0, totalHours = 0;
-      let latestRecord = null, latestCheckInDate = null;
+      let latestRecord = null, latestCheckInDate = null, latestDateKey = null;
 
-      Object.entries(dailyRecords).forEach(([dateKey, recs]) => {
-        let maxHours = 0;
-        let bestRec = recs[0];
-        recs.forEach(r => {
+      for (const dateKey in dailyRecords) {
+        const recs = dailyRecords[dateKey];
+        const dayTimings = getShiftTimings(empId, dateKey);
+        const dayShiftHrs = getShiftHours(empId, dateKey);
+
+        let maxHours = 0, bestRec = recs[0];
+        for (const r of recs) {
           const h = r.totalHours || r.hours || 0;
-          if (h >= maxHours) {
-            maxHours = h;
-            bestRec = r;
-          }
-        });
-        const dayType = getDayType(maxHours, shiftHrs);
-
+          if (h >= maxHours) { maxHours = h; bestRec = r; }
+        }
+        const dayType = calculateShiftDayType(maxHours, dayShiftHrs);
         if (dayType === 'full') presentDays++;
         else if (dayType === 'half') halfDays++;
-
         totalHours += maxHours;
 
-        // Late check (15 min grace)
-        if (bestRec && bestRec.checkInTime) {
+        if (bestRec?.checkInTime) {
           const checkIn = new Date(bestRec.checkInTime);
           const shiftStart = new Date(checkIn);
-          shiftStart.setHours(timings.startHour, timings.startMinute, 0, 0);
-          const diffMin = (checkIn - shiftStart) / 60000;
-          if (diffMin > 15) lateDays++;
+          shiftStart.setHours(dayTimings.startHour, dayTimings.startMinute, 0, 0);
+          if ((checkIn - shiftStart) / 60000 > 15) lateDays++;
         }
-
         if (bestRec && (bestRec.reason === 'Onsite' || bestRec.onsite)) onsiteDays++;
-        if (bestRec && bestRec.reason === 'Work From Home') remoteDays++;
-
-        const ot = maxHours - shiftHrs;
+        if (bestRec?.reason === 'Work From Home') remoteDays++;
+        const ot = maxHours - dayShiftHrs;
         if (ot > 0.5) totalOT += ot;
 
-        const recDate = bestRec ? new Date(bestRec.checkInTime) : null;
-        if (recDate && (!latestCheckInDate || recDate > latestCheckInDate)) {
-          latestCheckInDate = recDate;
-          latestRecord = bestRec;
+        if (bestRec) {
+          const recDate = new Date(bestRec.checkInTime);
+          if (!latestCheckInDate || recDate > latestCheckInDate) {
+            latestCheckInDate = recDate;
+            latestRecord = bestRec;
+            latestDateKey = dateKey;
+          }
         }
-      });
+      }
 
       const workingDays = presentDays + halfDays * 0.5;
       const summary = summaryMap[empId] || {};
 
-      // Latest status
-      let latestStatus = 'absent';
-      let latestStatusMessage = 'No Attendance';
-      let latestStatusIcon = '❌';
-      let latestStatusColor = 'text-red-600 bg-red-50 border-red-100';
+      let latestStatus = 'absent', latestStatusMessage = 'No Attendance',
+          latestStatusIcon = '❌', latestStatusColor = 'text-red-600 bg-red-50 border-red-100';
 
       if (latestRecord) {
+        const latestTimings = getShiftTimings(empId, latestDateKey);
+        const latestShiftHrs = getShiftHours(empId, latestDateKey);
         const checkIn = new Date(latestRecord.checkInTime);
         const checkOut = latestRecord.checkOutTime ? new Date(latestRecord.checkOutTime) : null;
         const hours = latestRecord.totalHours || latestRecord.hours || 0;
         const shiftStart = new Date(checkIn);
-        shiftStart.setHours(timings.startHour, timings.startMinute, 0, 0);
-
-        const diffMin = (checkIn - shiftStart) / (1000 * 60);
-        const fullDayThreshold = shiftHrs * 0.85;
+        shiftStart.setHours(latestTimings.startHour, latestTimings.startMinute, 0, 0);
+        const diffMin = (checkIn - shiftStart) / 60000;
+        const fullDayThreshold = latestShiftHrs * 0.85;
 
         if (checkIn && !checkOut) {
-          latestStatus = 'single_punch';
-          latestStatusMessage = 'Single Punch';
-          latestStatusIcon = '📤';
+          latestStatus = 'single_punch'; latestStatusMessage = 'Single Punch'; latestStatusIcon = '📤';
           latestStatusColor = 'text-purple-700 bg-purple-50 border-purple-200';
         } else if (checkOut && hours < fullDayThreshold && hours > 0) {
-          latestStatus = 'early_logout';
-          latestStatusMessage = 'Early Logout';
-          latestStatusIcon = '⏳';
+          latestStatus = 'early_logout'; latestStatusMessage = 'Early Logout'; latestStatusIcon = '⏳';
           latestStatusColor = 'text-orange-700 bg-orange-50 border-orange-200';
         } else if (diffMin >= 60) {
-          latestStatus = 'half_day';
-          latestStatusMessage = 'Half Day';
-          latestStatusIcon = '🌓';
+          latestStatus = 'half_day'; latestStatusMessage = 'Half Day'; latestStatusIcon = '🌓';
           latestStatusColor = 'text-amber-700 bg-amber-50 border-amber-200';
         } else if (diffMin > 15) {
-          latestStatus = 'late';
-          latestStatusMessage = 'Late';
-          latestStatusIcon = '⏰';
+          latestStatus = 'late'; latestStatusMessage = 'Late'; latestStatusIcon = '⏰';
           latestStatusColor = 'text-orange-600 bg-orange-50 border-orange-200';
         } else if (hours >= fullDayThreshold) {
-          latestStatus = 'full_day';
-          latestStatusMessage = 'Full Day';
-          latestStatusIcon = '✅';
+          latestStatus = 'full_day'; latestStatusMessage = 'Full Day'; latestStatusIcon = '✅';
           latestStatusColor = 'text-emerald-700 bg-emerald-50 border-emerald-200';
         } else {
-          latestStatus = 'present';
-          latestStatusMessage = 'Present';
-          latestStatusIcon = '📌';
+          latestStatus = 'present'; latestStatusMessage = 'Present'; latestStatusIcon = '📌';
           latestStatusColor = 'text-blue-700 bg-blue-50 border-blue-200';
         }
       }
 
       return {
-        employeeId: empId,
-        name: emp.name,
+        employeeId: empId, name: emp.name,
         department: emp.department || '-',
         designation: emp.role || emp.designation || '-',
-        month: targetMonth,
-        shiftHours: shiftHrs,
-        shiftStart: timings.start,
-        shiftEnd: timings.end,
-        shiftType: timings.shiftType,
-        presentDays,
-        fullDays: presentDays,
-        halfDays,
-        workingDays: Number(workingDays.toFixed(1)),
-        lateDays,
-        onsiteDays,
-        remoteDays,
-        overTimeHours: Number(totalOT.toFixed(2)),
+        weekOffDay: emp.weekOffDay || 'Sunday',
+        month: targetMonth, shiftHours: shiftHrs,
+        shiftStart: timings.start, shiftEnd: timings.end, shiftType: timings.shiftType,
+        assignmentMode: ea.assignmentMode || 'standard',
+        weekwiseShifts: Array.isArray(ea.weekwiseShifts) ? ea.weekwiseShifts : [],
+        selectedMonths: Array.isArray(ea.selectedMonths) ? ea.selectedMonths : [],
+        fromDate: ea.fromDate || null,
+        toDate: ea.toDate || null,
+        presentDays, fullDays: presentDays, halfDays,
+        workingDays: +workingDays.toFixed(1),
+        lateDays, onsiteDays, remoteDays,
+        overTimeHours: +totalOT.toFixed(2),
         overTimeFormatted: `${Math.floor(totalOT)}h ${Math.round((totalOT % 1) * 60)}m`,
-        totalHours: Number(totalHours.toFixed(2)),
+        totalHours: +totalHours.toFixed(2),
         totalHoursFormatted: `${Math.floor(totalHours)}h ${Math.round((totalHours % 1) * 60)}m`,
-        latestStatus,
-        latestStatusMessage,
-        latestStatusIcon,
-        latestStatusColor,
+        latestStatus, latestStatusMessage, latestStatusIcon, latestStatusColor,
         latestCheckInTime: latestRecord?.checkInTime || null,
         latestCheckOutTime: latestRecord?.checkOutTime || null,
         latestHours: latestRecord ? (latestRecord.totalHours || latestRecord.hours || 0) : 0,
@@ -12275,50 +12373,60 @@ exports.getSummaryPageData = async (req, res) => {
       };
     });
 
-    const performers = enrichedEmployees
-      .map((e) => {
-        const expected = e.workingDays || 1;
-        const perf = expected > 0 ? Math.min(100, Math.round((e.presentDays / expected) * 100)) : 0;
-        return {
-          employeeId: e.employeeId,
-          employeeCode: e.employeeId,
-          name: e.name,
-          department: e.department,
-          presentDays: e.presentDays,
-          expectedWorkingDays: e.workingDays,
-          totalWorkingDays: e.workingDays,
-          lateDays: e.lateDays,
-          lateComingDays: e.lateDays,
-          overtimeHours: e.overTimeHours,
-          actualWorkingHours: e.overTimeHours,
-          performancePercentage: perf,
-          rate: perf,
-        };
-      })
-      .sort((a, b) => b.performancePercentage - a.performancePercentage);
+    // ── ✅ Performers sirf tab jab maanga ho (heavy section) ──
+    let topPerformers = [], allPerformers = [];
+    if (includePerformers === 'true') {
+      allPerformers = enrichedEmployees
+        .map((e) => {
+          const expected = e.workingDays || 1;
+          const perf = expected > 0 ? Math.min(100, Math.round((e.presentDays / expected) * 100)) : 0;
+          return {
+            employeeId: e.employeeId, employeeCode: e.employeeId,
+            name: e.name, department: e.department,
+            presentDays: e.presentDays,
+            expectedWorkingDays: e.workingDays, totalWorkingDays: e.workingDays,
+            lateDays: e.lateDays, lateComingDays: e.lateDays,
+            overtimeHours: e.overTimeHours, actualWorkingHours: e.overTimeHours,
+            performancePercentage: perf, rate: perf,
+          };
+        })
+        .sort((a, b) => b.performancePercentage - a.performancePercentage);
+      topPerformers = allPerformers.slice(0, 10);
+    }
 
-    const topPerformers = performers.slice(0, 10);
     const zeroAttendance = enrichedEmployees.filter((e) => e.presentDays === 0);
+    const holidaysInMonth = holidays.filter((h) =>
+      String(h.fromDate || '').startsWith(targetMonth) || String(h.toDate || '').startsWith(targetMonth)
+    );
 
-    const departments = [...new Set(employees.map((e) => e.department).filter(Boolean))].sort();
-    const designations = [...new Set(employees.map((e) => e.role || e.designation).filter(Boolean))].sort();
-
-    res.json({
+    const response = {
       success: true,
       month: targetMonth,
       meta: {
-        totalEmployees: enrichedEmployees.length,
+        totalEmployees,                         // ✅ total count
+        page: pageNum,
+        limit: pageSize,
+        totalPages: Math.ceil(totalEmployees / pageSize),
+        hasNextPage: pageNum * pageSize < totalEmployees,
+        hasPrevPage: pageNum > 1,
         totalRecords: attendanceRecords.length,
-        holidays: holidays.length,
-        departments,
-        designations,
+        holidays: holidaysInMonth.length,
+        departments: [...new Set(employees.map(e => e.department).filter(Boolean))].sort(),
+        designations: [...new Set(employees.map(e => e.role || e.designation).filter(Boolean))].sort(),
       },
       employees: enrichedEmployees,
       topPerformers,
-      allPerformers: performers,
+      allPerformers,
       zeroAttendance,
       regularizationRequests,
-    });
+      holidaysList: holidays,
+    };
+
+    summaryCache.set(cacheKey, response);
+    const elapsed = Number(process.hrtime.bigint() - reqStart) / 1e6;
+    res.set('X-Cache', 'MISS');
+    res.set('X-Response-Time', `${elapsed.toFixed(2)}ms`);
+    res.json(response);
 
   } catch (error) {
     console.error('❌ getSummaryPageData error:', error);
@@ -12407,26 +12515,43 @@ exports.updatePayrollStatus = async (req, res) => {
 // =========================================================================
 // 🚀 BULK UPDATE ATTENDANCE (1-Click Bulk Save for Attendance Modal)
 // =========================================================================
+
 exports.bulkUpdateAttendance = async (req, res) => {
   try {
-    const { employeeId, month, updates } = req.body;
+    const { employeeId, month, updates, actionType, comment } = req.body;
 
-    if (!employeeId || !Array.isArray(updates) || updates.length === 0) {
+    const hasEmployeeId = employeeId || (Array.isArray(updates) && updates.length > 0 && updates.every(u => u.employeeId));
+    if (!hasEmployeeId || !Array.isArray(updates) || updates.length === 0) {
       return res.status(400).json({
         success: false,
-        message: 'employeeId and a non-empty updates array are required'
+        message: 'employeeId (or per-update employeeId) and a non-empty updates array are required'
       });
     }
 
     const Attendance = require("../models/Attendance");
     const Employee = require("../models/Employee");
     const Shift = require("../models/Shift");
+    const WeekOff = require("../models/WeekOff");
+    const AttendanceBackup = require("../models/AttendanceBackup");
 
-    const emp = await Employee.findOne({ employeeId });
+    // Fetch all week-off records to guard week-off dates
+    const weekOffRecords = await WeekOff.find().sort({ createdAt: -1 }).lean();
     const allShifts = await Shift.find({});
     const masterShifts = allShifts.filter(s => s.isMasterShift);
-    const shiftInfo = getEmployeeShift(employeeId, allShifts, masterShifts, emp);
-    const shiftDuration = (shiftInfo?.duration && !isNaN(shiftInfo.duration)) ? shiftInfo.duration : (emp?.shiftHours || 9);
+
+    // Employee cache
+    const empCache = {};
+    const getEmpCached = async (empId) => {
+      if (!empId) return null;
+      if (!empCache[empId]) {
+        empCache[empId] = await Employee.findOne({ employeeId: empId });
+      }
+      return empCache[empId];
+    };
+
+    const primaryEmp = employeeId ? await getEmpCached(employeeId) : null;
+    const shiftInfo = primaryEmp ? getEmployeeShift(employeeId, allShifts, masterShifts, primaryEmp) : null;
+    const defaultShiftDuration = (shiftInfo?.duration && !isNaN(shiftInfo.duration)) ? shiftInfo.duration : (primaryEmp?.shiftHours || 9);
 
     const sanitizeDateTime = (str) => {
       if (!str) return null;
@@ -12453,10 +12578,16 @@ exports.bulkUpdateAttendance = async (req, res) => {
     };
 
     let updatedCount = 0;
+    let skippedWeekoffsCount = 0;
     let targetMonth = month;
+    const backupRecordsList = [];
+    const batchId = `backup_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
 
     for (const item of updates) {
-      const { attendanceId, date, hours, region, reason, checkInTime, checkOutTime, comment } = item;
+      const currentEmpId = item.employeeId || employeeId;
+      const currentEmp = await getEmpCached(currentEmpId);
+
+      const { attendanceId, date, hours, region, reason, checkInTime, checkOutTime, comment: itemComment } = item;
       const sanitizedCheckIn = sanitizeDateTime(checkInTime);
       const sanitizedCheckOut = sanitizeDateTime(checkOutTime);
 
@@ -12465,6 +12596,18 @@ exports.bulkUpdateAttendance = async (req, res) => {
 
       let newCheckOut = sanitizedCheckOut ? new Date(sanitizedCheckOut) : null;
       if (newCheckOut && isNaN(newCheckOut.getTime())) newCheckOut = null;
+
+      // Determine date string key first so week-wise/monthly/date-range shift resolves accurately
+      let dateKey = date ? String(date).slice(0, 10) : "";
+      if (!dateKey && newCheckIn) {
+        const y = newCheckIn.getFullYear();
+        const m = String(newCheckIn.getMonth() + 1).padStart(2, '0');
+        const d = String(newCheckIn.getDate()).padStart(2, '0');
+        dateKey = `${y}-${m}-${d}`;
+      }
+
+      const currentShiftInfo = currentEmp ? getEmployeeShift(currentEmpId, allShifts, masterShifts, currentEmp, dateKey || null) : shiftInfo;
+      const shiftDuration = (currentShiftInfo?.duration && !isNaN(currentShiftInfo.duration)) ? currentShiftInfo.duration : (currentEmp?.shiftHours || defaultShiftDuration);
 
       let totalHours = parseHoursToDecimal(hours);
       if (newCheckIn && newCheckOut) {
@@ -12478,19 +12621,84 @@ exports.bulkUpdateAttendance = async (req, res) => {
         totalHours = shiftDuration;
       }
 
-      if (!targetMonth && newCheckIn) {
-        targetMonth = `${newCheckIn.getFullYear()}-${String(newCheckIn.getMonth() + 1).padStart(2, "0")}`;
-      } else if (!targetMonth && date) {
-        targetMonth = String(date).slice(0, 7);
+      if (!targetMonth) {
+        if (dateKey) targetMonth = dateKey.slice(0, 7);
+        else if (newCheckIn) targetMonth = `${newCheckIn.getFullYear()}-${String(newCheckIn.getMonth() + 1).padStart(2, "0")}`;
       }
 
-      if (attendanceId) {
+      const itemMonth = (dateKey ? dateKey.slice(0, 7) : targetMonth) || month;
+
+      // 🛡️ WEEK-OFF CHECK: Do NOT update data on week-off days!
+      const employeeWeekOffDates = getEmployeeWeekOffDatesForMonth(currentEmpId, itemMonth, weekOffRecords, currentEmp);
+
+      // Check for existing record by ID or by employeeId + dateKey
+      let existingRecord = null;
+      if (attendanceId && mongoose.Types.ObjectId.isValid(attendanceId)) {
+        existingRecord = await Attendance.findById(attendanceId);
+        if (!dateKey && existingRecord?.checkInTime) {
+          const recDate = new Date(existingRecord.checkInTime);
+          dateKey = `${recDate.getFullYear()}-${String(recDate.getMonth() + 1).padStart(2, '0')}-${String(recDate.getDate()).padStart(2, '0')}`;
+        }
+      }
+
+      const sDay = dateKey ? new Date(dateKey) : null;
+      if (sDay) sDay.setHours(0, 0, 0, 0);
+      const eDay = dateKey ? new Date(dateKey) : null;
+      if (eDay) eDay.setHours(23, 59, 59, 999);
+
+      const dayRecords = (dateKey && sDay && eDay) ? await Attendance.find({
+        employeeId: currentEmpId,
+        checkInTime: { $gte: sDay, $lte: eDay }
+      }).lean() : [];
+
+      if (!existingRecord && dayRecords.length > 0) {
+        existingRecord = await Attendance.findById(dayRecords[0]._id);
+      }
+
+      if (dateKey && employeeWeekOffDates.includes(dateKey)) {
+        console.log(`🛡️ [bulkUpdateAttendance] Protected Week-Off Date skipped: ${dateKey} for employee ${currentEmpId}`);
+        skippedWeekoffsCount++;
+        continue; // ⛔ SKIP: Never update or overwrite week-offs during bulk update
+      }
+
+      // Determine punch type for backup tracking
+      let punchType = "regular";
+      const isNewRecord = !existingRecord && dayRecords.length === 0;
+
+      if (dayRecords.length > 1) {
+        punchType = "multi_punch";
+      } else if (existingRecord) {
+        if (existingRecord.status === "single_punch" || (existingRecord.checkInTime && !existingRecord.checkOutTime)) {
+          punchType = "single_punch";
+        } else {
+          punchType = "regular";
+        }
+      } else if (isNewRecord) {
+        punchType = "absent_created";
+      }
+
+      const backupEntry = {
+        attendanceId: existingRecord ? existingRecord._id : null,
+        employeeId: currentEmpId,
+        employeeName: currentEmp ? currentEmp.name : (existingRecord?.name || ""),
+        date: dateKey,
+        isNewRecord,
+        punchType,
+        previousData: existingRecord ? (existingRecord.toObject ? existingRecord.toObject() : existingRecord) : null,
+        allExistingDayRecords: dayRecords,
+        updatedData: null
+      };
+      backupRecordsList.push(backupEntry);
+
+      // Perform update or create
+      if (existingRecord) {
+        const targetId = existingRecord._id;
         const updateData = {
           totalHours,
           hours: totalHours,
-          reason: reason || "Onsite",
-          comment: comment || "Bulk updated by Admin",
-          status: newCheckOut ? "checked-out" : "checked-in",
+          reason: reason || existingRecord.reason || "Onsite",
+          comment: itemComment || comment || "Bulk updated by Admin",
+          status: newCheckOut ? "checked-out" : (existingRecord.status || "checked-in"),
           onsite: reason === "Onsite",
           dayType: calculateShiftDayType(totalHours, shiftDuration),
           updatedAt: new Date()
@@ -12499,73 +12707,77 @@ exports.bulkUpdateAttendance = async (req, res) => {
         if (newCheckOut) updateData.checkOutTime = newCheckOut;
         if (region !== undefined) updateData.region = region;
 
-        await Attendance.findByIdAndUpdate(attendanceId, updateData, { new: true, runValidators: false });
+        const updatedDoc = await Attendance.findByIdAndUpdate(targetId, updateData, { new: true, runValidators: false });
+        backupEntry.attendanceId = targetId;
+        backupEntry.updatedData = updatedDoc ? (updatedDoc.toObject ? updatedDoc.toObject() : updatedDoc) : updateData;
         updatedCount++;
-      } else if (date) {
-        const effectiveCheckIn = newCheckIn || (shiftInfo.startTime ? new Date(`${date}T${shiftInfo.startTime}:00+05:30`) : new Date(`${date}T09:00:00+05:30`));
-        const effectiveCheckOut = newCheckOut || (shiftInfo.endTime ? new Date(`${date}T${shiftInfo.endTime}:00+05:30`) : new Date(`${date}T18:00:00+05:30`));
+      } else if (dateKey) {
+        const effectiveCheckIn = newCheckIn || (currentShiftInfo?.startTime ? new Date(`${dateKey}T${currentShiftInfo.startTime}:00+05:30`) : new Date(`${dateKey}T09:00:00+05:30`));
+        const effectiveCheckOut = newCheckOut || (currentShiftInfo?.endTime ? new Date(`${dateKey}T${currentShiftInfo.endTime}:00+05:30`) : new Date(`${dateKey}T18:00:00+05:30`));
 
-        const startOfDay = new Date(date);
-        startOfDay.setHours(0, 0, 0, 0);
-        const endOfDay = new Date(date);
-        endOfDay.setHours(23, 59, 59, 999);
-
-        const existingRecord = await Attendance.findOne({
-          employeeId,
-          checkInTime: { $gte: startOfDay, $lte: endOfDay }
+        const createdDoc = await Attendance.create({
+          employeeId: currentEmpId,
+          employeeEmail: currentEmp ? currentEmp.email : "",
+          name: currentEmp ? currentEmp.name : "",
+          checkInTime: effectiveCheckIn,
+          checkOutTime: effectiveCheckOut,
+          totalHours,
+          hours: totalHours,
+          reason: reason || "Onsite",
+          comment: itemComment || comment || "Bulk updated by Admin",
+          status: effectiveCheckOut ? "checked-out" : "checked-in",
+          onsite: reason === "Onsite",
+          dayType: calculateShiftDayType(totalHours, shiftDuration)
         });
 
-        if (existingRecord) {
-          await Attendance.findByIdAndUpdate(existingRecord._id, {
-            totalHours,
-            hours: totalHours,
-            reason: reason || "Onsite",
-            comment: comment || "Bulk updated by Admin",
-            checkInTime: effectiveCheckIn,
-            checkOutTime: effectiveCheckOut,
-            status: effectiveCheckOut ? "checked-out" : "checked-in",
-            onsite: reason === "Onsite",
-            dayType: calculateShiftDayType(totalHours, shiftDuration),
-            updatedAt: new Date()
-          });
-        } else {
-          await Attendance.create({
-            employeeId,
-            employeeEmail: emp ? emp.email : "",
-            name: emp ? emp.name : "",
-            checkInTime: effectiveCheckIn,
-            checkOutTime: effectiveCheckOut,
-            totalHours,
-            hours: totalHours,
-            reason: reason || "Onsite",
-            comment: comment || "Bulk updated by Admin",
-            status: effectiveCheckOut ? "checked-out" : "checked-in",
-            onsite: reason === "Onsite",
-            dayType: calculateShiftDayType(totalHours, shiftDuration)
-          });
-        }
+        backupEntry.attendanceId = createdDoc._id;
+        backupEntry.updatedData = createdDoc.toObject ? createdDoc.toObject() : createdDoc;
         updatedCount++;
       }
     }
 
+    // 💾 SAVE DATABASE BACKUP (Safe & Non-blocking)
+    try {
+      if (backupRecordsList.length > 0) {
+        await AttendanceBackup.create({
+          batchId,
+          batchName: `${actionType || 'Bulk Update'} (${employeeId || 'Multi'} - ${targetMonth || month || 'General'})`,
+          employeeId: employeeId || null,
+          employeeName: primaryEmp ? primaryEmp.name : "",
+          month: targetMonth || month,
+          actionType: actionType || "bulk_update",
+          comment: comment || "Bulk updated by Admin",
+          totalRecords: backupRecordsList.length,
+          skippedWeekoffs: skippedWeekoffsCount,
+          records: backupRecordsList
+        });
+      }
+    } catch (bErr) {
+      console.warn("⚠️ Failed to write AttendanceBackup (non-fatal):", bErr.message);
+    }
+
+    // 🔄 Immediately delete cached AttendanceSummary for the month and recalculate fresh
     if (targetMonth) {
       try {
+        const AttendanceSummary = require("../models/AttendanceSummary");
+        await AttendanceSummary.deleteMany({ month: targetMonth });
         await exports.calculateSummary(
-          null,
-          null,
-          targetMonth,
-          null,
-          true
+          { body: { month: targetMonth } },
+          { json: () => { } }
         );
       } catch (err) {
         console.warn("⚠️ calculateSummary warning after bulkUpdateAttendance:", err.message);
       }
     }
 
+    summaryCache.flushAll();
+
     return res.json({
       success: true,
-      message: `Successfully updated ${updatedCount} attendance records`,
-      count: updatedCount
+      message: `Successfully updated ${updatedCount} attendance records (${skippedWeekoffsCount} week-off days skipped and preserved).`,
+      count: updatedCount,
+      skippedWeekoffs: skippedWeekoffsCount,
+      batchId
     });
 
   } catch (error) {
@@ -12573,7 +12785,6 @@ exports.bulkUpdateAttendance = async (req, res) => {
     return res.status(500).json({ success: false, message: error.message });
   }
 };
-
 
 
 // =========================================================================
@@ -12983,9 +13194,6 @@ exports.bulkUpdateAttendance = async (req, res) => {
 
 
 
-// =========================================================================
-// 🔄 RESTORE ATTENDANCE BACKUP (Revert Bulk Update)
-// =========================================================================
 exports.restoreAttendanceBackup = async (req, res) => {
   try {
     const { batchId, backupId, restoredBy } = req.body;
@@ -13092,6 +13300,8 @@ exports.restoreAttendanceBackup = async (req, res) => {
         console.warn("⚠️ calculateSummary warning after restore:", sumErr.message);
       }
     }
+
+    summaryCache.flushAll();
 
     return res.json({
       success: true,

@@ -892,7 +892,17 @@ const WeekOff = require("../models/WeekOff");
 const Attendance = require("../models/Attendance");
 const Leave = require("../models/Leave");
 const { sendPushToUser } = require("./notification.controller");
-const { clearWorkspaceCache } = require("./workTypeController");
+const { clearWorkspaceCache: rawClearWorkspaceCache } = require("./workTypeController");
+
+const clearWorkspaceCache = () => {
+  try { rawClearWorkspaceCache(); } catch (e) {}
+  try {
+    const summaryCtrl = require("./attendanceSummary.controller");
+    if (typeof summaryCtrl.clearSummaryCache === "function") {
+      summaryCtrl.clearSummaryCache();
+    }
+  } catch (e) {}
+};
 
 console.log("✅ Shift Controller Loaded");
 
@@ -2103,8 +2113,9 @@ exports.getShiftForEmployee = async (req, res) => {
       });
     }
 
-    // 2. If Employee has shiftType in Employee document, ensure Shift collection matches!
-    if (employee && employee.shiftType) {
+    // 2. If Employee has shiftType in Employee document, ensure Shift collection matches (never overwrite weekly/monthly schedules)
+    const eaMode = employeeShift?.employeeAssignment?.assignmentMode;
+    if (employee && employee.shiftType && !['weekly', 'monthly'].includes(eaMode)) {
       const scheduledChange = employeeShift?.employeeAssignment?.scheduledChange;
       // If no assignment exists, OR if shiftType in Employee collection was updated and differs from assignment (without future scheduled change)
       if (!employeeShift || (employeeShift.shiftType !== employee.shiftType && !scheduledChange)) {
@@ -2121,21 +2132,80 @@ exports.getShiftForEmployee = async (req, res) => {
       });
     }
 
+    const ea = employeeShift.employeeAssignment || {};
+    const assignmentMode = ea.assignmentMode || 'standard';
+    const weekwiseShifts = Array.isArray(ea.weekwiseShifts) ? ea.weekwiseShifts : [];
+
+    // Resolve target date (IST) for week-wise shift auto-selection
+    const reqDateStr = typeof req.query.date === "string" && /^\d{4}-\d{2}-\d{2}/.test(req.query.date.trim())
+      ? req.query.date.trim().slice(0, 10)
+      : new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+    const targetDayNum = parseInt(reqDateStr.slice(8, 10), 10) || 1;
+    const currentWeek = Math.min(5, Math.ceil(targetDayNum / 7));
+
     let responseData = {
       _id: employeeShift._id,
       shiftType: employeeShift.shiftType,
       shiftName: employeeShift.shiftName || `Shift ${employeeShift.shiftType}`,
       shiftCategory: employeeShift.shiftCategory || 'Regular',
       isBrakeShift: employeeShift.isBrakeShift || false,
-      isAssigned: true
+      isAssigned: true,
+      assignmentMode,
+      weekwiseShifts,
+      selectedMonths: Array.isArray(ea.selectedMonths) ? ea.selectedMonths : [],
+      fromDate: ea.fromDate || null,
+      toDate: ea.toDate || null,
+      currentWeek,
     };
 
-    if (employeeShift.employeeAssignment) {
+    const parseRangeEdges = (rawRange, masterObj = null) => {
+      if (masterObj?.isBrakeShift && Array.isArray(masterObj.timeSlots) && masterObj.timeSlots.length >= 2) {
+        const p1 = String(masterObj.timeSlots[0]?.timeRange || "").split(/[-]| to /i).map(s => s.trim());
+        const p2 = String(masterObj.timeSlots[1]?.timeRange || "").split(/[-]| to /i).map(s => s.trim());
+        if (p1[0] && p2[p2.length - 1]) {
+          return { start: p1[0], end: p2[p2.length - 1] };
+        }
+      }
+      if (rawRange) {
+        const parts = String(rawRange).split(/[-]| to /i).map(s => s.trim()).filter(Boolean);
+        if (parts.length >= 2) {
+          return { start: parts[0], end: parts[parts.length - 1] };
+        }
+      }
+      return { start: "10:00", end: "19:00" };
+    };
+
+    const weekShift = assignmentMode === 'weekly'
+      ? weekwiseShifts.find((w) => Number(w.week) === currentWeek && w.shiftType)
+      : null;
+
+    if (weekShift) {
+      const wType = String(weekShift.shiftType).toUpperCase().trim();
+      const { masterShift: wMaster, timeRange: wMasterRange, description: wMasterDesc } = await getMasterShiftDetails(wType);
+      const effectiveRange = (wMasterRange && wMasterRange !== "Not specified")
+        ? wMasterRange
+        : (weekShift.timeRange && weekShift.timeRange !== "Not specified" ? weekShift.timeRange : "10:00 - 19:00");
+      const { start, end } = parseRangeEdges(effectiveRange, wMaster);
+
+      responseData.shiftType = wType;
+      responseData.shiftName = wMaster?.shiftName || weekShift.shiftName || `Shift ${wType}`;
+      responseData.shiftCategory = wMaster?.shiftCategory || responseData.shiftCategory;
+      responseData.isBrakeShift = Boolean(wMaster?.isBrakeShift);
+      responseData.startTime = start;
+      responseData.endTime = end;
+      responseData.timeRange = effectiveRange;
+      responseData.description = wMasterDesc && wMasterDesc !== "No description"
+        ? `${wMasterDesc} (Week ${currentWeek})`
+        : `Week ${currentWeek} Shift`;
+      responseData.assignedDate = ea.assignedDate;
+      responseData.effectiveFrom = ea.effectiveFrom;
+      responseData.scheduledChange = ea.scheduledChange || null;
+    } else if (employeeShift.employeeAssignment) {
       const timeRange = employeeShift.employeeAssignment.selectedTimeRange || "10:00 - 19:00";
-      const [startTime, endTime] = timeRange.split(" - ");
+      const { start, end } = parseRangeEdges(timeRange, employeeShift);
       
-      responseData.startTime = startTime ? startTime.trim() : "10:00";
-      responseData.endTime = endTime ? endTime.trim() : "19:00";
+      responseData.startTime = start;
+      responseData.endTime = end;
       responseData.timeRange = timeRange;
       responseData.description = employeeShift.employeeAssignment.selectedDescription || "Shift timing";
       responseData.assignedDate = employeeShift.employeeAssignment.assignedDate;

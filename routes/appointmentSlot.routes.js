@@ -613,37 +613,7 @@ router.put("/updatecharges/:id", async (req, res) => {
     });
   }
 });
-// =====================================================================
-//  GET /appointment-slots/getallbookings
-//  ✅ Server-side PAGINATION (fast)  +  calculations bilkul pehle jaise
-//
-//  👉 Apni routes file me purana  router.get("/getallbookings", ...)  poora hata ke
-//     YE POORA BLOCK paste karo (helpers + route dono).  `Appointment` model us file me
-//     pehle se import hona chahiye (purane route me bhi wahi use ho raha tha).
-//
-//  Modes (query params se):
-//    ?options=true            -> dropdown options (Doctors / Referred By / Booked By) - light
-//    ?summary=true + filters  -> cards ke stats + category revenue (poore filtered set pe)
-//    ?page=1&limit=10 + filters (+ narrow=1)  -> sirf ek PAGE ki bookings + pagination
-//    ?unpaged=true + filters  -> saari bookings (CSV export / calculation popup / doctor login)
-//    (koi param nahi)         -> OLD behaviour: saari bookings + stats  (dusre pages ke liye safe)
-// =====================================================================
 
-// =====================================================================
-//  GET /appointment-slots/getallbookings
-//  ✅ Server-side PAGINATION (fast)  +  calculations bilkul pehle jaise
-//
-//  👉 Apni routes file me purana  router.get("/getallbookings", ...)  poora hata ke
-//     YE POORA BLOCK paste karo (helpers + route dono).  `Appointment` model us file me
-//     pehle se import hona chahiye (purane route me bhi wahi use ho raha tha).
-//
-//  Modes (query params se):
-//    ?options=true            -> dropdown options (Doctors / Referred By / Booked By) - light
-//    ?summary=true + filters  -> cards ke stats + category revenue (poore filtered set pe)
-//    ?page=1&limit=10 + filters (+ narrow=1)  -> sirf ek PAGE ki bookings + pagination
-//    ?unpaged=true + filters  -> saari bookings (CSV export / calculation popup / doctor login)
-//    (koi param nahi)         -> OLD behaviour: saari bookings + stats  (dusre pages ke liye safe)
-// =====================================================================
 
 // =====================================================================
 //  GET /appointment-slots/getallbookings
@@ -950,6 +920,9 @@ const gbBuildQuery = (q, narrow) => {
   if (bookingType && bookingType !== "All") {
     if (bookingType === "Walk-In") m.isOP = true;
     else if (bookingType === "Online") m.isOP = { $ne: true };
+  } else if (q.opOnly === "1" || q.opOnly === "true") {
+    // ✅ OP Management: cards + table dono sirf isOP:true bookings ke hisaab se
+    m.isOP = true;
   }
 
   if (phone) m.patientPhone = String(phone);
@@ -1603,6 +1576,980 @@ router.get("/getallbookings", async (req, res) => {
     });
   }
 });
+
+
+
+
+// =====================================================================
+//  GET /appointment-slots/getonlinebookings      (NAYI API — Online Appointments)
+//  ✅ Sirf isOP:false (Online) bookings. Saare helpers + route isi file me (self-contained).
+//
+//  👉 Is file ko apni routes me paste/import karo. Upar ye pehle se hona chahiye:
+//        const express = require("express");
+//        const router = express.Router();
+//        const Appointment = require("<tumhara Appointment model path>");
+//     (module.exports = router; file ke end me tumhare existing setup ke hisaab se)
+//
+//  Modes (query params se):
+//    ?options=true            -> dropdown options (Doctors / Referred By / Booked By)
+//    ?summary=true + filters  -> cards ke stats + category revenue
+//    ?page=1&limit=10 + filters (+ narrow=1) -> ek PAGE + pagination
+//    ?unpaged=true + filters  -> saari online bookings (CSV export)
+//    (koi param nahi)         -> saari online bookings + stats
+//  Filters: apptFrom, apptTo, regFrom, regTo, month, doctor, paymentType, paymentStatus,
+//           revenueCategory, search, phone, + (narrow=1) active, addedBy, referredBy
+// =====================================================================
+
+// ---------- fields jo stats / filters ko chahiye (baaki heavy fields nahi uthate) ----------
+const OB_PROJECTION =
+  "isActive paymentStatus paymentType amountPaid categoryPayment services serviceItems " +
+  "labItems medicineItems reviews labTotal medicineTotal finalPayable finalPayableAmount " +
+  "grandTotal totalAmount subtotal commissionAmount discount";
+
+const obEscape = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// ---------- service classification (same as before) ----------
+// ✅ Service ka net amount (per-service discount ke baad) — frontend ke svcNetPrice jaisa
+const obSvcNet = (s) => {
+  const price = Number(s?.price) || 0;
+  const d = Number(s?.discount) || 0;
+  const disc = s?.discountType === "%" ? (price * d) / 100 : d;
+  return Math.max(0, price - disc);
+};
+
+// item me kitna paisa mila: Paid => poora price, Partial => paidAmount (price se cap)
+const obItemNet = (item) => {
+  const price = Number(item?.price) || 0;
+  const d = Number(item?.discount) || 0;
+  const disc = item?.discountType === "%" ? (price * d) / 100 : d;
+  return Math.max(0, price - disc);
+};
+const obItemPaid = (item) => {
+  const net = obItemNet(item);
+  if ((item?.paymentStatus || "").toLowerCase() === "paid") return net;
+  return Math.min(Number(item?.paidAmount) || 0, net);
+};
+
+const obClassifyService = (svc) => {
+  if (!svc) return "clinic";
+  const cat = (svc.category || svc.serviceCategory || svc.type || "").toString().toLowerCase();
+  const name = (svc.name || "").toString().toLowerCase();
+  if (cat.includes("pharm") || cat.includes("medic") || name.includes("pharm") || name.includes("medic")) return "pharmacy";
+  if (cat.includes("lab") || cat.includes("test") || cat.includes("diagnos") || name.includes("lab") || name.includes("test")) return "lab";
+  return "clinic";
+};
+
+// ---------- AUTO MIGRATION (same logic, sync version) ----------
+const obMigrateCategoryPayment = (booking) => {
+  const cp = booking.categoryPayment;
+  const allZero =
+    !cp ||
+    ((!cp.clinic?.paidAmount || cp.clinic.paidAmount === 0) &&
+      (!cp.lab?.paidAmount || cp.lab.paidAmount === 0) &&
+      (!cp.pharmacy?.paidAmount || cp.pharmacy.paidAmount === 0));
+
+  const ps = booking.paymentStatus;
+  const amountPaid = Number(booking.amountPaid) || 0;
+
+  if (!allZero) return null;
+  if (ps !== "Paid" && ps !== "Partial") return null;
+  if (amountPaid <= 0 && ps !== "Paid") return null;
+
+  const services =
+    Array.isArray(booking.services) && booking.services.length > 0
+      ? booking.services
+      : Array.isArray(booking.serviceItems)
+        ? booking.serviceItems
+        : [];
+
+  let clinic = 0, lab = 0, pharmacy = 0;
+
+  services.forEach((s) => {
+    const cat = (s.category || "").toString().toLowerCase();
+    const name = (s.name || "").toString().toLowerCase();
+    let c = "clinic";
+    if (cat.includes("pharm") || cat.includes("medic") || name.includes("pharm") || name.includes("medic")) c = "pharmacy";
+    else if (cat.includes("lab") || cat.includes("test") || name.includes("lab") || name.includes("test")) c = "lab";
+    const price = obSvcNet(s);
+    if (c === "lab") lab += price;
+    else if (c === "pharmacy") pharmacy += price;
+    else clinic += price;
+  });
+
+  lab += Number(booking.labTotal) || 0;
+  pharmacy += Number(booking.medicineTotal) || 0;
+
+  if (clinic === 0 && lab === 0 && pharmacy === 0) {
+    clinic = Number(booking.finalPayable) || Number(booking.totalAmount) || 0;
+  }
+
+  if (ps === "Paid") {
+    return { clinic: { paidAmount: clinic }, lab: { paidAmount: lab }, pharmacy: { paidAmount: pharmacy } };
+  }
+
+  let remaining = amountPaid;
+  const allocate = (amt) => {
+    if (amt <= 0) return 0;
+    const give = Math.min(remaining, amt);
+    remaining -= give;
+    return give;
+  };
+  return {
+    clinic: { paidAmount: allocate(clinic) },
+    lab: { paidAmount: allocate(lab) },
+    pharmacy: { paidAmount: allocate(pharmacy) },
+  };
+};
+
+// docs me migration in-memory lagao + DB me background me save (response ko block nahi karta)
+const obApplyMigration = (docs) => {
+  const ops = [];
+  for (const b of docs) {
+    const ncp = obMigrateCategoryPayment(b);
+    if (ncp) {
+      b.categoryPayment = ncp;
+      ops.push({ updateOne: { filter: { _id: b._id }, update: { $set: { categoryPayment: ncp } } } });
+    }
+  }
+  if (ops.length > 0) {
+    Appointment.bulkWrite(ops, { ordered: false }).catch((err) =>
+      console.error("Category payment migration error:", err.message)
+    );
+  }
+};
+
+// ---------- review services jodke final amounts / status (same as before) ----------
+const obDerive = (b) => {
+  const reviewsArray = Array.isArray(b.reviews) ? b.reviews : [];
+  const reviewServicesTotal = reviewsArray.reduce((sum, r) => sum + (Number(r.price) || 0), 0);
+
+  const servicesArray = Array.isArray(b.services) ? b.services : [];
+  const servicesTotal = servicesArray.reduce((sum, s) => sum + obSvcNet(s), 0);
+
+  const originalFinalPayable =
+    Number(b.finalPayable) || Number(b.finalPayableAmount) || Number(b.grandTotal) ||
+    Number(b.totalAmount) || servicesTotal || 0;
+
+  const newFinalPayable = originalFinalPayable + reviewServicesTotal;
+  const newTotalAmount = Number(b.totalAmount || 0) + reviewServicesTotal;
+  const newGrandTotal = Number(b.grandTotal || 0) + reviewServicesTotal;
+  const newSubtotal = Number(b.subtotal || 0) + reviewServicesTotal;
+
+  const labItemsArr = Array.isArray(b.labItems) ? b.labItems : [];
+  const medItemsArr = Array.isArray(b.medicineItems) ? b.medicineItems : [];
+  const hasLabItems = labItemsArr.length > 0;
+  const hasMedItems = medItemsArr.length > 0;
+
+  let amountPaid = Number(b.amountPaid) || 0;
+
+  if (hasLabItems || hasMedItems) {
+    const cp = b.categoryPayment || {};
+    const clinicPaid = Number(cp.clinic?.paidAmount) || 0;
+    const labPaid = hasLabItems
+      ? labItemsArr.reduce((sum, item) => sum + obItemPaid(item), 0)
+      : (Number(cp.lab?.paidAmount) || 0);
+    const pharmacyPaid = hasMedItems
+      ? medItemsArr.reduce((sum, item) => sum + obItemPaid(item), 0)
+      : (Number(cp.pharmacy?.paidAmount) || 0);
+    amountPaid = clinicPaid + labPaid + pharmacyPaid;
+  }
+
+  const newBalanceAmount = Math.max(0, newFinalPayable - amountPaid);
+
+  let newPaymentStatus = b.paymentStatus || "Pending";
+  if (newFinalPayable > 0 && amountPaid >= newFinalPayable - 0.5) {
+    newPaymentStatus = "Paid";
+  } else if (amountPaid > 0 && amountPaid < newFinalPayable) {
+    newPaymentStatus = "Partial";
+  } else if (amountPaid === 0 && newFinalPayable > 0) {
+    newPaymentStatus = b.paymentStatus === "Due" ? "Due" : "Pending";
+  }
+
+  return {
+    reviewServicesTotal, originalFinalPayable, newFinalPayable, newTotalAmount,
+    newGrandTotal, newSubtotal, amountPaid, newBalanceAmount, newPaymentStatus,
+  };
+};
+
+const obTransformRow = (b) => {
+  const d = obDerive(b);
+  return {
+    ...b,
+    addedBy: b.addedBy || { name: "N/A", empId: "" },
+    _originalFinalPayable: d.originalFinalPayable,
+    _reviewServicesTotal: d.reviewServicesTotal,
+    finalPayable: d.newFinalPayable,
+    finalPayableAmount: d.newFinalPayable,
+    grandTotal: d.newGrandTotal,
+    totalAmount: d.newTotalAmount,
+    subtotal: d.newSubtotal,
+    amountPaid: d.amountPaid,
+    balanceAmount: d.newBalanceAmount,
+    paymentStatus: d.newPaymentStatus,
+    reviewServicesTotal: d.reviewServicesTotal,
+  };
+};
+
+// ---------- revenueCategory filter (same as before) ----------
+const obMatchesRevenueCategory = (b, revenueCategory) => {
+  const baseServices =
+    (Array.isArray(b.services) && b.services.length > 0 && b.services) ||
+    (Array.isArray(b.serviceItems) && b.serviceItems.length > 0 && b.serviceItems) ||
+    [];
+  const reviewServices = Array.isArray(b.reviews) ? b.reviews : [];
+  const allServices = [
+    ...baseServices.map((s) => ({ ...s, isReviewService: false })),
+    ...reviewServices.map((r) => ({ ...r, isReviewService: true, category: "clinic" })),
+  ];
+
+  let hasClinic = false, hasLab = false, hasPharmacy = false;
+
+  allServices.forEach((s) => {
+    const cat = s.isReviewService ? "clinic" : obClassifyService(s);
+    const price = Number(s.price) || 0;
+    if (price <= 0) return;
+    if (cat === "lab") hasLab = true;
+    else if (cat === "pharmacy") hasPharmacy = true;
+    else hasClinic = true;
+  });
+
+  if (Number(b.medicineTotal) > 0) hasPharmacy = true;
+  if (Number(b.labTotal) > 0) hasLab = true;
+  if (Array.isArray(b.labItems) && b.labItems.length > 0) hasLab = true;
+  if (Array.isArray(b.medicineItems) && b.medicineItems.length > 0) hasPharmacy = true;
+
+  if (revenueCategory === "clinic") return hasClinic;
+  if (revenueCategory === "lab") return hasLab;
+  if (revenueCategory === "pharmacy") return hasPharmacy;
+  return true;
+};
+
+// ---------- MONGO QUERY ----------
+// narrow=false -> stats / purane behaviour (search = bade fields me)
+// narrow=true  -> table rows (search sirf Name/Phone/PID, + active / addedBy / referredBy)
+const obBuildQuery = (q, narrow) => {
+  const m = { isActive: { $ne: false } };
+  const {
+    apptFrom, apptTo, regFrom, regTo, month, doctor, paymentType, paymentStatus,
+    bookingType, search, timeFilter, phone,
+  } = q;
+
+  if (timeFilter && timeFilter !== "All" && !apptFrom && !apptTo && !month) {
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const pad = (n) => String(n).padStart(2, "0");
+    const fmt = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    let from = null, to = null;
+
+    if (timeFilter === "today") {
+      from = fmt(today); to = from;
+    } else if (timeFilter === "yesterday") {
+      const y = new Date(today); y.setDate(y.getDate() - 1);
+      from = fmt(y); to = from;
+    } else if (timeFilter === "thisWeek") {
+      const dow = today.getDay();
+      const diff = dow === 0 ? 6 : dow - 1;
+      const monday = new Date(today); monday.setDate(monday.getDate() - diff);
+      from = fmt(monday); to = fmt(today);
+    } else if (timeFilter === "thisMonth") {
+      from = fmt(new Date(today.getFullYear(), today.getMonth(), 1));
+      to = fmt(new Date(today.getFullYear(), today.getMonth() + 1, 0));
+    } else if (timeFilter === "lastMonth") {
+      from = fmt(new Date(today.getFullYear(), today.getMonth() - 1, 1));
+      to = fmt(new Date(today.getFullYear(), today.getMonth(), 0));
+    } else if (timeFilter === "thisYear") {
+      from = fmt(new Date(today.getFullYear(), 0, 1));
+      to = fmt(new Date(today.getFullYear(), 11, 31));
+    }
+    if (from && to) m.appointmentDate = { $gte: from, $lte: to };
+  }
+
+  if (apptFrom || apptTo) {
+    const f = {};
+    if (apptFrom) f.$gte = apptFrom;
+    if (apptTo) f.$lte = apptTo;
+    m.appointmentDate = f;
+  }
+
+  if (regFrom || regTo) {
+    const f = {};
+    if (regFrom) { const d = new Date(regFrom); d.setHours(0, 0, 0, 0); f.$gte = d; }
+    if (regTo) { const d = new Date(regTo); d.setHours(23, 59, 59, 999); f.$lte = d; }
+    m.createdAt = f;
+  }
+
+  if (month && !apptFrom && !apptTo && (!timeFilter || timeFilter === "All")) {
+    m.appointmentDate = new RegExp(`^${obEscape(month)}`);
+  }
+
+  if (doctor && doctor !== "All") m["slotDetails.doctorName"] = doctor;
+  if (paymentType && paymentType !== "All") m.paymentType = String(paymentType).toLowerCase();
+  if (paymentStatus && paymentStatus !== "All") m.paymentStatus = paymentStatus;
+
+  if (bookingType && bookingType !== "All") {
+    if (bookingType === "Walk-In") m.isOP = true;
+    else if (bookingType === "Online") m.isOP = { $ne: true };
+  } else if (q.opOnly === "1" || q.opOnly === "true") {
+    // ✅ OP Management: cards + table dono sirf isOP:true bookings ke hisaab se
+    m.isOP = true;
+  }
+
+  // ✅ Online Appointments (/getonlinebookings): hamesha sirf isOP:false (OP nahi) bookings
+  if (q.onlineOnly === "1") m.isOP = { $ne: true };
+
+  if (phone) m.patientPhone = String(phone);
+
+  if (search && String(search).trim()) {
+    const rx = new RegExp(obEscape(String(search).trim()), "i");
+    if (narrow) {
+      // table me wahi dikhta hai jo Name / Phone / PID se match ho
+      m.$or = [{ patientName: rx }, { patientPhone: rx }, { customPID: rx }];
+    } else {
+      m.$or = [
+        { patientName: rx }, { patientPhone: rx }, { purpose: rx }, { customPID: rx },
+        { bookingType: rx }, { doctorName: rx }, { referredByCustomer: rx },
+        { referredByDoctor: rx }, { referredBy: rx },
+      ];
+    }
+  }
+
+  if (narrow) {
+    if (q.active === "inactive") m.isActive = { $in: [] }; // inactive bookings is list me aate hi nahi
+    if (q.addedBy && q.addedBy !== "All") {
+      const raw = String(q.addedBy);
+      const idx = raw.lastIndexOf("::");
+      if (idx > -1) {
+        m["addedBy.name"] = raw.slice(0, idx);
+        m["addedBy.empId"] = raw.slice(idx + 2);
+      } else {
+        m["addedBy.name"] = raw;
+        m.$and = (m.$and || []).concat([
+          { $or: [{ "addedBy.empId": { $exists: false } }, { "addedBy.empId": null }, { "addedBy.empId": "" }] },
+        ]);
+      }
+    }
+    if (q.referredBy && q.referredBy !== "All") {
+      const raw = String(q.referredBy);
+      if (raw.startsWith("customer::")) m.referredByCustomer = raw.slice("customer::".length);
+      else if (raw.startsWith("doctor::")) m.referredByDoctor = raw.slice("doctor::".length);
+    }
+  }
+
+  return m;
+};
+
+// ---------- FRONTEND jaisa normalize + category revenue (cards ke liye, same-to-same) ----------
+const obNormalizePaymentMode = (mode) => {
+  let m = String(mode || "").trim().toLowerCase();
+  if (m === "wallet") return "online";
+  if (m === "card" || m === "credit card" || m === "debit card" || m === "creditcard" || m === "debitcard" || m.includes("card")) return "online";
+  if (m === "cash") return "cash";
+  if (m === "online") return "online";
+  if (m === "insurance") return "insurance";
+  return "";
+};
+
+const obAddToRevenueBucket = (bucket, mode, amount) => {
+  if (!amount || amount <= 0) return;
+  const m = obNormalizePaymentMode(mode);
+  if (m === "cash") bucket.cash += amount;
+  else if (m === "online") bucket.online += amount;
+  else if (m === "insurance") bucket.insurance += amount;
+};
+
+const obGetBookingServices = (booking) => {
+  if (!booking) return [];
+  const fromServiceItems = Array.isArray(booking.serviceItems) && booking.serviceItems.length > 0 ? booking.serviceItems : null;
+  const fromServices = Array.isArray(booking.services) && booking.services.length > 0 ? booking.services : null;
+  const arr = fromServiceItems || fromServices || [];
+
+  const baseServices = arr.map((s) => {
+    const rawStatus = s.paymentStatus || booking.paymentStatus || "Due";
+    const normalizedStatus = rawStatus === "Pending" ? "Due" : rawStatus;
+    return {
+      name: s.name || "Service",
+      price: Number(s.price) || 0,
+      discount: Number(s.discount) || 0,
+      discountType: s.discountType || "₹",
+      paidAmount: Number(s.paidAmount) || 0,
+      category: s.category || s.serviceCategory || s.type || "",
+      paymentStatus: normalizedStatus,
+      paymentMode: s.paymentMode || "N/A",
+      isReviewService: false,
+    };
+  });
+
+  const reviewServices = Array.isArray(booking?.reviews)
+    ? booking.reviews.map((r) => {
+      const rawStatus = booking.paymentStatus || "Due";
+      const normalizedStatus = rawStatus === "Pending" ? "Due" : rawStatus;
+      return {
+        name: r.name || "Review Service",
+        price: Number(r.price) || 0,
+        category: "clinic",
+        paymentStatus: normalizedStatus,
+        paymentMode: r.paymentMode || "",
+        isReviewService: true,
+      };
+    })
+    : [];
+
+  return [...baseServices, ...reviewServices];
+};
+
+const obGetAmountBreakdown = (booking) => {
+  const services = obGetBookingServices(booking);
+  let clinic = 0, lab = 0, pharmacy = 0;
+
+  services.forEach((s) => {
+    const cat = obClassifyService(s);
+    const price = obSvcNet(s);
+    if (s.isReviewService) clinic += price;
+    else if (cat === "lab") lab += price;
+    else if (cat === "pharmacy") pharmacy += price;
+    else clinic += price;
+  });
+
+  pharmacy += Number(booking?.medicineTotal) || 0;
+  lab += Number(booking?.labTotal) || 0;
+
+  if (clinic + lab + pharmacy === 0) {
+    clinic =
+      Number(booking.finalPayable) || Number(booking.finalPayableAmount) ||
+      Number(booking.grandTotal) || Number(booking.totalAmount) || 0;
+  }
+  return { clinic, lab, pharmacy };
+};
+
+const obGetCategoryStatuses = (booking) => {
+  const breakdown = obGetAmountBreakdown(booking);
+  const categories = ["clinic", "lab", "pharmacy"];
+  const stored = booking?.categoryPayment || {};
+  const result = {};
+  const bookingPaid = booking?.paymentStatus === "Paid";
+
+  categories.forEach((cat) => {
+    const amt = Number(breakdown?.[cat]) || 0;
+    if (amt <= 0) { result[cat] = "Empty"; return; }
+
+    let paidAmt = 0;
+    let hasExplicit = false;
+
+    if (cat === "clinic") {
+      const rawSvcList = Array.isArray(booking?.serviceItems) && booking.serviceItems.length > 0
+        ? booking.serviceItems
+        : (Array.isArray(booking?.services) ? booking.services : []);
+      const clinicItems = rawSvcList.filter((s) => !s.isReviewService && obClassifyService(s) === "clinic");
+      hasExplicit = clinicItems.some((s) => {
+        const m = (s.paymentMode || "").toString().trim().toLowerCase();
+        return m && m !== "n/a";
+      });
+      if (hasExplicit && clinicItems.length > 0) {
+        paidAmt = clinicItems.reduce((sum, item) => sum + ((item.paymentStatus || "").toLowerCase() === "paid" ? obSvcNet(item) : 0), 0);
+      } else {
+        paidAmt = Number(stored?.clinic?.paidAmount) || 0;
+      }
+    } else if (cat === "lab" && Array.isArray(booking?.labItems) && booking.labItems.length > 0) {
+      hasExplicit = booking.labItems.some((item) => {
+        const m = (item.paymentMode || "").toString().trim().toLowerCase();
+        return m && m !== "n/a";
+      });
+      if (hasExplicit) {
+        paidAmt = booking.labItems.reduce((sum, item) => sum + obItemPaid(item), 0);
+      } else {
+        paidAmt = Number(stored?.lab?.paidAmount) || 0;
+      }
+    } else if (cat === "pharmacy" && Array.isArray(booking?.medicineItems) && booking.medicineItems.length > 0) {
+      hasExplicit = booking.medicineItems.some((item) => {
+        const m = (item.paymentMode || "").toString().trim().toLowerCase();
+        return m && m !== "n/a";
+      });
+      if (hasExplicit) {
+        paidAmt = booking.medicineItems.reduce((sum, item) => sum + obItemPaid(item), 0);
+      } else {
+        paidAmt = Number(stored?.pharmacy?.paidAmount) || 0;
+      }
+    } else {
+      paidAmt = Number(stored?.[cat]?.paidAmount) || 0;
+    }
+
+    if (!hasExplicit && bookingPaid && paidAmt <= 0 && amt > 0) paidAmt = amt;
+
+    if (paidAmt >= amt - 0.5) result[cat] = "Paid";
+    else if (paidAmt > 0) result[cat] = "Partial";
+    else result[cat] = "Due";
+  });
+
+  return result;
+};
+
+// raw DB booking -> wahi shape jo frontend ka transform banata tha (sirf calculation ke fields)
+const obToClientShape = (b, d) => {
+  const bookRawPS = d.newPaymentStatus;
+  const rawServices =
+    (Array.isArray(b.services) && b.services.length > 0 && b.services) ||
+    (Array.isArray(b.serviceItems) && b.serviceItems.length > 0 && b.serviceItems) ||
+    [];
+
+  const normalizedServices = rawServices.map((s) => {
+    const rawSvcPS = s.paymentStatus;
+    const fallback = rawSvcPS
+      ? (rawSvcPS === "Pending" ? "Due" : rawSvcPS)
+      : (bookRawPS ? (bookRawPS === "Pending" ? "Due" : bookRawPS) : "Due");
+    return {
+      name: s.name || "Service",
+      price: Number(s.price) || 0,
+      discount: Number(s.discount) || 0,
+      discountType: s.discountType || "₹",
+      paidAmount: Number(s.paidAmount) || 0,
+      transactionId: s.transactionId || "",
+      category: s.category || s.serviceCategory || s.type || "",
+      paymentStatus: fallback,
+      paymentMode: s.paymentMode || "N/A",
+    };
+  });
+
+  const mapItems = (arr, cat, defName) =>
+    Array.isArray(arr)
+      ? arr.map((item) => ({
+        name: item.name || defName,
+        price: Number(item.price) || 0,
+        discount: Number(item.discount) || 0,
+        discountType: item.discountType === "%" ? "%" : "₹",
+        paidAmount: Number(item.paidAmount) || 0,
+        dueAmount: Number(item.dueAmount) || 0,
+        category: cat,
+        paymentMode: item.paymentMode || "",
+        paymentStatus: item.paymentStatus || "Due",
+      }))
+      : [];
+
+  const servicesTotal = normalizedServices.reduce((sum, s) => sum + obSvcNet(s), 0);
+  const subtotal = Number(d.newSubtotal) || servicesTotal;
+  const commissionAmount = Number(b.commissionAmount) || 0;
+  const discount = Number(b.discount) || 0;
+  const finalPayable =
+    Number(d.newFinalPayable) || Number(d.newFinalPayable) || Number(d.newGrandTotal) ||
+    Number(d.newTotalAmount) || (subtotal - commissionAmount - discount) || 0;
+  const totalAmount = Number(d.newTotalAmount) || Number(d.newGrandTotal) || finalPayable;
+
+  return {
+    serviceItems: normalizedServices,
+    services: normalizedServices,
+    labItems: mapItems(b.labItems, "lab", "Lab Test"),
+    medicineItems: mapItems(b.medicineItems, "pharmacy", "Medicine"),
+    categoryPayment: b.categoryPayment || null,
+    paymentStatus: bookRawPS === "Pending" ? "Due" : bookRawPS,
+    paymentType: b.paymentType || "",
+    medicineTotal: Number(b.medicineTotal) || 0,
+    labTotal: Number(b.labTotal) || 0,
+    reviews: Array.isArray(b.reviews) ? b.reviews : [],
+    finalPayable,
+    finalPayableAmount: finalPayable,
+    totalAmount,
+    grandTotal: totalAmount,
+  };
+};
+
+// frontend ke `categoryRevenue` useMemo ka same logic (ek booking ke liye)
+const obAccumulateCategoryRevenue = (result, booking) => {
+  const bd = obGetAmountBreakdown(booking);
+
+  if (bd.clinic > 0) {
+    result.clinic.total += bd.clinic;
+    result.clinic.footFall += 1;
+
+    const catStatuses = obGetCategoryStatuses(booking);
+    const clinicStatus = catStatuses.clinic;
+    const fallbackMode = (booking.paymentType || "cash").toLowerCase();
+
+    const rawSvcList = Array.isArray(booking.serviceItems) && booking.serviceItems.length > 0
+      ? booking.serviceItems
+      : (Array.isArray(booking.services) ? booking.services : []);
+    const clinicItems = rawSvcList.filter((s) => obClassifyService(s) === "clinic");
+    const hasPerItemMode = clinicItems.some((s) => {
+      const m = (s.paymentMode || "").toString().trim().toLowerCase();
+      return m && m !== "n/a";
+    });
+    if (clinicStatus === "Paid" || clinicStatus === "Partial") {
+      let clinicPaidDistributed = 0;
+      const clinicPaidTotal = clinicStatus === "Paid"
+        ? bd.clinic
+        : (Number(booking?.categoryPayment?.clinic?.paidAmount) || 0);
+      if (hasPerItemMode && clinicItems.length > 0) {
+        clinicItems.forEach((item) => {
+          const isPaid = (item.paymentStatus || "").toLowerCase() === "paid";
+          if (!isPaid) return;
+          const amt = obSvcNet(item);
+          obAddToRevenueBucket(result.clinic, item.paymentMode, amt);
+          clinicPaidDistributed += amt;
+        });
+      }
+      const remaining = Math.max(0, clinicPaidTotal - clinicPaidDistributed);
+      if (remaining > 0) obAddToRevenueBucket(result.clinic, fallbackMode, remaining);
+      result.clinic.due += Math.max(0, bd.clinic - clinicPaidTotal);
+    } else {
+      result.clinic.due += bd.clinic;
+    }
+  }
+
+  const doItemsCategory = (cat, itemsArr, amount) => {
+    if (!(amount > 0)) return;
+    const bucket = result[cat];
+    bucket.total += amount;
+    bucket.footFall += 1;
+
+    const items = Array.isArray(itemsArr) ? itemsArr : [];
+    let hasExplicitDue = false;
+
+    if (items.length > 0) {
+      items.forEach((item) => {
+        const netAmt = obItemNet(item);
+        if (netAmt <= 0) return;
+        const paidAmt = Number(item.paidAmount) || 0;
+        const itemDue = Number(item.dueAmount) || 0;
+
+        if (item.dueAmount !== undefined) hasExplicitDue = true;
+
+        const fallbackMode = (booking.paymentType || "cash").toLowerCase();
+        if (paidAmt > 0) {
+          const m = obNormalizePaymentMode(item.paymentMode);
+          if (m) obAddToRevenueBucket(bucket, item.paymentMode, paidAmt);
+          else obAddToRevenueBucket(bucket, fallbackMode, paidAmt);
+        }
+        if (itemDue > 0) bucket.due += itemDue;
+      });
+    }
+
+    if (!hasExplicitDue) {
+      const st = obGetCategoryStatuses(booking)[cat];
+      const mode = (booking.paymentType || "cash").toLowerCase();
+      const addMode = (v) => {
+        if (mode === "cash") bucket.cash += v;
+        else if (mode === "online") bucket.online += v;
+        else if (mode === "card") bucket.card += v;
+        else if (mode === "insurance") bucket.insurance += v;
+      };
+      if (st === "Paid") {
+        addMode(amount);
+      } else if (st === "Partial") {
+        const paid = Number(booking?.categoryPayment?.[cat]?.paidAmount) || 0;
+        addMode(paid);
+        bucket.due += Math.max(0, amount - paid);
+      } else {
+        bucket.due += amount;
+      }
+    }
+  };
+
+  doItemsCategory("lab", booking.labItems, bd.lab);
+  doItemsCategory("pharmacy", booking.medicineItems, bd.pharmacy);
+};
+
+// ---------- STATS + CATEGORY BREAKDOWN + CATEGORY REVENUE (poore filtered set pe) ----------
+const obSummarize = (docs) => {
+  const stats = {
+    totalPatients: docs.length,
+    active: 0, inactive: 0, paid: 0, partial: 0, pending: 0, due: 0, totalRevenue: 0,
+    revenueBreakdown: {
+      clinicRevenue: 0, labRevenue: 0, pharmacyRevenue: 0,
+      cashCollected: 0, onlineCollected: 0, cardCollected: 0, insuranceCollected: 0,
+      totalCollected: 0, dueAmount: 0,
+    },
+  };
+
+  const emptyCat = () => ({ total: 0, cash: 0, online: 0, card: 0, insurance: 0, due: 0, footFall: 0 });
+  const categoryBreakdown = { clinic: emptyCat(), lab: emptyCat(), pharmacy: emptyCat() };
+  const categoryRevenue = { clinic: emptyCat(), lab: emptyCat(), pharmacy: emptyCat() };
+
+  const addToBucket = (bucket, mode, amount) => {
+    if (!amount || amount <= 0) return;
+    let m = String(mode || "").trim().toLowerCase();
+    if (m === "wallet") m = "online";
+    if (m === "card" || m === "credit card" || m === "debit card" || m === "creditcard" || m === "debitcard" || m.includes("card")) m = "online";
+    if (m === "cash") bucket.cash += amount;
+    else if (m === "online") bucket.online += amount;
+    else if (m === "insurance") bucket.insurance += amount;
+  };
+
+  docs.forEach((b) => {
+    const d = obDerive(b);
+    // client shape pehle (original status chahiye), phir stats ke liye transformed status set
+    const clientShape = obToClientShape(b, d);
+    b.paymentStatus = d.newPaymentStatus;
+
+    if (b.isActive === false) stats.inactive++; else stats.active++;
+
+    const labItemsArr = Array.isArray(b.labItems) ? b.labItems : [];
+    const medItemsArr = Array.isArray(b.medicineItems) ? b.medicineItems : [];
+    const hasLabItems = labItemsArr.length > 0;
+    const hasMedItems = medItemsArr.length > 0;
+
+    const baseServices =
+      (Array.isArray(b.services) && b.services.length > 0 && b.services) ||
+      (Array.isArray(b.serviceItems) && b.serviceItems.length > 0 && b.serviceItems) ||
+      [];
+
+    let clinic = 0, lab = 0, pharmacy = 0;
+    baseServices.forEach((s) => {
+      const price = obSvcNet(s);
+      if (price <= 0) return;
+      const cat = obClassifyService(s);
+      if (cat === "lab") lab += price;
+      else if (cat === "pharmacy") pharmacy += price;
+      else clinic += price;
+    });
+
+    if (hasLabItems) lab = labItemsArr.reduce((sum, item) => sum + obItemNet(item), 0);
+    else lab = Math.max(lab, Number(b.labTotal) || 0);
+
+    if (hasMedItems) pharmacy = medItemsArr.reduce((sum, item) => sum + obItemNet(item), 0);
+    else pharmacy = Math.max(pharmacy, Number(b.medicineTotal) || 0);
+
+    (Array.isArray(b.reviews) ? b.reviews : []).forEach((r) => { clinic += Number(r.price) || 0; });
+
+    const cp = b.categoryPayment || {};
+    const bookingMarkedPaid = (b.paymentStatus || "").toString().toLowerCase() === "paid";
+    let clinicPaid = Number(cp.clinic?.paidAmount) || 0;
+    if (bookingMarkedPaid && clinicPaid <= 0 && clinic > 0) clinicPaid = clinic;
+    let labPaid = hasLabItems
+      ? labItemsArr.reduce((sum, item) => sum + obItemPaid(item), 0)
+      : (Number(cp.lab?.paidAmount) || 0);
+    let pharmacyPaid = hasMedItems
+      ? medItemsArr.reduce((sum, item) => sum + obItemPaid(item), 0)
+      : (Number(cp.pharmacy?.paidAmount) || 0);
+    // items nahi hain (sirf manual total) + booking Paid => UI jaisa full paid maano
+    if (bookingMarkedPaid && !hasLabItems && labPaid <= 0 && lab > 0) labPaid = lab;
+    if (bookingMarkedPaid && !hasMedItems && pharmacyPaid <= 0 && pharmacy > 0) pharmacyPaid = pharmacy;
+
+    const clinicDue = Math.max(0, clinic - clinicPaid);
+    const labDue = Math.max(0, lab - labPaid);
+    const pharmacyDue = Math.max(0, pharmacy - pharmacyPaid);
+
+    const paid = clinicPaid + labPaid + pharmacyPaid;
+    const due = clinicDue + labDue + pharmacyDue;
+    const finalPayableForStatus = clinic + lab + pharmacy;
+
+    let effectiveStatus = (b.paymentStatus || "Pending").toString().toLowerCase();
+    if (finalPayableForStatus > 0 && paid >= finalPayableForStatus - 0.5) effectiveStatus = "paid";
+    else if (paid > 0 && paid < finalPayableForStatus) effectiveStatus = "partial";
+    else if (paid === 0) effectiveStatus = "due";
+
+    if (effectiveStatus === "paid") stats.paid++;
+    else if (effectiveStatus === "partial") stats.partial++;
+    else if (effectiveStatus === "due") stats.due++;
+    else stats.pending++;
+
+    if (clinic > 0) categoryBreakdown.clinic.footFall += 1;
+    if (lab > 0) categoryBreakdown.lab.footFall += 1;
+    if (pharmacy > 0) categoryBreakdown.pharmacy.footFall += 1;
+
+    categoryBreakdown.clinic.total += clinic;
+    categoryBreakdown.clinic.due += clinicDue;
+
+    const fallbackMode = (b.paymentType || "cash").toString().toLowerCase();
+    const clinicServicesForMode = baseServices.filter((s) => obClassifyService(s) === "clinic");
+    let clinicPaidDistributed = 0;
+
+    if (clinicServicesForMode.length > 0 && clinicServicesForMode.some((s) => s.paymentMode && String(s.paymentMode).trim() !== "")) {
+      clinicServicesForMode.forEach((svc) => {
+        const isPaid = (svc.paymentStatus || "").toLowerCase() === "paid";
+        if (!isPaid) return;
+        const price = obSvcNet(svc);
+        addToBucket(categoryBreakdown.clinic, svc.paymentMode, price);
+        clinicPaidDistributed += price;
+      });
+    }
+
+    const clinicRemaining = Math.max(0, clinicPaid - clinicPaidDistributed);
+    if (clinicRemaining > 0) addToBucket(categoryBreakdown.clinic, fallbackMode, clinicRemaining);
+
+    categoryBreakdown.lab.total += lab;
+    categoryBreakdown.lab.due += labDue;
+    if (hasLabItems) {
+      labItemsArr.forEach((item) => {
+        const paidAmt = obItemPaid(item);
+        if (paidAmt <= 0) return;
+        addToBucket(categoryBreakdown.lab, item.paymentMode || fallbackMode, paidAmt);
+      });
+    } else if (labPaid > 0) {
+      addToBucket(categoryBreakdown.lab, fallbackMode, labPaid);
+    }
+
+    categoryBreakdown.pharmacy.total += pharmacy;
+    categoryBreakdown.pharmacy.due += pharmacyDue;
+    if (hasMedItems) {
+      medItemsArr.forEach((item) => {
+        const paidAmt = obItemPaid(item);
+        if (paidAmt <= 0) return;
+        addToBucket(categoryBreakdown.pharmacy, item.paymentMode || fallbackMode, paidAmt);
+      });
+    } else if (pharmacyPaid > 0) {
+      addToBucket(categoryBreakdown.pharmacy, fallbackMode, pharmacyPaid);
+    }
+
+    stats.revenueBreakdown.clinicRevenue += clinic;
+    stats.revenueBreakdown.labRevenue += lab;
+    stats.revenueBreakdown.pharmacyRevenue += pharmacy;
+    stats.revenueBreakdown.totalCollected += paid;
+    stats.revenueBreakdown.dueAmount += due;
+
+    // 👇 cards me jo "category revenue" dikhta hai (frontend wala logic)
+    obAccumulateCategoryRevenue(categoryRevenue, clientShape);
+  });
+
+  ["clinic", "lab", "pharmacy"].forEach((cat) => {
+    stats.revenueBreakdown.cashCollected += categoryBreakdown[cat].cash;
+    stats.revenueBreakdown.onlineCollected += categoryBreakdown[cat].online;
+    stats.revenueBreakdown.cardCollected += categoryBreakdown[cat].card;
+    stats.revenueBreakdown.insuranceCollected += categoryBreakdown[cat].insurance;
+  });
+  stats.totalRevenue = stats.revenueBreakdown.totalCollected;
+
+  Object.keys(categoryBreakdown).forEach((cat) => {
+    Object.keys(categoryBreakdown[cat]).forEach((k) => {
+      if (k === "footFall") categoryBreakdown[cat][k] = Number(categoryBreakdown[cat][k]) || 0;
+      else categoryBreakdown[cat][k] = Math.round(categoryBreakdown[cat][k]);
+    });
+  });
+
+  // frontend ki tarah: card (online-only) aur grand totals
+  categoryRevenue.clinic.card = 0;
+  categoryRevenue.lab.card = 0;
+  categoryRevenue.pharmacy.card = 0;
+  categoryRevenue.grandTotal = categoryRevenue.clinic.total + categoryRevenue.lab.total + categoryRevenue.pharmacy.total;
+  categoryRevenue.grandFootFall = categoryRevenue.clinic.footFall + categoryRevenue.lab.footFall + categoryRevenue.pharmacy.footFall;
+
+  return { stats, categoryBreakdown, categoryRevenue };
+};
+
+// =====================================================================
+//  ROUTE
+// =====================================================================
+router.get("/getonlinebookings", async (req, res) => {
+  const t0 = Date.now();
+  try {
+    const q = { ...req.query, onlineOnly: "1" }; // ✅ hamesha sirf isOP:false
+    const revenueCategory = q.revenueCategory && q.revenueCategory !== "All" ? q.revenueCategory : null;
+    const SORT = { createdAt: -1, _id: -1 };
+
+    // ───────────── 1) DROPDOWN OPTIONS (light) ─────────────
+    if (q.options === "true") {
+      const optionsFilter = { isActive: { $ne: false } };
+      if (q.onlineOnly === "1") optionsFilter.isOP = { $ne: true };
+      const rows = await Appointment.find(optionsFilter)
+        .select("slotDetails.doctorName slotDetails.doctorSpecialization doctorName doctorSpecialization referredByCustomer referredByDoctor addedBy.name addedBy.empId")
+        .lean();
+
+      const seen = new Map();
+      for (const b of rows) {
+        const s = b.slotDetails || {};
+        const o = {
+          doctorName: s.doctorName || b.doctorName || "",
+          doctorSpecialization: s.doctorSpecialization || b.doctorSpecialization || "",
+          referredByCustomer: b.referredByCustomer || "",
+          referredByDoctor: b.referredByDoctor || "",
+          addedBy: b.addedBy && b.addedBy.name ? { name: b.addedBy.name, empId: b.addedBy.empId || "" } : null,
+        };
+        const key = [o.doctorName, o.doctorSpecialization, o.referredByCustomer, o.referredByDoctor, o.addedBy ? o.addedBy.name + "::" + o.addedBy.empId : ""].join("|");
+        if (!seen.has(key)) seen.set(key, o);
+      }
+      res.set("Server-Timing", `total;dur=${Date.now() - t0}`);
+      return res.status(200).json({ success: true, options: Array.from(seen.values()) });
+    }
+
+    // ───────────── 2) SUMMARY (cards): poore filtered set ke stats ─────────────
+    if (q.summary === "true") {
+      let docs = await Appointment.find(obBuildQuery(q, q.narrow === "1" || q.narrow === "true")).select(OB_PROJECTION).lean();
+      obApplyMigration(docs);
+      if (revenueCategory) docs = docs.filter((b) => obMatchesRevenueCategory(b, revenueCategory));
+      const out = obSummarize(docs);
+      res.set("Server-Timing", `total;dur=${Date.now() - t0}`);
+      return res.status(200).json({ success: true, ...out, count: docs.length });
+    }
+
+    const narrow = q.narrow === "1" || q.narrow === "true";
+    const rowsQuery = obBuildQuery(q, narrow);
+    const isPaged = q.page !== undefined || q.limit !== undefined;
+
+    // ───────────── 3) PAGINATED ROWS ─────────────
+    if (isPaged) {
+      const limit = Math.min(200, Math.max(1, parseInt(q.limit, 10) || 10));
+      const page = Math.max(1, parseInt(q.page, 10) || 1);
+      const skip = (page - 1) * limit;
+
+      let rows, total;
+      if (!revenueCategory) {
+        [rows, total] = await Promise.all([
+          Appointment.find(rowsQuery).sort(SORT).skip(skip).limit(limit).populate("slotId").lean(),
+          Appointment.countDocuments(rowsQuery),
+        ]);
+      } else {
+        // revenue category JS me nikalti hai, isliye pehle light fields se IDs chhaanke phir page ke full docs
+        const light = await Appointment.find(rowsQuery).select(OB_PROJECTION).sort(SORT).lean();
+        const ids = [];
+        for (const d of light) if (obMatchesRevenueCategory(d, revenueCategory)) ids.push(d._id);
+        total = ids.length;
+        const pageIds = ids.slice(skip, skip + limit);
+        const full = pageIds.length ? await Appointment.find({ _id: { $in: pageIds } }).populate("slotId").lean() : [];
+        const map = new Map(full.map((d) => [String(d._id), d]));
+        rows = pageIds.map((id) => map.get(String(id))).filter(Boolean);
+      }
+
+      obApplyMigration(rows);
+      const bookings = rows.map(obTransformRow);
+      const totalPages = Math.ceil(total / limit);
+
+      res.set("Server-Timing", `total;dur=${Date.now() - t0}`);
+      return res.status(200).json({
+        success: true,
+        message: "Bookings fetched successfully",
+        pagination: {
+          currentPage: page, pageSize: limit, totalRecords: total, totalPages,
+          hasNextPage: page < totalPages, hasPrevPage: page > 1,
+        },
+        count: total,
+        bookings,
+      });
+    }
+
+    // ───────────── 4) UNPAGED (export / popup / doctor login / purane callers) ─────────────
+    const docs = await Appointment.find(rowsQuery).populate("slotId").sort(SORT).lean();
+    obApplyMigration(docs);
+
+    let list = docs.map(obTransformRow);
+    let rawFiltered = docs;
+    if (revenueCategory) {
+      list = list.filter((b) => obMatchesRevenueCategory(b, revenueCategory));
+      rawFiltered = docs.filter((b) => obMatchesRevenueCategory(b, revenueCategory));
+    }
+
+    if (q.unpaged === "true") {
+      res.set("Server-Timing", `total;dur=${Date.now() - t0}`);
+      return res.status(200).json({ success: true, count: list.length, bookings: list });
+    }
+
+    const { stats, categoryBreakdown, categoryRevenue } = obSummarize(rawFiltered);
+    res.set("Server-Timing", `total;dur=${Date.now() - t0}`);
+    return res.status(200).json({
+      success: true,
+      message: "All bookings fetched successfully",
+      stats,
+      categoryBreakdown,
+      categoryRevenue,
+      count: list.length,
+      timeFilter: q.timeFilter || "All",
+      bookings: list,
+    });
+  } catch (error) {
+    console.error("Error fetching all bookings:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch bookings",
+      error: error.message,
+    });
+  }
+});
 // ═══════════════════════════════════════════════════════
 // HELPERS (backend-side)
 // ═══════════════════════════════════════════════════════
@@ -1769,12 +2716,12 @@ router.get("/op-dashboard-stats", async (req, res) => {
 
     const trendMonthMap = {};
     fyMonths.forEach(m => {
-      trendMonthMap[m.key] = { 
-        month: m.label, 
-        clinicRevenue: 0, 
-        labRevenue: 0, 
-        pharmacyRevenue: 0, 
-        totalRevenue: 0 
+      trendMonthMap[m.key] = {
+        month: m.label,
+        clinicRevenue: 0,
+        labRevenue: 0,
+        pharmacyRevenue: 0,
+        totalRevenue: 0
       };
     });
 
@@ -1936,7 +2883,7 @@ router.get("/op-dashboard-stats", async (req, res) => {
         const d = new Date(b.createdAt);
         // Check if booking belongs to selected FY year
         const isMatch = d.getFullYear() === parseInt(trendYear, 10);
-        
+
         if (isMatch) {
           const mIndex = d.getMonth();
           if (trendMonthMap[mIndex]) {
@@ -1950,7 +2897,7 @@ router.get("/op-dashboard-stats", async (req, res) => {
     }
 
     // Revenue totals
-    const totalCollected = 
+    const totalCollected =
       categoryBreakdown.clinic.cash + categoryBreakdown.clinic.online + categoryBreakdown.clinic.card + categoryBreakdown.clinic.insurance +
       categoryBreakdown.lab.cash + categoryBreakdown.lab.online + categoryBreakdown.lab.card + categoryBreakdown.lab.insurance +
       categoryBreakdown.pharmacy.cash + categoryBreakdown.pharmacy.online + categoryBreakdown.pharmacy.card + categoryBreakdown.pharmacy.insurance;
@@ -2583,29 +3530,29 @@ router.get("/revenue-analytics", async (req, res) => {
       return "clinic";
     };
 
-   const addToBucket = (bucket, mode, amount) => {
-  if (!amount || amount <= 0) return;
-  let m = String(mode || "").trim().toLowerCase();
+    const addToBucket = (bucket, mode, amount) => {
+      if (!amount || amount <= 0) return;
+      let m = String(mode || "").trim().toLowerCase();
 
-  // ✅ Wallet → online
-  if (m === "wallet") m = "online";
+      // ✅ Wallet → online
+      if (m === "wallet") m = "online";
 
-  // ✅ Card ke saare variants → online
-  if (
-    m === "card" ||
-    m === "credit card" ||      // 👈 YEH ADD KARO (aapka exact case)
-    m === "debit card" ||
-    m === "creditcard" ||
-    m === "debitcard" ||
-    m.includes("card")
-  ) {
-    m = "online";
-  }
+      // ✅ Card ke saare variants → online
+      if (
+        m === "card" ||
+        m === "credit card" ||      // 👈 YEH ADD KARO (aapka exact case)
+        m === "debit card" ||
+        m === "creditcard" ||
+        m === "debitcard" ||
+        m.includes("card")
+      ) {
+        m = "online";
+      }
 
-  if (m === "cash") bucket.cash += amount;
-  else if (m === "online") bucket.online += amount;
-  else if (m === "insurance") bucket.insurance += amount;
-};
+      if (m === "cash") bucket.cash += amount;
+      else if (m === "online") bucket.online += amount;
+      else if (m === "insurance") bucket.insurance += amount;
+    };
 
     // per-service discount ke baad ka net price (₹ ya %)
     const svcNet = (s) => {
@@ -2865,68 +3812,68 @@ router.get("/revenue-analytics", async (req, res) => {
     // ═══════════════════════════════════════════════════════════
     // 5.5️⃣ 🔥 ATTACH BANK CREDIT + CASH RECEIVED (Day-wise & Month-wise)
     // ═══════════════════════════════════════════════════════════
-const mapCreditDoc = (bc) => ({
-  bankCredit: Number(bc.bankCredit) || 0,
-  cashReceived: Number(bc.cashReceived) || 0,
-  grandTotal: Number(bc.grandTotal) || 0,
-  creditedDiff: Number(bc.creditedDiff) || 0,
-  diffStatus: bc.diffStatus || "—",
-  cashDiff: Number(bc.cashDiff) || 0,
-  cashStatus: bc.cashStatus || "—",
-  cashDenominations: Array.isArray(bc.cashDenominations)
-    ? bc.cashDenominations.map((d) => ({
-        denomination: Number(d.denomination) || 0,
-        qty: Number(d.qty) || 0,
-        amount: Number(d.amount) || 0,
-      }))
-    : [],
-  // ✅ NEW: Admin-entered denominations
-  rcvdCashDenominations: Array.isArray(bc.rcvdCashDenominations)
-    ? bc.rcvdCashDenominations.map((d) => ({
-        denomination: Number(d.denomination) || 0,
-        qty: Number(d.qty) || 0,
-        amount: Number(d.amount) || 0,
-      }))
-    : [],
-  // ✅ NEW: Clinic / Lab cash denominations
-  clinicCashDenominations: Array.isArray(bc.clinicCashDenominations)
-    ? bc.clinicCashDenominations.map((d) => ({
-        denomination: Number(d.denomination) || 0,
-        qty: Number(d.qty) || 0,
-        amount: Number(d.amount) || 0,
-      }))
-    : [],
-  labCashDenominations: Array.isArray(bc.labCashDenominations)
-    ? bc.labCashDenominations.map((d) => ({
-        denomination: Number(d.denomination) || 0,
-        qty: Number(d.qty) || 0,
-        amount: Number(d.amount) || 0,
-      }))
-    : [],
-  clinicRcvdCashDenominations: Array.isArray(bc.clinicRcvdCashDenominations)
-    ? bc.clinicRcvdCashDenominations.map((d) => ({
-        denomination: Number(d.denomination) || 0,
-        qty: Number(d.qty) || 0,
-        amount: Number(d.amount) || 0,
-      }))
-    : [],
-  labRcvdCashDenominations: Array.isArray(bc.labRcvdCashDenominations)
-    ? bc.labRcvdCashDenominations.map((d) => ({
-        denomination: Number(d.denomination) || 0,
-        qty: Number(d.qty) || 0,
-        amount: Number(d.amount) || 0,
-      }))
-    : [],
-  clinicRcvdCashReceived: Number(bc.clinicRcvdCashReceived) || 0,
-  labRcvdCashReceived: Number(bc.labRcvdCashReceived) || 0,
-  clinicCashReceived: Number(bc.clinicCashReceived) || 0,
-  labCashReceived: Number(bc.labCashReceived) || 0,
-  retailPharmacy: bc.retailPharmacy || {},
-  savedBy: bc.savedBy || "Admin",
-  savedAt: bc.savedAt || null,
-  reconciledBy: bc.reconciledBy || "",
-  reconciledAt: bc.reconciledAt || null,
-});
+    const mapCreditDoc = (bc) => ({
+      bankCredit: Number(bc.bankCredit) || 0,
+      cashReceived: Number(bc.cashReceived) || 0,
+      grandTotal: Number(bc.grandTotal) || 0,
+      creditedDiff: Number(bc.creditedDiff) || 0,
+      diffStatus: bc.diffStatus || "—",
+      cashDiff: Number(bc.cashDiff) || 0,
+      cashStatus: bc.cashStatus || "—",
+      cashDenominations: Array.isArray(bc.cashDenominations)
+        ? bc.cashDenominations.map((d) => ({
+          denomination: Number(d.denomination) || 0,
+          qty: Number(d.qty) || 0,
+          amount: Number(d.amount) || 0,
+        }))
+        : [],
+      // ✅ NEW: Admin-entered denominations
+      rcvdCashDenominations: Array.isArray(bc.rcvdCashDenominations)
+        ? bc.rcvdCashDenominations.map((d) => ({
+          denomination: Number(d.denomination) || 0,
+          qty: Number(d.qty) || 0,
+          amount: Number(d.amount) || 0,
+        }))
+        : [],
+      // ✅ NEW: Clinic / Lab cash denominations
+      clinicCashDenominations: Array.isArray(bc.clinicCashDenominations)
+        ? bc.clinicCashDenominations.map((d) => ({
+          denomination: Number(d.denomination) || 0,
+          qty: Number(d.qty) || 0,
+          amount: Number(d.amount) || 0,
+        }))
+        : [],
+      labCashDenominations: Array.isArray(bc.labCashDenominations)
+        ? bc.labCashDenominations.map((d) => ({
+          denomination: Number(d.denomination) || 0,
+          qty: Number(d.qty) || 0,
+          amount: Number(d.amount) || 0,
+        }))
+        : [],
+      clinicRcvdCashDenominations: Array.isArray(bc.clinicRcvdCashDenominations)
+        ? bc.clinicRcvdCashDenominations.map((d) => ({
+          denomination: Number(d.denomination) || 0,
+          qty: Number(d.qty) || 0,
+          amount: Number(d.amount) || 0,
+        }))
+        : [],
+      labRcvdCashDenominations: Array.isArray(bc.labRcvdCashDenominations)
+        ? bc.labRcvdCashDenominations.map((d) => ({
+          denomination: Number(d.denomination) || 0,
+          qty: Number(d.qty) || 0,
+          amount: Number(d.amount) || 0,
+        }))
+        : [],
+      clinicRcvdCashReceived: Number(bc.clinicRcvdCashReceived) || 0,
+      labRcvdCashReceived: Number(bc.labRcvdCashReceived) || 0,
+      clinicCashReceived: Number(bc.clinicCashReceived) || 0,
+      labCashReceived: Number(bc.labCashReceived) || 0,
+      retailPharmacy: bc.retailPharmacy || {},
+      savedBy: bc.savedBy || "Admin",
+      savedAt: bc.savedAt || null,
+      reconciledBy: bc.reconciledBy || "",
+      reconciledAt: bc.reconciledAt || null,
+    });
     if (rows.length > 0) {
       try {
         if (isMonthlyView) {
@@ -3132,15 +4079,15 @@ router.post("/save-bank-credit", async (req, res) => {
     const sanitizeDenoms = (arr) =>
       Array.isArray(arr)
         ? arr
-            .map((d) => {
-              const denomination = Number(d?.denomination);
-              const qty = Number(d?.qty) || 0;
-              if (!VALID_DENOMS.includes(denomination)) return null;
-              if (qty <= 0) return null;
-              return { denomination, qty, amount: denomination * qty };
-            })
-            .filter(Boolean)
-            .sort((a, b) => b.denomination - a.denomination)
+          .map((d) => {
+            const denomination = Number(d?.denomination);
+            const qty = Number(d?.qty) || 0;
+            if (!VALID_DENOMS.includes(denomination)) return null;
+            if (qty <= 0) return null;
+            return { denomination, qty, amount: denomination * qty };
+          })
+          .filter(Boolean)
+          .sort((a, b) => b.denomination - a.denomination)
         : [];
 
     const gt = Number(grandTotal) || 0;
@@ -3397,15 +4344,15 @@ router.post("/save-bank-credit", async (req, res) => {
     const sanitizeDenoms = (arr) =>
       Array.isArray(arr)
         ? arr
-            .map((d) => {
-              const denomination = Number(d?.denomination);
-              const qty = Number(d?.qty) || 0;
-              if (!VALID_DENOMS.includes(denomination)) return null;
-              if (qty <= 0) return null;
-              return { denomination, qty, amount: denomination * qty };
-            })
-            .filter(Boolean)
-            .sort((a, b) => b.denomination - a.denomination)
+          .map((d) => {
+            const denomination = Number(d?.denomination);
+            const qty = Number(d?.qty) || 0;
+            if (!VALID_DENOMS.includes(denomination)) return null;
+            if (qty <= 0) return null;
+            return { denomination, qty, amount: denomination * qty };
+          })
+          .filter(Boolean)
+          .sort((a, b) => b.denomination - a.denomination)
         : [];
 
     const gt = Number(grandTotal) || 0;
@@ -4217,7 +5164,7 @@ router.get("/getallreferralbookings", async (req, res) => {
       .maxTimeMS(5000)
       .exec();
 
-      // ═══════════════════════════════════════════════════════
+    // ═══════════════════════════════════════════════════════
     // 3️⃣ FETCH REFERRAL CONTACTS IN ONE QUERY (no N+1)
     // ═══════════════════════════════════════════════════════
     const refIds = new Set();
@@ -4379,7 +5326,7 @@ router.get("/getallreferralbookings", async (req, res) => {
         balanceAmount = Math.max(0, finalPayable - amountPaid);
       }
 
-       // ✅ Referral contact from map (Pehle ID se dhundo, nahi toh Name se dhundo)
+      // ✅ Referral contact from map (Pehle ID se dhundo, nahi toh Name se dhundo)
       const rc = (() => {
         const ids = [b.referralCustomerId, b.referralDoctorId, b.referralContactId];
         for (const id of ids) {
@@ -4479,7 +5426,7 @@ router.get("/getallreferralbookings", async (req, res) => {
         referralCommission: b.referralCommission || "",
         referralCommissionType: b.referralCommissionType || "",
         referralType: rc?.referralType || "",
-              referralType: rc?.referralType || "",
+        referralType: rc?.referralType || "",
         paymentQrImage: rc?.paymentQrImage || "", // ✅ TOP LEVEL FIELD
         referralContactDetails: rc
           ? {
@@ -5834,10 +6781,10 @@ router.post("/book", async (req, res) => {
       : Number(medicineTotal) || 0;
     const finalCategoryPayment = categoryPayment
       ? {
-          clinic: { paidAmount: Number(categoryPayment.clinic?.paidAmount) || 0 },
-          lab: { paidAmount: Number(categoryPayment.lab?.paidAmount) || 0 },
-          pharmacy: { paidAmount: Number(categoryPayment.pharmacy?.paidAmount) || 0 },
-        }
+        clinic: { paidAmount: Number(categoryPayment.clinic?.paidAmount) || 0 },
+        lab: { paidAmount: Number(categoryPayment.lab?.paidAmount) || 0 },
+        pharmacy: { paidAmount: Number(categoryPayment.pharmacy?.paidAmount) || 0 },
+      }
       : undefined;
 
     const commissionPercent = parseFloat(referralCommission) || 0;
@@ -6056,7 +7003,7 @@ router.post("/book", async (req, res) => {
       insuranceProvider: insuranceProvider || "",
       insurancePolicyNumber: insurancePolicyNumber || "",
       notes: notes || "",
-      addedBy: addedBy || { name: "N/A", empId: "" }, 
+      addedBy: addedBy || { name: "N/A", empId: "" },
       status: "confirmed",
       bookedAt: new Date(),
       isOP: isOP || false,
@@ -6203,7 +7150,7 @@ router.post("/book", async (req, res) => {
       console.error("❌ WhatsApp Error (ignored):", waError.response?.data || waError.message);
     }
 
-        // ============================================================
+    // ============================================================
     // 📤 SEND WHATSAPP TO REFERRAL CUSTOMER (THANK YOU)
     // ============================================================
     try {
@@ -7196,14 +8143,14 @@ router.put("/updateop/:bookingId", async (req, res) => {
       addedAt: s.addedAt || new Date(),
     }));
 
-        // ===== NORMALIZE LAB ITEMS =====
+    // ===== NORMALIZE LAB ITEMS =====
     const normalizedLabItems = Array.isArray(reqLabItems)
       ? reqLabItems.map((item) => {
         const price = Number(item.price) || 0;
         const discount = Number(item.discount) || 0;
         const discountType = item.discountType === "%" ? "%" : "₹"; // 👈 NAYA
         const paidAmount = Number(item.paidAmount) || 0;
-        
+
         // 👈 NAYA: % discount ko amount me convert karo
         const discountAmt = discountType === "%" ? (price * discount) / 100 : discount;
         const netAmount = Math.max(0, price - discountAmt);
@@ -7281,7 +8228,7 @@ router.put("/updateop/:bookingId", async (req, res) => {
     const subtotal = Number.isFinite(Number(clientSubtotal)) && Number(clientSubtotal) > 0 ? Number(clientSubtotal) : serverSubtotal;
     const commissionAmount = isRemove ? 0
       : (isReplace && !(finalReferralContactId || finalReferredByCustomer || finalReferredByDoctor)) ? 0
-      : (Number.isFinite(Number(clientCommissionAmount)) ? Number(clientCommissionAmount) : serverCommissionAmount);
+        : (Number.isFinite(Number(clientCommissionAmount)) ? Number(clientCommissionAmount) : serverCommissionAmount);
     const discountAmount = Number(discount) || 0;
 
     const finalPayableFromClient = Number(clientFinalPayable) || Number(clientFinalPayableAmount) || Number(clientGrandTotal) || Number(clientTotalAmount) || 0;
@@ -7382,7 +8329,7 @@ router.put("/updatecharges/:id", async (req, res) => {
     if (!booking) return res.status(404).json({ success: false, message: "Booking not found" });
 
     // NORMALIZE LAB ITEMS
-       // NORMALIZE LAB ITEMS
+    // NORMALIZE LAB ITEMS
     let normalizedLabItems = null;
     let computedLabFromItems = 0;
     let labPaidSum = 0;
@@ -7538,7 +8485,7 @@ router.put("/updatecharges/:id", async (req, res) => {
     if (!booking) return res.status(404).json({ success: false, message: "Booking not found" });
 
     // NORMALIZE LAB ITEMS
-       // NORMALIZE LAB ITEMS
+    // NORMALIZE LAB ITEMS
     let normalizedLabItems = null;
     let computedLabFromItems = 0;
     let labPaidSum = 0;

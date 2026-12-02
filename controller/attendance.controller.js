@@ -1204,6 +1204,73 @@ const NodeGeocoder = require("node-geocoder");
 
 
 
+const clearSummaryCacheSafe = () => {
+  try {
+    const summaryCtrl = require("./attendanceSummary.controller");
+    if (typeof summaryCtrl.clearSummaryCache === "function") {
+      summaryCtrl.clearSummaryCache();
+    }
+  } catch (e) {}
+};
+
+const parseShiftRangeHours = (timeRange) => {
+  if (!timeRange) return null;
+  const parseHM = (str) => {
+    const m = String(str || "").trim().match(/(\d{1,2})[:.](\d{2})\s*(AM|PM)?/i);
+    if (!m) return null;
+    let h = parseInt(m[1], 10);
+    const mn = parseInt(m[2], 10);
+    const ap = m[3]?.toUpperCase();
+    if (ap === "PM" && h < 12) h += 12;
+    if (ap === "AM" && h === 12) h = 0;
+    return h * 60 + mn;
+  };
+  const parts = String(timeRange).split(/[-]| to /i).map((s) => s.trim()).filter(Boolean);
+  if (parts.length < 2) return null;
+  const sm = parseHM(parts[0]);
+  const em0 = parseHM(parts[parts.length - 1]);
+  if (sm == null || em0 == null) return null;
+  const em = em0 <= sm ? em0 + 1440 : em0;
+  const h = Number(((em - sm) / 60).toFixed(2));
+  return h > 0 && h <= 24 ? h : null;
+};
+
+const resolveShiftHoursFromDoc = (shiftDoc, employee, dateInput = new Date()) => {
+  const fallback = employee?.shiftHours > 0 ? employee.shiftHours : 9;
+  if (!shiftDoc) return fallback;
+
+  const ea = shiftDoc.employeeAssignment || {};
+  const mode = ea.assignmentMode || "standard";
+  const d = dateInput ? new Date(dateInput) : new Date();
+  const dateKey = !isNaN(d.getTime())
+    ? d.toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" })
+    : new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+  const dayNum = parseInt(dateKey.slice(8, 10), 10) || 1;
+  const weekNum = Math.min(5, Math.ceil(dayNum / 7));
+
+  if (mode === "weekly" && Array.isArray(ea.weekwiseShifts) && ea.weekwiseShifts.length > 0) {
+    const ws = ea.weekwiseShifts.find((w) => Number(w.week) === weekNum);
+    if (ws?.timeRange) {
+      const parsed = parseShiftRangeHours(ws.timeRange);
+      if (parsed) return parsed;
+    }
+  }
+
+  if (ea.startTime && ea.endTime) {
+    const parsed = parseShiftRangeHours(`${ea.startTime} - ${ea.endTime}`);
+    if (parsed) return parsed;
+  }
+  if (ea.selectedTimeRange) {
+    const parsed = parseShiftRangeHours(ea.selectedTimeRange);
+    if (parsed) return parsed;
+  }
+  if (shiftDoc.startTime && shiftDoc.endTime) {
+    const parsed = parseShiftRangeHours(`${shiftDoc.startTime} - ${shiftDoc.endTime}`);
+    if (parsed) return parsed;
+  }
+  return fallback;
+};
+
 const geocoder = NodeGeocoder({
   provider: "openstreetmap",
 });
@@ -1211,6 +1278,9 @@ const geocoder = NodeGeocoder({
 // ─── Rate Limiter ───
 let lastRequestTime = 0;
 const MIN_REQUEST_INTERVAL = 1100; // 1.1 seconds
+
+
+
 
 // ─── Get Address from Coordinates ───
 const getAddressFromCoords = async (lat, lng) => {
@@ -1561,7 +1631,6 @@ function haversineDistance(lat1, lon1, lat2, lon2) {
 // };
 
 
-
 exports.checkIn = async (req, res) => {
   console.log("\n========================================");
   console.log("📍 [CHECK-IN] Request received at:", new Date().toISOString());
@@ -1657,6 +1726,14 @@ exports.checkIn = async (req, res) => {
       }
     }
 
+    const empShiftDoc = await Shift.findOne({
+      $or: [
+        { "employeeAssignment.employeeId": employeeId, isActive: true, isMasterShift: false },
+        { employeeId, isMasterShift: { $exists: false } }
+      ]
+    }).lean();
+    const resolvedShiftHours = resolveShiftHoursFromDoc(empShiftDoc, employee, new Date());
+
     const attendanceData = {
       employeeId,
       employeeEmail,
@@ -1669,6 +1746,7 @@ exports.checkIn = async (req, res) => {
       officeName: assignedLocation.name,
       status: "checked-in",
       checkInImage: checkInImage,
+      assignedShiftHours: resolvedShiftHours,
     };
 
     if (reason) {
@@ -1676,6 +1754,7 @@ exports.checkIn = async (req, res) => {
     }
 
     const attendance = await Attendance.create(attendanceData);
+    clearSummaryCacheSafe();
     const employeeName = employee.name || employeeEmail.split('@')[0];
     console.log("✅ [CHECK-IN] Attendance created:", attendance._id);
 
@@ -2610,7 +2689,6 @@ exports.checkIn = async (req, res) => {
 
 
 
-
 exports.checkOut = async (req, res) => {
   console.log("\n========================================");
   console.log("📍 [CHECK-OUT] Request received at:", new Date().toISOString());
@@ -2703,20 +2781,28 @@ exports.checkOut = async (req, res) => {
       0
     );
 
+    const empShiftDoc = await Shift.findOne({
+      $or: [
+        { "employeeAssignment.employeeId": employeeId, isActive: true, isMasterShift: false },
+        { employeeId, isMasterShift: { $exists: false } }
+      ]
+    }).lean();
+
     const checkOutTime = new Date();
     const checkInTime = new Date(existingCheckIn.checkInTime);
     const totalHours = (checkOutTime - checkInTime) / (1000 * 60 * 60);
     const workingHours = totalHours - existingCheckIn.totalBreakMinutes / 60;
-    const assignedShiftHours = employee.shiftHours || 8;
+    const assignedShiftHours = resolveShiftHoursFromDoc(empShiftDoc, employee, checkInTime);
     const otHours = workingHours > assignedShiftHours ? workingHours - assignedShiftHours : 0;
 
     const hourlyRate =
       existingCheckIn.basicSalary /
       existingCheckIn.workingDays /
-      existingCheckIn.assignedShiftHours;
+      (assignedShiftHours || existingCheckIn.assignedShiftHours || 9);
     const otRate = hourlyRate * existingCheckIn.otMultiplier;
     const otAmount = otHours * otRate;
 
+    existingCheckIn.assignedShiftHours = assignedShiftHours;
     existingCheckIn.checkOutTime = checkOutTime;
     existingCheckIn.totalHours = totalHours.toFixed(2);
     existingCheckIn.workingHours = workingHours.toFixed(2);
@@ -2736,6 +2822,7 @@ exports.checkOut = async (req, res) => {
     }
 
     await existingCheckIn.save();
+    clearSummaryCacheSafe();
     console.log("✅ [CHECK-OUT] Attendance updated. Working hours:", workingHours.toFixed(2));
 
     // ============================================
@@ -3236,13 +3323,28 @@ exports.getEmployeeAttendance = async (req, res) => {
       }
     }
 
-    const records = await Attendance.find(filter).sort({
-      checkInTime: -1,
-    });
+    const [rawRecords, employee, empShiftDoc] = await Promise.all([
+      Attendance.find(filter).sort({ checkInTime: -1 }).lean(),
+      Employee.findOne({ employeeId }).lean(),
+      Shift.findOne({
+        $or: [
+          { "employeeAssignment.employeeId": employeeId, isActive: true, isMasterShift: false },
+          { employeeId, isMasterShift: { $exists: false } }
+        ]
+      }).lean()
+    ]);
 
-    // ✅ Get employee name separately
-    const employee = await Employee.findOne({ employeeId });
     const employeeName = employee ? employee.name : null;
+    const records = empShiftDoc
+      ? rawRecords.map((rec) => ({
+          ...rec,
+          assignedShiftHours: resolveShiftHoursFromDoc(
+            empShiftDoc,
+            employee,
+            rec.checkInTime || rec.date || rec.createdAt
+          ),
+        }))
+      : rawRecords;
 
     res.status(200).json({
       message: "Employee attendance fetched successfully",
