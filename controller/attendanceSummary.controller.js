@@ -9283,6 +9283,7 @@ const Employee = require("../models/Employee");
 const Leave = require("../models/Leave");
 const Shift = require("../models/Shift");
 const Holiday = require("../models/Holiday");
+const AttendanceEditRequest = require('../models/AttendanceEditRequest'); // ✅ YE ADD KARO
 
 const formatDateLocal = (date) => {
   if (!date) return '';
@@ -12013,6 +12014,59 @@ exports.getBulkPayrollData = async (req, res) => {
 };
 
 
+
+// ── Lightweight in-memory cache (no external dependency) ──
+const summaryCache = (() => {
+  const store = new Map();
+  const DEFAULT_TTL = 60 * 1000; // 60 sec
+
+  return {
+    get(key) {
+      const item = store.get(key);
+      if (!item) return undefined;
+      if (Date.now() > item.expiresAt) {
+        store.delete(key);
+        return undefined;
+      }
+      return item.value;
+    },
+    set(key, value, ttlMs = DEFAULT_TTL) {
+      // prevent memory leak — cap size
+      if (store.size > 500) {
+        const firstKey = store.keys().next().value;
+        store.delete(firstKey);
+      }
+      store.set(key, { value, expiresAt: Date.now() + ttlMs });
+      return true;
+    },
+    del(key) { return store.delete(key); },
+    flushAll() { store.clear(); },
+  };
+})();
+
+const HARDCODED = {
+  "A": { start: "07:00", end: "17:00" }, "B": { start: "10:00", end: "19:00" },
+  "C": { start: "11:00", end: "20:00" }, "D": { start: "09:00", end: "21:00" },
+  "E": { start: "07:00", end: "21:30" }, "F": { start: "06:30", end: "22:00" },
+  "G": { start: "16:00", end: "23:00" }, "H": { start: "17:00", end: "22:00" },
+  "I": { start: "18:00", end: "22:00" }, "J": { start: "10:00", end: "22:00" },
+  "K": { start: "10:00", end: "21:30" }, "L": { start: "01:00", end: "12:00" },
+  "M": { start: "08:00", end: "14:00" }, "N": { start: "18:00", end: "23:00" },
+  "O": { start: "17:00", end: "23:00" }, "P": { start: "06:30", end: "17:00" },
+  "S": { start: "06:30", end: "13:00" }, "BR": { start: "07:00", end: "21:30" },
+};
+
+const parseHM = (t) => {
+  if (!t) return null;
+  const m = String(t).trim().match(/(\d{1,2})[:.](\d{2})\s*(AM|PM|am|pm)?/i);
+  if (!m) return null;
+  let h = +m[1]; const mn = +m[2]; const ap = m[3]?.toUpperCase();
+  if (ap === 'PM' && h < 12) h += 12;
+  if (ap === 'AM' && h === 12) h = 0;
+  return { h, m: mn };
+};
+
+exports.clearSummaryCache = () => summaryCache.flushAll();
 
 exports.getSummaryPageData = async (req, res) => {
   const reqStart = process.hrtime.bigint();
