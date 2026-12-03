@@ -4023,6 +4023,7 @@ router.get("/revenue-analytics", async (req, res) => {
     });
   }
 });
+
 router.post("/save-bank-credit", async (req, res) => {
   try {
     const {
@@ -4079,15 +4080,15 @@ router.post("/save-bank-credit", async (req, res) => {
     const sanitizeDenoms = (arr) =>
       Array.isArray(arr)
         ? arr
-          .map((d) => {
-            const denomination = Number(d?.denomination);
-            const qty = Number(d?.qty) || 0;
-            if (!VALID_DENOMS.includes(denomination)) return null;
-            if (qty <= 0) return null;
-            return { denomination, qty, amount: denomination * qty };
-          })
-          .filter(Boolean)
-          .sort((a, b) => b.denomination - a.denomination)
+            .map((d) => {
+              const denomination = Number(d?.denomination);
+              const qty = Number(d?.qty) || 0;
+              if (!VALID_DENOMS.includes(denomination)) return null;
+              if (qty <= 0) return null;
+              return { denomination, qty, amount: denomination * qty };
+            })
+            .filter(Boolean)
+            .sort((a, b) => b.denomination - a.denomination)
         : [];
 
     const gt = Number(grandTotal) || 0;
@@ -4131,14 +4132,15 @@ router.post("/save-bank-credit", async (req, res) => {
     };
 
     // ✅ Kisne save kiya (savedBy) — sirf tab update hoga jab bheja gaya ho; reconcile-only save me purana savedBy safe rahe
+    const setOnInsertFields = {}; // ✅ savedBy sirf pehli baar (naya record) — update me purana naam safe
     const savedByName = typeof savedBy === "string" ? savedBy.trim() : "";
     const reconciledByName = typeof reconciledBy === "string" ? reconciledBy.trim() : "";
     if (savedByName) {
       setFields.savedBy = savedByName;
       setFields.savedAt = new Date();
     } else if (!reconciledByName) {
-      setFields.savedBy = req.user?.name || req.user?.employeeName || "Admin";
-      setFields.savedAt = new Date();
+      setOnInsertFields.savedBy = req.user?.name || req.user?.employeeName || "Admin";
+      setOnInsertFields.savedAt = new Date();
     }
     // ✅ Reconciled By (+ time)
     if (reconciledByName) {
@@ -4180,7 +4182,7 @@ router.post("/save-bank-credit", async (req, res) => {
 
     const savedRecord = await BankCredit.findOneAndUpdate(
       filter,
-      { $set: setFields },
+      { $set: setFields, ...(Object.keys(setOnInsertFields).length ? { $setOnInsert: setOnInsertFields } : {}) },
       { new: true, upsert: true, setDefaultsOnInsert: true, runValidators: true }
     );
 

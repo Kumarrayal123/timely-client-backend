@@ -11281,6 +11281,8 @@ exports.getEditedAttendanceRecords = async (req, res) => {
     res.status(500).json({ success: false, message: 'Error fetching edited records', error: error.message });
   }
 };
+
+
 exports.getBulkPayrollData = async (req, res) => {
   try {
     const t0 = Date.now();
@@ -11353,6 +11355,9 @@ exports.getBulkPayrollData = async (req, res) => {
     attQuery.select(ATT_FIELDS);
 
     const tDb0 = Date.now();
+    const allShifts = await Shift.find({}).lean();   // 👈 NEW (Shift already file top pe imported hai)
+    const masterShiftsForShift = allShifts.filter(s => s.isMasterShift); // 👈 NEW (loop ke bahar ek baar)
+
     const [
       employees, attendanceRecords, leaves, holidays, summaries, compOffs, weekOffRecords, approvedOTClaims
     ] = await Promise.all([
@@ -11574,7 +11579,9 @@ exports.getBulkPayrollData = async (req, res) => {
       const weekOffDates = weekOffDatesMap[emp.employeeId] || [];
       const weekOffSet = new Set(weekOffDates);
 
-      const shiftHours = emp.shiftHours || 9;
+      // ✅ FIX 1: Employee doc ke bajaye resolved shift se shiftHours lo
+      const empShiftInfo = getEmployeeShift(emp.employeeId, allShifts, masterShiftsForShift, emp);
+      const shiftHours = empShiftInfo?.duration || emp.shiftHours || 9;
 
       let salaryForMonth = emp.salaryPerMonth || 0;
       if (Array.isArray(emp.salaryIncrements) && emp.salaryIncrements.length > 0) {
@@ -11607,10 +11614,13 @@ exports.getBulkPayrollData = async (req, res) => {
         const dk = `${monthPrefix}-${String(dayNo).padStart(2, "0")}`;
         if (dk > todayKey) continue;
         if (isLeaveDay(dk)) continue;
+        // ✅ FIX 2: per-day shift hours use karo (weekly shifts ke liye safe)
+        const dayShiftInfo = getEmployeeShift(emp.employeeId, allShifts, masterShiftsForShift, emp, dk);
+        const dayShiftHours = dayShiftInfo?.duration || shiftHours;
         const hrs = attendanceMap.get(dk);
         if (hrs !== undefined && hrs > 0) {
-          if (hrs >= shiftHours * 0.8) { presentDays++; totalWorkingDays += 1; }
-          else if (hrs >= shiftHours * 0.4) { halfDays += 0.5; totalWorkingDays += 0.5; }
+          if (hrs >= dayShiftHours * 0.8) { presentDays++; totalWorkingDays += 1; }
+          else if (hrs >= dayShiftHours * 0.4) { halfDays += 0.5; totalWorkingDays += 0.5; }
         }
       }
 
@@ -11682,7 +11692,11 @@ exports.getBulkPayrollData = async (req, res) => {
         if (r.hours) h = parseFloat(r.hours);
         else if (r.totalHours) h = parseFloat(r.totalHours);
         else if (r.checkInTime && r.checkOutTime) h = (new Date(r.checkOutTime) - new Date(r.checkInTime)) / 3600000;
-        if (h > shiftHours) calculatedOTHours += (h - shiftHours);
+        // ✅ FIX 3: per-day shift hours use karo OT calculation ke liye
+        const dkOT = formatDateLocal(r.date || r.checkInTime);
+        const otShiftInfo = getEmployeeShift(emp.employeeId, allShifts, masterShiftsForShift, emp, dkOT);
+        const otShiftHours = otShiftInfo?.duration || shiftHours;
+        if (h > otShiftHours) calculatedOTHours += (h - otShiftHours);
       });
       if (totalOTHours === 0 && calculatedOTHours > 0) totalOTHours = calculatedOTHours;
       totalOTHours = Number(totalOTHours.toFixed(2));
@@ -13455,7 +13469,6 @@ exports.deleteAttendanceBackup = async (req, res) => {
 };
 
 
-
 exports.getSingleEmployeePayrollData = async (req, res) => {
   try {
     const { month, employeeId, employeeObjectId } = req.query;
@@ -13486,7 +13499,8 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
     const Holiday = require("../models/Holiday");
     const AttendanceSummary = require("../models/AttendanceSummary");
     const WeekOff = require("../models/WeekOff");
-    const ClaimedOT = require("../models/ClaimedOT"); // ✅ NEW
+    const ClaimedOT = require("../models/ClaimedOT");
+    const Shift = require("../models/Shift"); // ✅ NEW — shift resolution
 
     // ---------- 3. Find employee ----------
     let employeeQuery;
@@ -13513,7 +13527,8 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
       summaries,
       compOffs,
       weekOffRecords,
-      approvedOTClaims, // ✅ NEW
+      approvedOTClaims,
+      allShifts, // ✅ NEW — Shift collection fetch
     ] = await Promise.all([
       Attendance.find({
         employeeId: empIdStr,
@@ -13548,7 +13563,6 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
 
       WeekOff.find().sort({ createdAt: -1 }).lean(),
 
-      // ✅ NEW: Approved OT claims from ClaimedOT collection
       (async () => {
         try {
           return await ClaimedOT.find({
@@ -13561,7 +13575,122 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
           return [];
         }
       })(),
+
+      // ✅ NEW — bilkul bulk-payroll jaisi query
+      Shift.find({
+        $or: [
+          { isMasterShift: true, isActive: true },
+          { isMasterShift: false, isActive: true },
+          { isMasterShift: { $exists: false } },
+        ],
+      })
+        .select(
+          "employeeId isMasterShift isActive shiftType shiftName shiftCategory isBrakeShift timeSlots startTime endTime employeeAssignment selectedEmployees"
+        )
+        .lean(),
     ]);
+
+    // ============================================================================
+    // 🚀 ✅ NEW: SHIFT RESOLUTION (bulk-payroll jaisa — 100% same)
+    // ============================================================================
+    const masterShifts = allShifts.filter((s) => s.isMasterShift);
+
+    const masterShiftMap = new Map();
+    masterShifts.forEach((s) => {
+      if (s.shiftType) masterShiftMap.set(String(s.shiftType).trim().toUpperCase(), s);
+    });
+
+    const shiftMap = {};
+    allShifts.forEach((s) => {
+      if (s.isMasterShift) return;
+      if (s.employeeAssignment?.employeeId) {
+        const id = String(s.employeeAssignment.employeeId).trim();
+        if (!shiftMap[id] || s.isActive) shiftMap[id] = s;
+      }
+      const addEmp = (emp) => {
+        const id = typeof emp === "object" ? emp.employeeId : emp;
+        if (id) shiftMap[String(id).trim()] = s;
+      };
+      s.employeeAssignment?.selectedEmployees?.forEach(addEmp);
+      s.selectedEmployees?.forEach(addEmp);
+    });
+
+    // resolve hours from time range string (same as bulk)
+    const parseHM = (t) => {
+      if (!t) return null;
+      const m = String(t).trim().match(/(\d{1,2})[:.](\d{2})\s*(AM|PM|am|pm)?/i);
+      if (!m) return null;
+      let h = parseInt(m[1], 10);
+      const mn = parseInt(m[2], 10);
+      const ampm = m[3] ? m[3].toUpperCase() : null;
+      if (ampm === "PM" && h < 12) h += 12;
+      if (ampm === "AM" && h === 12) h = 0;
+      return { h, m: mn };
+    };
+
+    const parseRange = (range, master) => {
+      if (master?.isBrakeShift && Array.isArray(master.timeSlots) && master.timeSlots.length >= 2) {
+        const p1 = String(master.timeSlots[0]?.timeRange || "").split(/[-]| to /i).map((s) => s.trim());
+        const p2 = String(master.timeSlots[1]?.timeRange || "").split(/[-]| to /i).map((s) => s.trim());
+        if (p1[0] && p2[p2.length - 1]) return { start: p1[0], end: p2[p2.length - 1] };
+      }
+      if (master?.timeSlots?.[0]?.timeRange) {
+        const parts = String(master.timeSlots[0].timeRange).split(/[-]| to /i).map((s) => s.trim());
+        if (parts.length >= 2) return { start: parts[0], end: parts[parts.length - 1] };
+      }
+      if (range) {
+        const parts = String(range).split(/[-]| to /i).map((s) => s.trim()).filter(Boolean);
+        if (parts.length >= 2) return { start: parts[0], end: parts[parts.length - 1] };
+      }
+      return { start: null, end: null };
+    };
+
+    const getShiftHoursForEmp = (empId, empDoc) => {
+      const cleanId = String(empId).trim();
+      const assignment = shiftMap[cleanId];
+      const ea = assignment?.employeeAssignment || {};
+
+      let start = null, end = null, shiftType = null;
+
+      if (assignment) {
+        shiftType = assignment.shiftType || ea.shiftType;
+        const master = shiftType ? masterShiftMap.get(String(shiftType).trim().toUpperCase()) : null;
+
+        if (ea.startTime && ea.endTime) {
+          start = ea.startTime; end = ea.endTime;
+        } else if (ea.selectedTimeRange) {
+          const p = parseRange(ea.selectedTimeRange, master || assignment);
+          start = p.start; end = p.end;
+        } else if (assignment.startTime && assignment.endTime) {
+          start = assignment.startTime; end = assignment.endTime;
+        } else if (master) {
+          const p = parseRange(null, master);
+          start = p.start; end = p.end;
+        }
+      }
+
+      // Fallback to emp's shiftType
+      if ((!start || !end) && empDoc?.shiftType) {
+        const m = masterShiftMap.get(String(empDoc.shiftType).trim().toUpperCase());
+        if (m) {
+          const p = parseRange(null, m);
+          start = start || p.start; end = end || p.end;
+        }
+      }
+
+      if (!start && empDoc?.shiftStart) start = empDoc.shiftStart;
+      if (!end && empDoc?.shiftEnd) end = empDoc.shiftEnd;
+
+      const st = parseHM(start);
+      const en = parseHM(end);
+      if (!st || !en) return empDoc?.shiftHours || 9;
+
+      let sm = st.h * 60 + st.m;
+      let em = en.h * 60 + en.m;
+      if (em <= sm) em += 1440;
+      const h = (em - sm) / 60;
+      return h > 0 && h < 24 ? +h.toFixed(2) : empDoc?.shiftHours || 9;
+    };
 
     // ---------- 5. Department-wise holiday filter ----------
     const empDept = (employee.department || "").trim().toLowerCase();
@@ -13579,14 +13708,13 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
         }
       }
       if (depts.length === 0) return true;
-      if (depts.some((d) => ["all", "all departments"].includes(d.toLowerCase())))
-        return true;
+      if (depts.some((d) => ["all", "all departments"].includes(d.toLowerCase()))) return true;
       if (!empDept) return true;
       return depts.some((d) => d.toLowerCase().trim() === empDept);
     });
 
     // ============================================================================
-    // 🚀 WEEK OFF DATES CALCULATION — unchanged
+    // 🚀 WEEK OFF DATES CALCULATION
     // ============================================================================
     const WEEK_DAYS = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
     const DAY_MAP = { Sunday: 0, Monday: 1, Tuesday: 2, Wednesday: 3, Thursday: 4, Friday: 5, Saturday: 6 };
@@ -13690,7 +13818,8 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
       return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
     };
 
-    const shiftHours = employee.shiftHours || 8;
+    // ✅ FIX 1: Employee doc ke bajaye resolved shift use karo
+    const shiftHours = getShiftHoursForEmp(empIdStr, employee);
     const weekOffPerMonth = employee.weekOffPerMonth || 4;
     const weekOffDateSet = new Set(weekOffDates);
 
@@ -13781,18 +13910,11 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
       }
     }
 
-    // ✅ FIX: Week-off cap ab month ki actual week-off dates ke hisaab se
-    //    - 4 Sunday wale month: cap = 4
-    //    - 5 Sunday wale month: cap = 5
     const weekOffDatesInMonth = allWeekOffDates.length;
     const weekOffCap = weekOffDatesInMonth > 0
       ? weekOffDatesInMonth
       : (weekOffPerMonth || 4);
 
-    // ✅ FIX: earned week-off formula
-    //    - 4 Sunday wale month: floor(totalWorkingDays / 5)
-    //    - 5 Sunday wale month: floor(totalWorkingDays / 4)
-    //    (5 Sunday wale month me 4 din kaam par 1 week-off milta hai)
     const weekOffDivisor = weekOffCap === 5 ? 4 : 5;
     let earnedWeekOffs = Math.floor(totalWorkingDays / weekOffDivisor);
     earnedWeekOffs = Math.min(earnedWeekOffs, weekOffCap);
@@ -13901,7 +14023,7 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
     const formattedOTHours = `${Math.floor(totalOTHours)}h ${Math.round((totalOTHours - Math.floor(totalOTHours)) * 60)}m`;
 
     // ============================================================================
-    // ✅ FIXED: APPROVED OT FROM CLAIMED_OT
+    // ✅ APPROVED OT FROM CLAIMED_OT
     // ============================================================================
     let approvedOTAmount = 0;
     let approvedOTHours = 0;
@@ -13916,7 +14038,6 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
     approvedOTAmount = Math.round(approvedOTAmount);
     approvedOTHours = Number(approvedOTHours.toFixed(2));
 
-    // Approved OT priority — same as bulk-payroll frontend
     const finalOTAmount = approvedOTAmount > 0 ? approvedOTAmount : 0;
 
     const finalPay = Math.max(0, Math.round(baseCalculatedSalary + finalOTAmount));
@@ -13976,8 +14097,8 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
       weekOffs: usedWeekOffs,
       earnedWeekOffs,
       defaultWeekOffs: weekOffPerMonth,
-      targetWeekOffCount: weekOffCap,      // ✅ FIX: month ki actual week-off count
-      maxAllowedWeekOffs: weekOffCap,      // ✅ FIX: bulk jaisa consistent field
+      targetWeekOffCount: weekOffCap,
+      maxAllowedWeekOffs: weekOffCap,
       totalWeekOffDays: allWeekOffDates.length,
       weekOffDates,
       weekOffDay: employee.weekOffDay || "Sunday",
@@ -14027,7 +14148,7 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
       department: employee.department,
       designation: employee.designation || employee.role,
       role: employee.role || employee.designation,
-      shiftHours,
+      shiftHours, // ✅ resolved (6.5)
       joiningDate: employee.joinDate || employee.joiningDate || "",
       location: employee.location || "",
       bankAccount: employee.bankAccount || employee.bankAccountNo || "",
@@ -14075,7 +14196,6 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
     res.status(500).json({ success: false, message: error.message });
   }
 };
-
 
 
 // ============================================================================
