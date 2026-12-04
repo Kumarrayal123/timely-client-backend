@@ -734,7 +734,7 @@ employeeSchema.methods.getSalaryForDate = async function (date) {
   const applicableIncrements = activeIncrements.filter(inc => {
     const incDate = new Date(inc.effectiveFrom);
     const incMonthStr = incDate.toISOString().slice(0, 7);
-    return incMonthStr < targetMonthStr;
+    return incMonthStr <= targetMonthStr;
   });
 
   applicableIncrements.sort((a, b) => new Date(b.effectiveFrom) - new Date(a.effectiveFrom));
@@ -757,17 +757,17 @@ employeeSchema.methods.getSalaryForDate = async function (date) {
   if (activeIncrements.length > 0) {
     const earliestIncrement = [...activeIncrements].sort((a, b) => new Date(a.effectiveFrom).getTime() - new Date(b.effectiveFrom).getTime())[0];
 
-    return {
-      salaryPerMonth: earliestIncrement.oldSalaryPerMonth || this.salaryPerMonth,
-      basicPay: earliestIncrement.oldBasicPay || this.basicPay,
-      hra: earliestIncrement.oldHra || this.hra,
-      conveyanceAllowance: earliestIncrement.oldConveyanceAllowance || this.conveyanceAllowance,
-      medicalAllowance: earliestIncrement.oldMedicalAllowance || this.medicalAllowance,
-      performanceAllowance: earliestIncrement.oldPerformanceAllowance || this.performanceAllowance,
-      specialAllowance: earliestIncrement.oldSpecialAllowance || this.specialAllowance,
-      ctc: earliestIncrement.oldCtc || this.ctc,
-      effectiveFrom: this.joinDate
-    };
+  return {
+  salaryPerMonth: earliestIncrement.oldSalaryPerMonth ?? 0,
+  basicPay: earliestIncrement.oldBasicPay ?? 0,
+  hra: earliestIncrement.oldHra ?? 0,
+  conveyanceAllowance: earliestIncrement.oldConveyanceAllowance ?? 0,
+  medicalAllowance: earliestIncrement.oldMedicalAllowance ?? 0,
+  performanceAllowance: earliestIncrement.oldPerformanceAllowance ?? 0,
+  specialAllowance: earliestIncrement.oldSpecialAllowance ?? 0,
+  ctc: earliestIncrement.oldCtc ?? 0,
+  effectiveFrom: this.joinDate
+};
   }
 
   return {

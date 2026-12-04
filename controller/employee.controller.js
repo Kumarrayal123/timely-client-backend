@@ -4561,7 +4561,22 @@ const addEmployee = async (req, res) => {
 const getEmployees = async (req, res) => {
   try {
     const employees = await Employee.find();
-    res.json(employees);
+    const currentMonth = new Date().toISOString().slice(0, 7); // "2026-12"
+
+    const employeesWithSalary = await Promise.all(employees.map(async (emp) => {
+      try {
+        const salary = await emp.getSalaryForMonth(currentMonth);
+        return {
+          ...emp.toObject(),
+          salaryForCurrentMonth: salary.salaryPerMonth,   // ✅ current month ki salary
+          currentMonthSalary: salary,                      // ✅ poora breakdown (basic, hra, etc.)
+        };
+      } catch (e) {
+        return { ...emp.toObject(), salaryForCurrentMonth: emp.salaryPerMonth };
+      }
+    }));
+
+    res.json(employeesWithSalary);
   } catch (error) {
     res.status(500).json({ message: "Server Error", error });
   }
@@ -4959,38 +4974,37 @@ const updateEmployee = async (req, res) => {
   try {
     const { id } = req.params;
     let updateData = { ...req.body };
-    
+
     const existingEmployee = await Employee.findById(id);
     if (!existingEmployee) {
       return res.status(404).json({ success: false, message: "Employee not found" });
     }
-    
-    // ✅✅✅ FIX: Agar firstName ya lastName change hua hai, toh "name" bhi recompute karo
-    // Kyunki pre('save') middleware findByIdAndUpdate pe nahi chalti
+
+    // ✅ Agar firstName ya lastName change hua hai, toh "name" bhi recompute karo
     if (updateData.firstName !== undefined || updateData.lastName !== undefined) {
       const newFirstName = updateData.firstName !== undefined ? updateData.firstName : existingEmployee.firstName;
       const newLastName = updateData.lastName !== undefined ? updateData.lastName : existingEmployee.lastName;
       updateData.name = `${newFirstName || ''} ${newLastName || ''}`.trim();
       console.log("✅ [UPDATE] Name recomputed:", updateData.name);
     }
-    
+
     // ✅ PAN Card - Always uppercase
     if (updateData.panNumber !== undefined) {
       updateData.panNumber = updateData.panNumber ? updateData.panNumber.toUpperCase() : "";
     }
-    
+
     // ✅ Aadhaar Card - Only digits, max 12
     if (updateData.aadharNumber !== undefined) {
-      updateData.aadharNumber = updateData.aadharNumber ? 
+      updateData.aadharNumber = updateData.aadharNumber ?
         String(updateData.aadharNumber).replace(/\D/g, '').slice(0, 12) : "";
     }
-    
+
     const salaryFields = [
       'salaryPerMonth', 'ctc', 'basicPay', 'hra', 'conveyanceAllowance',
       'medicalAllowance', 'performanceAllowance', 'specialAllowance',
       'ptax', 'gmcAmount', 'otherDeductions'
     ];
-    
+
     salaryFields.forEach(field => {
       if (updateData[field] !== undefined && updateData[field] !== null && updateData[field] !== '') {
         updateData[field] = Number(updateData[field]);
@@ -4999,9 +5013,9 @@ const updateEmployee = async (req, res) => {
 
     const newSalary = updateData.salaryPerMonth;
     const oldSalary = existingEmployee.salaryPerMonth;
-    
+
     const mongooseUpdate = { $set: {}, $push: {} };
-    
+
     Object.keys(updateData).forEach(key => {
       mongooseUpdate.$set[key] = updateData[key];
     });
@@ -5015,15 +5029,12 @@ const updateEmployee = async (req, res) => {
         effectiveDate = new Date();
       }
       effectiveDate.setHours(0, 0, 0, 0);
-      
-      if (existingEmployee.salaryIncrements && existingEmployee.salaryIncrements.length > 0) {
-        for (let i = 0; i < existingEmployee.salaryIncrements.length; i++) {
-          existingEmployee.salaryIncrements[i].isActive = false;
-        }
-      } else {
+
+      // ✅ FIX: Purane increments ko isActive=false mat karo — history kharab hoti hai
+      if (!existingEmployee.salaryIncrements) {
         existingEmployee.salaryIncrements = [];
       }
-      
+
       const incrementRecord = {
         incrementType: 'amount',
         incrementValue: newSalary - oldSalary,
@@ -5049,7 +5060,7 @@ const updateEmployee = async (req, res) => {
         reason: updateData.incrementReason || "Salary updated via Edit Employee",
         isActive: true
       };
-      
+
       existingEmployee.salaryIncrements.push(incrementRecord);
       mongooseUpdate.$set.salaryIncrements = existingEmployee.salaryIncrements;
     }
@@ -5061,12 +5072,12 @@ const updateEmployee = async (req, res) => {
         mongooseUpdate.$set.isAllowedImageCapturedAttendance = Boolean(updateData.isAllowedImageCapturedAttendance);
       }
     }
-    
-    const updatedEmployee = await Employee.findByIdAndUpdate(id, mongooseUpdate, { 
-      new: true, 
-      runValidators: true 
+
+    const updatedEmployee = await Employee.findByIdAndUpdate(id, mongooseUpdate, {
+      new: true,
+      runValidators: true
     });
-    
+
     console.log("✅ [UPDATE] Employee updated. New name:", updatedEmployee.name);
 
     if (updateData.shiftType) {
@@ -5078,12 +5089,12 @@ const updateEmployee = async (req, res) => {
         console.error("⚠️ Failed to sync shift on employee update:", shiftSyncErr.message);
       }
     }
-    
-    res.status(200).json({ 
-      success: true, 
-      message: "Employee updated successfully", 
-      data: updatedEmployee,        // ✅ "data" key bhi bhejo
-      employee: updatedEmployee 
+
+    res.status(200).json({
+      success: true,
+      message: "Employee updated successfully",
+      data: updatedEmployee,
+      employee: updatedEmployee
     });
   } catch (error) {
     console.error("Update employee error:", error);
@@ -5421,6 +5432,11 @@ const applyEmployeeSalaryIncrement = async (req, res) => {
       createdAt: new Date()
     };
     employee.salaryIncrements.push(incrementRecord);
+
+    // ✅ Ye 2 lines add karo
+    employee.salaryPerMonth = newSalary;
+    employee.salaryEffectiveDate = effectiveFrom;
+
     await employee.save();
     res.status(200).json({ success: true, message: 'Increment added', data: { employee, increment: incrementRecord } });
   } catch (error) {

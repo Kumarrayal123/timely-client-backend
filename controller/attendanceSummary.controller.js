@@ -11282,7 +11282,6 @@ exports.getEditedAttendanceRecords = async (req, res) => {
   }
 };
 
-
 exports.getBulkPayrollData = async (req, res) => {
   try {
     const t0 = Date.now();
@@ -11583,16 +11582,35 @@ exports.getBulkPayrollData = async (req, res) => {
       const empShiftInfo = getEmployeeShift(emp.employeeId, allShifts, masterShiftsForShift, emp);
       const shiftHours = empShiftInfo?.duration || emp.shiftHours || 9;
 
-      let salaryForMonth = emp.salaryPerMonth || 0;
-      if (Array.isArray(emp.salaryIncrements) && emp.salaryIncrements.length > 0) {
-        const targetKey = `${monthPrefix}-15`;
-        let applicable = emp.originalSalary || emp.salaryPerMonth;
-        emp.salaryIncrements.forEach(inc => {
-          if (inc.effectiveFrom && formatDateLocal(inc.effectiveFrom) <= targetKey && inc.newSalary) applicable = inc.newSalary;
-        });
-        salaryForMonth = applicable;
-      }
+      // ✅ Month-wise salary resolve karo (inline, no DB call)
+let salaryForMonth = emp.salaryPerMonth || 0;
+
+const activeIncrements = (emp.salaryIncrements || []).filter(inc => inc.isActive !== false);
+
+if (activeIncrements.length > 0) {
+  const targetMonthStr = month; // "2026-11"
+
+  const applicableIncrements = activeIncrements
+    .filter(inc => {
+      if (!inc.effectiveFrom) return false;
+      const incMonthStr = formatDateLocal(inc.effectiveFrom).slice(0, 7); // "2026-12"
+      return incMonthStr <= targetMonthStr;
+    })
+    .sort((a, b) => new Date(b.effectiveFrom) - new Date(a.effectiveFrom));
+
+  if (applicableIncrements.length > 0) {
+    salaryForMonth = applicableIncrements[0].newSalaryPerMonth ?? emp.salaryPerMonth ?? 0;
+  } else {
+    const earliest = [...activeIncrements].sort(
+      (a, b) => new Date(a.effectiveFrom) - new Date(b.effectiveFrom)
+    )[0];
+    salaryForMonth = earliest.oldSalaryPerMonth ?? 0;
+  }
+}
+
       const dailyRate = daysInMonth > 0 ? salaryForMonth / daysInMonth : 0;
+
+      
 
       const attendanceMap = new Map();
       attendanceForEmployee.forEach((r) => {
@@ -12026,7 +12044,6 @@ exports.getBulkPayrollData = async (req, res) => {
     res.status(500).json({ success: false, message: error.message });
   }
 };
-
 
 
 // ── Lightweight in-memory cache (no external dependency) ──
@@ -13965,18 +13982,39 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
     }
 
     // salary
-    let salaryForMonth = employee.salaryPerMonth || 0;
-    let originalSalary = employee.originalSalary || employee.salaryPerMonth;
-    if (employee.salaryIncrements && employee.salaryIncrements.length > 0) {
-      const targetDate = new Date(year, monthNum - 1, 15);
-      let applicableSalary = employee.originalSalary || employee.salaryPerMonth;
-      employee.salaryIncrements.forEach((inc) => {
-        const effDate = new Date(inc.effectiveFrom);
-        if (effDate <= targetDate && inc.newSalary) applicableSalary = inc.newSalary;
-      });
-      salaryForMonth = applicableSalary;
-    }
+   // ✅ Month-wise salary resolve karo (inline, no DB call)
+// ✅ Month-wise salary resolve karo (inline, no DB call)
+let salaryForMonth = employee.salaryPerMonth || 0;
+
+const activeIncrements = (employee.salaryIncrements || []).filter(inc => inc.isActive !== false);
+
+if (activeIncrements.length > 0) {
+  const targetMonthStr = month; // "2026-11"
+
+  const applicableIncrements = activeIncrements
+    .filter(inc => {
+      if (!inc.effectiveFrom) return false;
+      const incMonthStr = formatDateLocal(inc.effectiveFrom).slice(0, 7); // "2026-12"
+      return incMonthStr <= targetMonthStr;
+    })
+    .sort((a, b) => new Date(b.effectiveFrom) - new Date(a.effectiveFrom));
+
+  if (applicableIncrements.length > 0) {
+    salaryForMonth = applicableIncrements[0].newSalaryPerMonth ?? employee.salaryPerMonth ?? 0;
+  } else {
+    const earliest = [...activeIncrements].sort(
+      (a, b) => new Date(a.effectiveFrom) - new Date(b.effectiveFrom)
+    )[0];
+    salaryForMonth = earliest.oldSalaryPerMonth ?? 0;
+  }
+}
     const dailyRate = salaryForMonth > 0 ? salaryForMonth / daysInMonth : 0;
+
+
+    // ✅ Ye line add karo
+const originalSalary = activeIncrements.length > 0
+  ? [...activeIncrements].sort((a, b) => new Date(a.effectiveFrom) - new Date(b.effectiveFrom))[0].oldSalaryPerMonth ?? 0
+  : employee.salaryPerMonth || 0;
 
     // holidays that actually count
     let holidayCount = 0;

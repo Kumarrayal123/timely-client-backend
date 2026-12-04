@@ -97,6 +97,54 @@ function timeToMinutes(timeStr) {
   return h * 60 + m;
 }
 
+
+
+// ===================================================================
+// ✅ CONSULT DOCTOR → LAB "Referred By" AUTO-FILL (helper)
+// Isko router file me routes se UPAR paste karo (Appointment & ReferralContact
+// wahi models hain jo routes me already use ho rahe hain).
+// ===================================================================
+const normDocName = (n) =>
+  String(n || "").toLowerCase().replace(/^dr\.?\s*/, "").replace(/\s+/g, " ").trim();
+
+const hasConsultService = (arr) =>
+  (Array.isArray(arr) ? arr : []).some((s) => /doctor\s*consultation/i.test(String(s?.name || "")));
+
+// referral abhi khali hai? (doctor khali ya "Self", customer khali, contact id nahi)
+const isNoReferral = ({ contactId, customer, doctor }) =>
+  !contactId &&
+  !String(customer || "").trim() &&
+  (!String(doctor || "").trim() || /^self$/i.test(String(doctor).trim()));
+
+// 1) isi booking me Doctor Consultation + doctor  2) nahi to same phone ki pichhli booking jisme consultation tha
+async function resolveConsultDoctor({ phone, selfId, ownDoctorName, ownServices }) {
+  let name = "";
+  if (String(ownDoctorName || "").trim() && hasConsultService(ownServices)) name = ownDoctorName;
+
+  if (!name && phone) {
+    const prev = await Appointment.find({
+      patientPhone: String(phone).trim(),
+      ...(selfId ? { _id: { $ne: selfId } } : {}),
+      "services.name": /doctor\s*consultation/i,
+      "slotDetails.doctorName": { $nin: ["", null] },
+      cancelled: { $ne: true },
+    })
+      .sort({ createdAt: -1 })
+      .limit(1)
+      .select("slotDetails.doctorName")
+      .lean();
+    name = prev[0]?.slotDetails?.doctorName || "";
+  }
+
+  name = String(name || "").trim();
+  if (!name) return null;
+
+  // Referral Management ke doctor contact se match (id mil jaye to commission/report sahi chalega)
+  const contacts = await ReferralContact.find({ referralType: "doctor" }).select("_id doctorName").lean();
+  const c = contacts.find((x) => normDocName(x.doctorName) === normDocName(name));
+  return { doctorName: c?.doctorName || name, contactId: c?._id || null };
+}
+
 // Default Configuration Preset
 const getDefaultConfig = () => {
   const days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
@@ -5037,8 +5085,6 @@ router.put("/:bookingId/update-partner-payment", async (req, res) => {
     });
   }
 });
-
-
 router.get("/getallreferralbookings", async (req, res) => {
   console.log("🟢 FAST CODE v5 —", new Date().toISOString());
   try {
@@ -5159,6 +5205,7 @@ router.get("/getallreferralbookings", async (req, res) => {
         referralCustomerId: 1, referralDoctorId: 1,
         referralCommission: 1, referralCommissionType: 1,
         slotDetails: 1,
+        labItems: 1, medicineItems: 1, // ✅ patient discount (gross price + discount) nikalne ke liye
         paymentQrImage: 1, // ✅ YAHAN ADD KIYA (QR IMAGE)
       })
       .lean()
@@ -5257,6 +5304,9 @@ router.get("/getallreferralbookings", async (req, res) => {
       return "cash";
     };
 
+    // ✅ Home Collection referral commission me count nahi hota (revenue/amount me count hota hai)
+    const isHomeCollection = (item) => /home\s*collection/i.test(String(item?.name || ""));
+
     // per-service discount ke baad ka net price (₹ ya %)
     const svcNet = (s) => {
       const price = Number(s?.price) || 0;
@@ -5290,19 +5340,45 @@ router.get("/getallreferralbookings", async (req, res) => {
       }));
 
       let serviceAmount = 0, labAmount = 0, pharmacyAmount = 0, feesAmount = 0;
+      // ✅ GROSS = discount se pehle ki price (referral commission isi pe banta hai)
+      let serviceGross = 0, labGross = 0, pharmacyGross = 0, feesGross = 0;
+      // ✅ Home Collection (lab) ka hissa — referral calc se bahar
+      let hcNet = 0, hcGross = 0;
       normalizedServices.forEach((s) => {
         const cat = classifyService(s);
         const price = Number(s.price) || 0; // already net
-        if (cat === "lab") labAmount += price;
-        else if (cat === "pharmacy") pharmacyAmount += price;
-        else if (cat === "fees") feesAmount += price;
-        else serviceAmount += price;
+        const gross = Number(s.grossPrice) || price;
+        if (cat === "lab" && isHomeCollection(s)) { hcNet += price; hcGross += gross; }
+        if (cat === "lab") { labAmount += price; labGross += gross; }
+        else if (cat === "pharmacy") { pharmacyAmount += price; pharmacyGross += gross; }
+        else if (cat === "fees") { feesAmount += price; feesGross += gross; }
+        else { serviceAmount += price; serviceGross += gross; }
       });
 
       const manualMedicineTotal = Number(b.medicineTotal) || 0;
       const manualLabTotal = Number(b.labTotal) || 0;
       pharmacyAmount += manualMedicineTotal;
       labAmount += manualLabTotal;
+
+      // Lab / Medicine items: price = gross, discount (₹ ya %) alag se. Items na ho to stored total hi gross maano
+      const itemsGross = (arr, fallback) => {
+        const list = Array.isArray(arr) ? arr : [];
+        if (list.length === 0) return fallback;
+        const g = list.reduce((sum, i) => sum + (Number(i?.price) || 0), 0);
+        return g > 0 ? g : fallback;
+      };
+      labGross += itemsGross(b.labItems, manualLabTotal);
+      if (Array.isArray(b.labItems)) {
+        b.labItems.forEach((i) => {
+          if (isHomeCollection(i)) { hcNet += svcNet(i); hcGross += Number(i?.price) || 0; }
+        });
+      }
+      pharmacyGross += itemsGross(b.medicineItems, manualMedicineTotal);
+      // safety: gross kabhi net se kam nahi
+      serviceGross = Math.max(serviceGross, serviceAmount);
+      labGross = Math.max(labGross, labAmount);
+      pharmacyGross = Math.max(pharmacyGross, pharmacyAmount);
+      feesGross = Math.max(feesGross, feesAmount);
 
       const servicesTotal = normalizedServices.reduce((sum, s) => sum + (Number(s.price) || 0), 0);
       const subtotal = Number(b.subtotal) || (servicesTotal + manualMedicineTotal + manualLabTotal);
@@ -5352,10 +5428,25 @@ router.get("/getallreferralbookings", async (req, res) => {
       const feesCommissionVal = Number(rc?.feesCommission) || 0;
       const feesCommissionType = rc?.feesCommissionType || "%";
 
-      const servicePayable = calcCategoryPayable(serviceAmount, serviceCommissionVal, serviceCommissionType);
-      const labPayable = calcCategoryPayable(labAmount, labCommissionVal, labCommissionType);
-      const pharmacyPayable = calcCategoryPayable(pharmacyAmount, pharmacyCommissionVal, pharmacyCommissionType);
-      const feesPayable = calcCategoryPayable(feesAmount, feesCommissionVal, feesCommissionType);
+      // ✅ Referral payable = (GROSS pe commission) − (patient ko diya gaya discount), kam se kam 0
+      //    discount ₹ ho ya % — gross − net se hi nikalta hai, isliye dono same kaam karte hain
+      const calcReferralShare = (gross, net, commissionVal, commissionType) => {
+        const commission = calcCategoryPayable(gross, commissionVal, commissionType);
+        const discountGiven = Math.max(0, Math.round((Number(gross) || 0) - (Number(net) || 0)));
+        return { commission, discountGiven, payable: Math.max(0, commission - discountGiven) };
+      };
+      const serviceShare = calcReferralShare(serviceGross, serviceAmount, serviceCommissionVal, serviceCommissionType);
+      // Lab: Home Collection hata ke (referral ke liye lab base)
+      const refLabGross = Math.max(0, labGross - hcGross);
+      const refLabNet = Math.max(0, labAmount - hcNet);
+      const labShare = calcReferralShare(refLabGross, refLabNet, labCommissionVal, labCommissionType);
+      const pharmacyShare = calcReferralShare(pharmacyGross, pharmacyAmount, pharmacyCommissionVal, pharmacyCommissionType);
+      const feesShare = calcReferralShare(feesGross, feesAmount, feesCommissionVal, feesCommissionType);
+
+      const servicePayable = serviceShare.payable;
+      const labPayable = labShare.payable;
+      const pharmacyPayable = pharmacyShare.payable;
+      const feesPayable = feesShare.payable;
       const partnerPayable = servicePayable + labPayable + pharmacyPayable + feesPayable;
 
       const referralPayoutPct = finalPayable > 0
@@ -5411,6 +5502,17 @@ router.get("/getallreferralbookings", async (req, res) => {
         serviceCommissionType, pharmacyCommissionType,
         labCommissionType, feesCommissionType,
         servicePayable, labPayable, pharmacyPayable, feesPayable, partnerPayable,
+        // ✅ NAYE fields (sirf dikhane ke liye): gross, commission (discount se pehle), patient ko diya discount
+        serviceGross, labGross: refLabGross, pharmacyGross, feesGross,
+        labHomeCollectionAmount: Math.round(hcNet), // Home Collection (referral me count nahi)
+        serviceCommissionAmount: serviceShare.commission,
+        labCommissionAmount: labShare.commission,
+        pharmacyCommissionAmount: pharmacyShare.commission,
+        feesCommissionAmount: feesShare.commission,
+        serviceDiscountGiven: serviceShare.discountGiven,
+        labDiscountGiven: labShare.discountGiven,
+        pharmacyDiscountGiven: pharmacyShare.discountGiven,
+        feesDiscountGiven: feesShare.discountGiven,
         referralPayoutPct,
         status: b.status || "confirmed",
         services: normalizedServices,
@@ -6781,6 +6883,23 @@ router.post("/book", async (req, res) => {
     const finalMedicineTotal = finalMedicineItems.length
       ? finalMedicineItems.reduce((sum, it) => sum + netOf(it), 0)
       : Number(medicineTotal) || 0;
+    // ===== ✅ LAB ADD HUA + REFERRAL KHALI => CONSULT DOCTOR AUTO "REFERRED BY" =====
+    let autoRef = null;
+    if (
+      finalLabItems.length > 0 &&
+      isNoReferral({ contactId: finalReferralContactId, customer: "", doctor: finalReferredBy })
+    ) {
+      try {
+        autoRef = await resolveConsultDoctor({
+          phone: patientPhone,
+          ownDoctorName: (slot && slot.doctorName) || doctorName,
+          ownServices: finalServices,
+        });
+      } catch (e) {
+        console.error("⚠️ Consult doctor auto-referral failed (ignored):", e.message);
+      }
+    }
+
     const finalCategoryPayment = categoryPayment
       ? {
         clinic: { paidAmount: Number(categoryPayment.clinic?.paidAmount) || 0 },
@@ -6951,12 +7070,12 @@ router.post("/book", async (req, res) => {
       appointmentType: appointmentType || "Consultation",
       priority: priority || "Normal",
 
-      referredBy: finalReferredBy,
-      referralContactId: finalReferralContactId,
+      referredBy: autoRef ? autoRef.doctorName : finalReferredBy,
+      referralContactId: autoRef ? autoRef.contactId : finalReferralContactId,
       referralCustomerId: finalReferralCustomerId,
-      referralDoctorId: finalReferralDoctorId,
+      referralDoctorId: autoRef ? autoRef.contactId : finalReferralDoctorId,
       referredByCustomer: referredByCustomer || "",
-      referredByDoctor: referredByDoctor || "",
+      referredByDoctor: autoRef ? autoRef.doctorName : (referredByDoctor || ""),
       referralCommission: referralCommission || "",
       referralCommissionType: referralCommissionType || "",
 
@@ -8046,8 +8165,7 @@ const itemNetAmount = (price, discount, discountType) => {
   const p = Number(price) || 0, d = Number(discount) || 0;
   const disc = discountType === "%" ? (p * d) / 100 : d;
   return Math.max(0, p - disc);
-};
-router.put("/updateop/:bookingId", async (req, res) => {
+};router.put("/updateop/:bookingId", async (req, res) => {
   try {
     const { bookingId } = req.params;
 
@@ -8220,6 +8338,32 @@ router.put("/updateop/:bookingId", async (req, res) => {
     const labTotal = normalizedLabItems.length > 0
       ? computedLabFromItems
       : (reqLabTotal !== undefined && reqLabTotal !== null ? Number(reqLabTotal) : Number(existing.labTotal) || 0);
+
+    // ===== ✅ LAB PEHLI BAAR ADD + REFERRAL KHALI => CONSULT DOCTOR AUTO "REFERRED BY" =====
+    // (edit form se explicit referral replace/remove ho to touch nahi karte)
+    if (
+      !isReplace &&
+      normalizedLabItems.length > 0 &&
+      !(Array.isArray(existing.labItems) && existing.labItems.length > 0) &&
+      isNoReferral({ contactId: finalReferralContactId, customer: finalReferredByCustomer || finalReferralCustomerId, doctor: finalReferredByDoctor || finalReferredBy })
+    ) {
+      try {
+        const auto = await resolveConsultDoctor({
+          phone: existing.patientPhone,
+          selfId: existing._id,
+          ownDoctorName: existing.slotDetails?.doctorName,
+          ownServices: normalizedServices,
+        });
+        if (auto) {
+          finalReferredByDoctor = auto.doctorName;
+          finalReferredBy = auto.doctorName;
+          finalReferralDoctorId = auto.contactId;
+          finalReferralContactId = auto.contactId;
+        }
+      } catch (e) {
+        console.error("⚠️ Consult doctor auto-referral failed (ignored):", e.message);
+      }
+    }
 
     const commissionPercent = parseFloat(finalReferralCommission) || 0;
     const serverSubtotal = servicesTotal + medicineTotal + labTotal;
@@ -8457,6 +8601,31 @@ router.put("/updatecharges/:id", async (req, res) => {
     };
 
     if (normalizedLabItems !== null) setData.labItems = normalizedLabItems;
+
+    // ===== ✅ LAB PEHLI BAAR ADD + REFERRAL KHALI => CONSULT DOCTOR AUTO "REFERRED BY" =====
+    if (
+      normalizedLabItems !== null &&
+      normalizedLabItems.length > 0 &&
+      !(Array.isArray(booking.labItems) && booking.labItems.length > 0) &&
+      isNoReferral({ contactId: booking.referralContactId, customer: booking.referredByCustomer || booking.referralCustomerId, doctor: booking.referredByDoctor || booking.referredBy })
+    ) {
+      try {
+        const auto = await resolveConsultDoctor({
+          phone: booking.patientPhone,
+          selfId: booking._id,
+          ownDoctorName: booking.slotDetails?.doctorName,
+          ownServices: booking.services,
+        });
+        if (auto) {
+          setData.referredByDoctor = auto.doctorName;
+          setData.referredBy = auto.doctorName;
+          setData.referralDoctorId = auto.contactId;
+          setData.referralContactId = auto.contactId;
+        }
+      } catch (e) {
+        console.error("⚠️ Consult doctor auto-referral failed (ignored):", e.message);
+      }
+    }
     if (normalizedMedicineItems !== null) setData.medicineItems = normalizedMedicineItems;
 
     await Appointment.updateOne({ _id: id }, { $set: setData });
@@ -8473,6 +8642,7 @@ router.put("/updatecharges/:id", async (req, res) => {
     return res.status(500).json({ success: false, message: error.message || "Failed to update charges" });
   }
 });
+
 
 router.put("/updatecharges/:id", async (req, res) => {
   try {
