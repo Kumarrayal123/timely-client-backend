@@ -210,7 +210,6 @@ const shiftSchema = new mongoose.Schema(
       }
     ],
 
-    // ✅ For brake shift (07:00-13:00 and 17:00-21:30)
     isBrakeShift: {
       type: Boolean,
       default: false
@@ -218,6 +217,7 @@ const shiftSchema = new mongoose.Schema(
 
     employeeAssignment: {
       employeeId: String,
+      realEmployeeId: String,        // ✅ NEW — actual employeeId (bina suffix)
       employeeName: String,
       selectedSlotId: String,
       selectedTimeRange: String,
@@ -239,6 +239,38 @@ const shiftSchema = new mongoose.Schema(
         shiftType: String,
         shiftName: String,
         timeRange: String
+      }],
+      monthlySchedules: [{
+        month: String,
+        assignmentMode: {
+          type: String,
+          enum: ['standard', 'weekly', 'monthly'],
+          default: 'monthly'
+        },
+        shiftType: String,
+        shiftName: String,
+        shiftCategory: String,
+        selectedTimeRange: String,
+        selectedDescription: String,
+        isBrakeShift: { type: Boolean, default: false },
+        weekwiseShifts: [{
+          week: Number,
+          shiftType: String,
+          shiftName: String,
+          timeRange: String
+        }],
+        updatedAt: { type: Date, default: Date.now }
+      }],
+      rangeSchedules: [{
+        fromDate: String,
+        toDate: String,
+        shiftType: String,
+        shiftName: String,
+        shiftCategory: String,
+        selectedTimeRange: String,
+        selectedDescription: String,
+        isBrakeShift: { type: Boolean, default: false },
+        updatedAt: { type: Date, default: Date.now }
       }],
       scheduledChange: {
         shiftType: String,
@@ -272,10 +304,9 @@ const shiftSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-// index
-shiftSchema.index(
-  { "employeeAssignment.employeeId": 1 },
-  { unique: true, sparse: true }
-);
+// ✅ Purane index ko chheda nahi — bas naye indexes add kiye
+shiftSchema.index({ "employeeAssignment.realEmployeeId": 1, isActive: 1 });
+shiftSchema.index({ "employeeAssignment.selectedMonths": 1 });
+shiftSchema.index({ "employeeAssignment.employeeId": 1, isActive: 1 });
 
 module.exports = mongoose.model("Shift", shiftSchema);

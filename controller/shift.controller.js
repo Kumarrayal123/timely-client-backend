@@ -955,6 +955,106 @@ const getMasterShiftDetails = async (shiftType) => {
   return { masterShift, timeRange, description };
 };
 
+const toISTDateStr = (val) => {
+  if (!val) return "";
+  if (typeof val === "string" && /^\d{4}-\d{2}-\d{2}/.test(val.trim())) {
+    return val.trim().slice(0, 10);
+  }
+  const d = new Date(val);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+};
+
+const addDaysToDateStr = (dateStr, delta) => {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + delta));
+  return dt.toISOString().slice(0, 10);
+};
+
+const upsertRangeSchedule = (existingRanges = [], newRange) => {
+  const nFrom = newRange.fromDate;
+  const nTo = newRange.toDate;
+  const result = [];
+
+  for (const r of existingRanges) {
+    if (!r?.fromDate || !r?.toDate) continue;
+    if (r.toDate < nFrom || r.fromDate > nTo) {
+      result.push(r);
+      continue;
+    }
+    if (r.fromDate < nFrom) {
+      result.push({
+        ...(typeof r.toObject === "function" ? r.toObject() : r),
+        toDate: addDaysToDateStr(nFrom, -1),
+      });
+    }
+    if (r.toDate > nTo) {
+      result.push({
+        ...(typeof r.toObject === "function" ? r.toObject() : r),
+        fromDate: addDaysToDateStr(nTo, 1),
+      });
+    }
+  }
+
+  result.push(newRange);
+  return result.sort((a, b) => String(a.fromDate).localeCompare(String(b.fromDate)));
+};
+
+const seedExistingSchedulesIfNeeded = (assignment) => {
+  const ea = assignment?.employeeAssignment;
+  if (!ea) return;
+
+  const prevMode = ea.assignmentMode || "standard";
+  const prevMonthly = Array.isArray(ea.monthlySchedules) ? ea.monthlySchedules : [];
+  const prevRanges = Array.isArray(ea.rangeSchedules) ? ea.rangeSchedules : [];
+
+  if (prevMonthly.length === 0 && (prevMode === "weekly" || prevMode === "monthly")) {
+    const fallbackMonth =
+      toISTDateStr(ea.effectiveFrom || ea.assignedDate || assignment.createdAt || new Date()).slice(0, 7);
+    const prevMonths = Array.isArray(ea.selectedMonths) && ea.selectedMonths.length > 0
+      ? ea.selectedMonths
+      : (fallbackMonth ? [fallbackMonth] : []);
+
+    ea.monthlySchedules = prevMonths.map((m) => ({
+      month: m,
+      assignmentMode: prevMode,
+      shiftType: assignment.shiftType,
+      shiftName: assignment.shiftName,
+      shiftCategory: assignment.shiftCategory || "Regular",
+      selectedTimeRange: ea.selectedTimeRange || "Not specified",
+      selectedDescription: ea.selectedDescription || "No description",
+      isBrakeShift: Boolean(assignment.isBrakeShift),
+      weekwiseShifts: prevMode === "weekly" && Array.isArray(ea.weekwiseShifts)
+        ? ea.weekwiseShifts.map((w) => ({
+            week: w.week,
+            shiftType: w.shiftType,
+            shiftName: w.shiftName,
+            timeRange: w.timeRange,
+          }))
+        : [],
+      updatedAt: new Date(),
+    }));
+  }
+
+  if (prevRanges.length === 0 && prevMode === "standard" && ea.fromDate && ea.toDate) {
+    const fStr = toISTDateStr(ea.fromDate);
+    const tStr = toISTDateStr(ea.toDate);
+    if (fStr && tStr && fStr <= tStr) {
+      ea.rangeSchedules = [{
+        fromDate: fStr,
+        toDate: tStr,
+        shiftType: assignment.shiftType,
+        shiftName: assignment.shiftName,
+        shiftCategory: assignment.shiftCategory || "Regular",
+        selectedTimeRange: ea.selectedTimeRange || "Not specified",
+        selectedDescription: ea.selectedDescription || "No description",
+        isBrakeShift: Boolean(assignment.isBrakeShift),
+        updatedAt: new Date(),
+      }];
+    }
+  }
+};
+
 const applyShiftTypeToAssignment = (assignment, shiftType, masterShift, timeRange, description) => {
   assignment.shiftType = shiftType.toUpperCase();
   assignment.shiftName = masterShift?.shiftName || shiftType;
@@ -1642,6 +1742,7 @@ exports.assignShiftToEmployee = async (req, res) => {
       fromDate,
       toDate,
       selectedMonths,
+      targetMonth,
       weekwiseShifts
     } = req.body;
 
@@ -1680,6 +1781,8 @@ exports.assignShiftToEmployee = async (req, res) => {
       : [];
     const parsedFromDate = fromDate ? new Date(fromDate) : null;
     const parsedToDate = toDate ? new Date(toDate) : null;
+    const fromDateStr = parsedFromDate && !isNaN(parsedFromDate.getTime()) ? toISTDateStr(fromDate) : "";
+    const toDateStr = parsedToDate && !isNaN(parsedToDate.getTime()) ? toISTDateStr(toDate) : "";
 
     const existingNewAssignment = await Shift.findOne({ 
       "employeeAssignment.employeeId": { $regex: new RegExp(`^${cleanEmpId}$`, "i") },
@@ -1702,35 +1805,162 @@ exports.assignShiftToEmployee = async (req, res) => {
     }
     const description = selectedDescription || computedDesc;
 
+    const currentISTDate = toISTDateStr(new Date());
+    const currentISTMonth = currentISTDate.slice(0, 7);
+    const fallbackTargetMonth = (targetMonth && /^\d{4}-\d{2}$/.test(String(targetMonth).trim()))
+      ? String(targetMonth).trim()
+      : (fromDateStr ? fromDateStr.slice(0, 7) : currentISTMonth);
+    const monthsToUpsert = cleanSelectedMonths.length > 0 ? cleanSelectedMonths : [fallbackTargetMonth];
+
     let assignment = existingNewAssignment || existingLegacyAssignment;
     let isUpdate = false;
+    let syncedShiftTypeForEmployee = cleanShiftType;
 
     if (assignment) {
       isUpdate = true;
-      applyShiftTypeToAssignment(assignment, cleanShiftType, masterShift, timeRange, description);
       assignment.isMasterShift = false;
       assignment.isActive = true;
 
       if (!assignment.employeeAssignment) {
         assignment.employeeAssignment = {};
       }
-      assignment.employeeAssignment.employeeId = cleanEmpId;
-      assignment.employeeAssignment.employeeName = employeeName.trim();
-      assignment.employeeAssignment.selectedSlotId = selectedSlotId || null;
-      assignment.employeeAssignment.selectedTimeRange = timeRange;
-      assignment.employeeAssignment.selectedDescription = description;
-      assignment.employeeAssignment.assignedDate = assignment.employeeAssignment.assignedDate || new Date();
-      assignment.employeeAssignment.effectiveFrom = new Date();
-      assignment.employeeAssignment.assignmentMode = cleanMode;
-      assignment.employeeAssignment.fromDate = parsedFromDate && !isNaN(parsedFromDate.getTime()) ? parsedFromDate : null;
-      assignment.employeeAssignment.toDate = parsedToDate && !isNaN(parsedToDate.getTime()) ? parsedToDate : null;
-      assignment.employeeAssignment.selectedMonths = cleanSelectedMonths;
-      assignment.employeeAssignment.weekwiseShifts = enrichedWeekwise;
-      delete assignment.employeeAssignment.scheduledChange;
-      assignment.markModified("employeeAssignment");
+      seedExistingSchedulesIfNeeded(assignment);
 
+      const ea = assignment.employeeAssignment;
+      ea.employeeId = cleanEmpId;
+      ea.employeeName = employeeName.trim();
+      ea.selectedSlotId = selectedSlotId || null;
+      ea.assignedDate = ea.assignedDate || new Date();
+      ea.effectiveFrom = new Date();
+      delete ea.scheduledChange;
+
+      let monthlySchedules = Array.isArray(ea.monthlySchedules)
+        ? ea.monthlySchedules.map((m) => (typeof m.toObject === "function" ? m.toObject() : { ...m }))
+        : [];
+      let rangeSchedules = Array.isArray(ea.rangeSchedules)
+        ? ea.rangeSchedules.map((r) => (typeof r.toObject === "function" ? r.toObject() : { ...r }))
+        : [];
+
+      if (cleanMode === "weekly" || cleanMode === "monthly") {
+        monthsToUpsert.forEach((mStr) => {
+          const idx = monthlySchedules.findIndex((item) => item.month === mStr);
+          const nextEntry = {
+            month: mStr,
+            assignmentMode: cleanMode,
+            shiftType: cleanShiftType,
+            shiftName: masterShift?.shiftName || `Shift ${cleanShiftType}`,
+            shiftCategory: masterShift?.shiftCategory || "Regular",
+            selectedTimeRange: timeRange,
+            selectedDescription: description,
+            isBrakeShift: Boolean(masterShift?.isBrakeShift),
+            weekwiseShifts: cleanMode === "weekly" ? enrichedWeekwise : [],
+            updatedAt: new Date()
+          };
+          if (idx >= 0) {
+            monthlySchedules[idx] = nextEntry;
+          } else {
+            monthlySchedules.push(nextEntry);
+          }
+        });
+        monthlySchedules.sort((a, b) => String(a.month).localeCompare(String(b.month)));
+        ea.monthlySchedules = monthlySchedules;
+
+        const allMonths = Array.from(new Set(monthlySchedules.map((m) => m.month))).sort();
+        const activeSchedule =
+          monthlySchedules.find((m) => m.month === currentISTMonth) ||
+          monthlySchedules.find((m) => monthsToUpsert.includes(m.month)) ||
+          monthlySchedules[monthlySchedules.length - 1];
+
+        const activeMaster = activeSchedule?.shiftType
+          ? (await getMasterShiftDetails(activeSchedule.shiftType)).masterShift
+          : masterShift;
+
+        applyShiftTypeToAssignment(
+          assignment,
+          activeSchedule?.shiftType || cleanShiftType,
+          activeMaster,
+          activeSchedule?.selectedTimeRange || timeRange,
+          activeSchedule?.selectedDescription || description
+        );
+        ea.assignmentMode = activeSchedule?.assignmentMode || cleanMode;
+        ea.selectedMonths = allMonths;
+        ea.weekwiseShifts = activeSchedule?.weekwiseShifts || [];
+        ea.fromDate = null;
+        ea.toDate = null;
+        syncedShiftTypeForEmployee = activeSchedule?.shiftType || cleanShiftType;
+      } else if (fromDateStr && toDateStr && fromDateStr <= toDateStr) {
+        rangeSchedules = upsertRangeSchedule(rangeSchedules, {
+          fromDate: fromDateStr,
+          toDate: toDateStr,
+          shiftType: cleanShiftType,
+          shiftName: masterShift?.shiftName || `Shift ${cleanShiftType}`,
+          shiftCategory: masterShift?.shiftCategory || "Regular",
+          selectedTimeRange: timeRange,
+          selectedDescription: description,
+          isBrakeShift: Boolean(masterShift?.isBrakeShift),
+          updatedAt: new Date()
+        });
+        ea.rangeSchedules = rangeSchedules;
+
+        const todayRange = rangeSchedules.find((r) => r.fromDate <= currentISTDate && r.toDate >= currentISTDate);
+        const activeRange = todayRange || rangeSchedules[rangeSchedules.length - 1];
+        const activeMaster = activeRange?.shiftType
+          ? (await getMasterShiftDetails(activeRange.shiftType)).masterShift
+          : masterShift;
+
+        applyShiftTypeToAssignment(
+          assignment,
+          activeRange?.shiftType || cleanShiftType,
+          activeMaster,
+          activeRange?.selectedTimeRange || timeRange,
+          activeRange?.selectedDescription || description
+        );
+        ea.assignmentMode = "standard";
+        ea.fromDate = activeRange?.fromDate ? new Date(activeRange.fromDate) : parsedFromDate;
+        ea.toDate = activeRange?.toDate ? new Date(activeRange.toDate) : parsedToDate;
+        ea.selectedMonths = Array.from(new Set(monthlySchedules.map((m) => m.month))).sort();
+        syncedShiftTypeForEmployee = activeRange?.shiftType || cleanShiftType;
+      } else {
+        applyShiftTypeToAssignment(assignment, cleanShiftType, masterShift, timeRange, description);
+        ea.assignmentMode = cleanMode;
+        ea.fromDate = parsedFromDate && !isNaN(parsedFromDate.getTime()) ? parsedFromDate : null;
+        ea.toDate = parsedToDate && !isNaN(parsedToDate.getTime()) ? parsedToDate : null;
+        ea.selectedMonths = cleanSelectedMonths;
+        ea.weekwiseShifts = enrichedWeekwise;
+      }
+
+      assignment.markModified("employeeAssignment");
       await assignment.save();
     } else {
+      const initialMonthlySchedules = (cleanMode === "weekly" || cleanMode === "monthly")
+        ? monthsToUpsert.map((mStr) => ({
+            month: mStr,
+            assignmentMode: cleanMode,
+            shiftType: cleanShiftType,
+            shiftName: masterShift?.shiftName || `Shift ${cleanShiftType}`,
+            shiftCategory: masterShift?.shiftCategory || "Regular",
+            selectedTimeRange: timeRange,
+            selectedDescription: description,
+            isBrakeShift: Boolean(masterShift?.isBrakeShift),
+            weekwiseShifts: cleanMode === "weekly" ? enrichedWeekwise : [],
+            updatedAt: new Date()
+          }))
+        : [];
+
+      const initialRangeSchedules = (cleanMode === "standard" && fromDateStr && toDateStr && fromDateStr <= toDateStr)
+        ? [{
+            fromDate: fromDateStr,
+            toDate: toDateStr,
+            shiftType: cleanShiftType,
+            shiftName: masterShift?.shiftName || `Shift ${cleanShiftType}`,
+            shiftCategory: masterShift?.shiftCategory || "Regular",
+            selectedTimeRange: timeRange,
+            selectedDescription: description,
+            isBrakeShift: Boolean(masterShift?.isBrakeShift),
+            updatedAt: new Date()
+          }]
+        : [];
+
       assignment = new Shift({
         shiftType: cleanShiftType,
         shiftName: masterShift?.shiftName || `Shift ${cleanShiftType}`,
@@ -1748,8 +1978,10 @@ exports.assignShiftToEmployee = async (req, res) => {
           assignmentMode: cleanMode,
           fromDate: parsedFromDate && !isNaN(parsedFromDate.getTime()) ? parsedFromDate : null,
           toDate: parsedToDate && !isNaN(parsedToDate.getTime()) ? parsedToDate : null,
-          selectedMonths: cleanSelectedMonths,
-          weekwiseShifts: enrichedWeekwise
+          selectedMonths: (cleanMode === "weekly" || cleanMode === "monthly") ? monthsToUpsert : cleanSelectedMonths,
+          weekwiseShifts: enrichedWeekwise,
+          monthlySchedules: initialMonthlySchedules,
+          rangeSchedules: initialRangeSchedules
         },
         isMasterShift: false,
         isActive: true
@@ -1761,7 +1993,7 @@ exports.assignShiftToEmployee = async (req, res) => {
     // Ensure Employee document is synced
     await Employee.findOneAndUpdate(
       { employeeId: { $regex: new RegExp(`^${cleanEmpId}$`, "i") } },
-      { shiftType: cleanShiftType }
+      { shiftType: syncedShiftTypeForEmployee }
     );
     clearWorkspaceCache();
 
@@ -2113,9 +2345,12 @@ exports.getShiftForEmployee = async (req, res) => {
       });
     }
 
-    // 2. If Employee has shiftType in Employee document, ensure Shift collection matches (never overwrite weekly/monthly schedules)
+    // 2. If Employee has shiftType in Employee document, ensure Shift collection matches (never overwrite weekly/monthly/range schedules)
     const eaMode = employeeShift?.employeeAssignment?.assignmentMode;
-    if (employee && employee.shiftType && !['weekly', 'monthly'].includes(eaMode)) {
+    const hasScopedSchedules =
+      (Array.isArray(employeeShift?.employeeAssignment?.monthlySchedules) && employeeShift.employeeAssignment.monthlySchedules.length > 0) ||
+      (Array.isArray(employeeShift?.employeeAssignment?.rangeSchedules) && employeeShift.employeeAssignment.rangeSchedules.length > 0);
+    if (employee && employee.shiftType && !['weekly', 'monthly'].includes(eaMode) && !hasScopedSchedules) {
       const scheduledChange = employeeShift?.employeeAssignment?.scheduledChange;
       // If no assignment exists, OR if shiftType in Employee collection was updated and differs from assignment (without future scheduled change)
       if (!employeeShift || (employeeShift.shiftType !== employee.shiftType && !scheduledChange)) {
@@ -2133,28 +2368,40 @@ exports.getShiftForEmployee = async (req, res) => {
     }
 
     const ea = employeeShift.employeeAssignment || {};
-    const assignmentMode = ea.assignmentMode || 'standard';
-    const weekwiseShifts = Array.isArray(ea.weekwiseShifts) ? ea.weekwiseShifts : [];
-
-    // Resolve target date (IST) for week-wise shift auto-selection
+    // Resolve target date (IST) for week-wise / monthly / date-range shift auto-selection
     const reqDateStr = typeof req.query.date === "string" && /^\d{4}-\d{2}-\d{2}/.test(req.query.date.trim())
       ? req.query.date.trim().slice(0, 10)
       : new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+    const reqMonthStr = reqDateStr.slice(0, 7);
     const targetDayNum = parseInt(reqDateStr.slice(8, 10), 10) || 1;
     const currentWeek = Math.min(5, Math.ceil(targetDayNum / 7));
 
+    const rangeSchedules = Array.isArray(ea.rangeSchedules) ? ea.rangeSchedules : [];
+    const monthlySchedules = Array.isArray(ea.monthlySchedules) ? ea.monthlySchedules : [];
+    const matchedRange = rangeSchedules.find((r) => r?.fromDate && r?.toDate && r.fromDate <= reqDateStr && r.toDate >= reqDateStr) || null;
+    const matchedMonth = !matchedRange ? (monthlySchedules.find((m) => m?.month === reqMonthStr) || null) : null;
+
+    const assignmentMode = matchedRange
+      ? "standard"
+      : (matchedMonth?.assignmentMode || ea.assignmentMode || "standard");
+    const weekwiseShifts = matchedMonth
+      ? (Array.isArray(matchedMonth.weekwiseShifts) ? matchedMonth.weekwiseShifts : [])
+      : (Array.isArray(ea.weekwiseShifts) ? ea.weekwiseShifts : []);
+
     let responseData = {
       _id: employeeShift._id,
-      shiftType: employeeShift.shiftType,
-      shiftName: employeeShift.shiftName || `Shift ${employeeShift.shiftType}`,
-      shiftCategory: employeeShift.shiftCategory || 'Regular',
-      isBrakeShift: employeeShift.isBrakeShift || false,
+      shiftType: matchedRange?.shiftType || matchedMonth?.shiftType || employeeShift.shiftType,
+      shiftName: matchedRange?.shiftName || matchedMonth?.shiftName || employeeShift.shiftName || `Shift ${employeeShift.shiftType}`,
+      shiftCategory: matchedRange?.shiftCategory || matchedMonth?.shiftCategory || employeeShift.shiftCategory || 'Regular',
+      isBrakeShift: matchedRange ? Boolean(matchedRange.isBrakeShift) : (matchedMonth ? Boolean(matchedMonth.isBrakeShift) : (employeeShift.isBrakeShift || false)),
       isAssigned: true,
       assignmentMode,
       weekwiseShifts,
       selectedMonths: Array.isArray(ea.selectedMonths) ? ea.selectedMonths : [],
-      fromDate: ea.fromDate || null,
-      toDate: ea.toDate || null,
+      monthlySchedules,
+      rangeSchedules,
+      fromDate: matchedRange?.fromDate || ea.fromDate || null,
+      toDate: matchedRange?.toDate || ea.toDate || null,
       currentWeek,
     };
 
@@ -2197,6 +2444,21 @@ exports.getShiftForEmployee = async (req, res) => {
       responseData.description = wMasterDesc && wMasterDesc !== "No description"
         ? `${wMasterDesc} (Week ${currentWeek})`
         : `Week ${currentWeek} Shift`;
+      responseData.assignedDate = ea.assignedDate;
+      responseData.effectiveFrom = ea.effectiveFrom;
+      responseData.scheduledChange = ea.scheduledChange || null;
+    } else if (matchedRange || matchedMonth) {
+      const scoped = matchedRange || matchedMonth;
+      const { masterShift: sMaster, timeRange: sMasterRange, description: sMasterDesc } = await getMasterShiftDetails(scoped.shiftType);
+      const timeRange = (sMasterRange && sMasterRange !== "Not specified")
+        ? sMasterRange
+        : (scoped.selectedTimeRange || "10:00 - 19:00");
+      const { start, end } = parseRangeEdges(timeRange, sMaster);
+
+      responseData.startTime = start;
+      responseData.endTime = end;
+      responseData.timeRange = timeRange;
+      responseData.description = scoped.selectedDescription || sMasterDesc || "Shift timing";
       responseData.assignedDate = ea.assignedDate;
       responseData.effectiveFrom = ea.effectiveFrom;
       responseData.scheduledChange = ea.scheduledChange || null;

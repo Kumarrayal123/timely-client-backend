@@ -3578,29 +3578,29 @@ router.get("/revenue-analytics", async (req, res) => {
       return "clinic";
     };
 
-    const addToBucket = (bucket, mode, amount) => {
-      if (!amount || amount <= 0) return;
-      let m = String(mode || "").trim().toLowerCase();
+   const addToBucket = (bucket, mode, amount) => {
+  if (!amount || amount <= 0) return;
+  let m = String(mode || "").trim().toLowerCase();
 
-      // ✅ Wallet → online
-      if (m === "wallet") m = "online";
+  // ✅ Wallet → online
+  if (m === "wallet") m = "online";
 
-      // ✅ Card ke saare variants → online
-      if (
-        m === "card" ||
-        m === "credit card" ||      // 👈 YEH ADD KARO (aapka exact case)
-        m === "debit card" ||
-        m === "creditcard" ||
-        m === "debitcard" ||
-        m.includes("card")
-      ) {
-        m = "online";
-      }
+  // ✅ Card ke saare variants → online
+  if (
+    m === "card" ||
+    m === "credit card" ||      // 👈 YEH ADD KARO (aapka exact case)
+    m === "debit card" ||
+    m === "creditcard" ||
+    m === "debitcard" ||
+    m.includes("card")
+  ) {
+    m = "online";
+  }
 
-      if (m === "cash") bucket.cash += amount;
-      else if (m === "online") bucket.online += amount;
-      else if (m === "insurance") bucket.insurance += amount;
-    };
+  if (m === "cash") bucket.cash += amount;
+  else if (m === "online") bucket.online += amount;
+  else if (m === "insurance") bucket.insurance += amount;
+};
 
     // per-service discount ke baad ka net price (₹ ya %)
     const svcNet = (s) => {
@@ -3860,68 +3860,71 @@ router.get("/revenue-analytics", async (req, res) => {
     // ═══════════════════════════════════════════════════════════
     // 5.5️⃣ 🔥 ATTACH BANK CREDIT + CASH RECEIVED (Day-wise & Month-wise)
     // ═══════════════════════════════════════════════════════════
-    const mapCreditDoc = (bc) => ({
-      bankCredit: Number(bc.bankCredit) || 0,
-      cashReceived: Number(bc.cashReceived) || 0,
-      grandTotal: Number(bc.grandTotal) || 0,
-      creditedDiff: Number(bc.creditedDiff) || 0,
-      diffStatus: bc.diffStatus || "—",
-      cashDiff: Number(bc.cashDiff) || 0,
-      cashStatus: bc.cashStatus || "—",
-      cashDenominations: Array.isArray(bc.cashDenominations)
-        ? bc.cashDenominations.map((d) => ({
-          denomination: Number(d.denomination) || 0,
-          qty: Number(d.qty) || 0,
-          amount: Number(d.amount) || 0,
-        }))
-        : [],
-      // ✅ NEW: Admin-entered denominations
-      rcvdCashDenominations: Array.isArray(bc.rcvdCashDenominations)
-        ? bc.rcvdCashDenominations.map((d) => ({
-          denomination: Number(d.denomination) || 0,
-          qty: Number(d.qty) || 0,
-          amount: Number(d.amount) || 0,
-        }))
-        : [],
-      // ✅ NEW: Clinic / Lab cash denominations
-      clinicCashDenominations: Array.isArray(bc.clinicCashDenominations)
-        ? bc.clinicCashDenominations.map((d) => ({
-          denomination: Number(d.denomination) || 0,
-          qty: Number(d.qty) || 0,
-          amount: Number(d.amount) || 0,
-        }))
-        : [],
-      labCashDenominations: Array.isArray(bc.labCashDenominations)
-        ? bc.labCashDenominations.map((d) => ({
-          denomination: Number(d.denomination) || 0,
-          qty: Number(d.qty) || 0,
-          amount: Number(d.amount) || 0,
-        }))
-        : [],
-      clinicRcvdCashDenominations: Array.isArray(bc.clinicRcvdCashDenominations)
-        ? bc.clinicRcvdCashDenominations.map((d) => ({
-          denomination: Number(d.denomination) || 0,
-          qty: Number(d.qty) || 0,
-          amount: Number(d.amount) || 0,
-        }))
-        : [],
-      labRcvdCashDenominations: Array.isArray(bc.labRcvdCashDenominations)
-        ? bc.labRcvdCashDenominations.map((d) => ({
-          denomination: Number(d.denomination) || 0,
-          qty: Number(d.qty) || 0,
-          amount: Number(d.amount) || 0,
-        }))
-        : [],
-      clinicRcvdCashReceived: Number(bc.clinicRcvdCashReceived) || 0,
-      labRcvdCashReceived: Number(bc.labRcvdCashReceived) || 0,
-      clinicCashReceived: Number(bc.clinicCashReceived) || 0,
-      labCashReceived: Number(bc.labCashReceived) || 0,
-      retailPharmacy: bc.retailPharmacy || {},
-      savedBy: bc.savedBy || "Admin",
-      savedAt: bc.savedAt || null,
-      reconciledBy: bc.reconciledBy || "",
-      reconciledAt: bc.reconciledAt || null,
-    });
+const mapCreditDoc = (bc) => ({
+  bankCredit: Number(bc.bankCredit) || 0,
+  cashReceived: Number(bc.cashReceived) || 0,
+  grandTotal: Number(bc.grandTotal) || 0,
+  creditedDiff: Number(bc.creditedDiff) || 0,
+  diffStatus: bc.diffStatus || "—",
+  cashDiff: Number(bc.cashDiff) || 0,
+  cashStatus: bc.cashStatus || "—",
+  cashDenominations: Array.isArray(bc.cashDenominations)
+    ? bc.cashDenominations.map((d) => ({
+        denomination: Number(d.denomination) || 0,
+        qty: Number(d.qty) || 0,
+        amount: Number(d.amount) || 0,
+      }))
+    : [],
+  // ✅ NEW: Admin-entered denominations
+  rcvdCashDenominations: Array.isArray(bc.rcvdCashDenominations)
+    ? bc.rcvdCashDenominations.map((d) => ({
+        denomination: Number(d.denomination) || 0,
+        qty: Number(d.qty) || 0,
+        amount: Number(d.amount) || 0,
+      }))
+    : [],
+  // ✅ NEW: Clinic / Lab cash denominations
+  clinicCashDenominations: Array.isArray(bc.clinicCashDenominations)
+    ? bc.clinicCashDenominations.map((d) => ({
+        denomination: Number(d.denomination) || 0,
+        qty: Number(d.qty) || 0,
+        amount: Number(d.amount) || 0,
+      }))
+    : [],
+  labCashDenominations: Array.isArray(bc.labCashDenominations)
+    ? bc.labCashDenominations.map((d) => ({
+        denomination: Number(d.denomination) || 0,
+        qty: Number(d.qty) || 0,
+        amount: Number(d.amount) || 0,
+      }))
+    : [],
+  clinicRcvdCashDenominations: Array.isArray(bc.clinicRcvdCashDenominations)
+    ? bc.clinicRcvdCashDenominations.map((d) => ({
+        denomination: Number(d.denomination) || 0,
+        qty: Number(d.qty) || 0,
+        amount: Number(d.amount) || 0,
+      }))
+    : [],
+  labRcvdCashDenominations: Array.isArray(bc.labRcvdCashDenominations)
+    ? bc.labRcvdCashDenominations.map((d) => ({
+        denomination: Number(d.denomination) || 0,
+        qty: Number(d.qty) || 0,
+        amount: Number(d.amount) || 0,
+      }))
+    : [],
+  clinicRcvdCashReceived: Number(bc.clinicRcvdCashReceived) || 0,
+  labRcvdCashReceived: Number(bc.labRcvdCashReceived) || 0,
+  clinicCashReceived: Number(bc.clinicCashReceived) || 0,
+  labCashReceived: Number(bc.labCashReceived) || 0,
+  retailPharmacy: bc.retailPharmacy || {},
+  savedBy: bc.savedBy || "Admin",
+  savedAt: bc.savedAt || null,
+  reconciledBy: bc.reconciledBy || "",
+  reconciledAt: bc.reconciledAt || null,
+  adminCashRcvd: !!bc.adminCashRcvd,
+  adminCashRcvdAt: bc.adminCashRcvdAt || null,
+  adminCashRcvdBy: bc.adminCashRcvdBy || "",
+});
     if (rows.length > 0) {
       try {
         if (isMonthlyView) {
@@ -4071,7 +4074,6 @@ router.get("/revenue-analytics", async (req, res) => {
     });
   }
 });
-
 router.post("/save-bank-credit", async (req, res) => {
   try {
     const {
@@ -4097,6 +4099,8 @@ router.post("/save-bank-credit", async (req, res) => {
       labCashReceived,
       savedBy,
       reconciledBy, // ✅ NEW: reconcile karne wale ka naam
+      adminCashRcvd,   // ✅ NEW: Rcv button (true => cash received confirm)
+      adminCashRcvdBy, // ✅ NEW: kisne Rcv kiya
       notes,
       retailPharmacy,
     } = req.body;
@@ -4194,6 +4198,15 @@ router.post("/save-bank-credit", async (req, res) => {
     if (reconciledByName) {
       setFields.reconciledBy = reconciledByName;
       setFields.reconciledAt = new Date();
+    }
+
+    // ✅ Rcv button: adminCashRcvd true + timestamp + by (sirf tab jab request me true aaye)
+    if (adminCashRcvd === true || adminCashRcvd === "true") {
+      setFields.adminCashRcvd = true;
+      setFields.adminCashRcvdAt = new Date();
+      setFields.adminCashRcvdBy =
+        (typeof adminCashRcvdBy === "string" && adminCashRcvdBy.trim()) ||
+        reconciledByName || req.user?.name || req.user?.employeeName || "Admin";
     }
 
     // ✅ Cash reconciliation fields: sirf tab set honge jab request me aaye (warna purana saved data safe rahe)
@@ -8165,7 +8178,11 @@ const itemNetAmount = (price, discount, discountType) => {
   const p = Number(price) || 0, d = Number(discount) || 0;
   const disc = discountType === "%" ? (p * d) / 100 : d;
   return Math.max(0, p - disc);
-};router.put("/updateop/:bookingId", async (req, res) => {
+};
+
+
+
+router.put("/updateop/:bookingId", async (req, res) => {
   try {
     const { bookingId } = req.params;
 

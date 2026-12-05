@@ -7,8 +7,8 @@ const mongoose = require("mongoose");
 const bankCreditSchema = new mongoose.Schema(
   {
     // ── Date Range Reference ──
-    fromDate: { type: String,},
-    toDate: { type: String, },
+    fromDate: { type: String, required: true },
+    toDate: { type: String, required: true },
 
     // rowKey: "YYYY-MM-DD" | "YYYY-MM" | "__total__"
     rowKey: { type: String, default: null },
@@ -45,7 +45,7 @@ const bankCreditSchema = new mongoose.Schema(
     rcvdCashDenominations: [
       {
         _id: false,
-        denomination: { type: Number,},
+        denomination: { type: Number, required: true },
         qty: { type: Number, default: 0 },
         amount: { type: Number, default: 0 },
       },
@@ -86,6 +86,11 @@ const bankCreditSchema = new mongoose.Schema(
     // ── ✅ NEW: Reconciled By (Cash Rcvd reconcile karne wala) ──
     reconciledBy: { type: String, default: "" },
     reconciledAt: { type: Date, default: null },
+
+    // ── ✅ NEW: Admin Cash Rcvd (Rcv button) ──
+    adminCashRcvd: { type: Boolean, default: false },
+    adminCashRcvdAt: { type: Date, default: null },
+    adminCashRcvdBy: { type: String, default: "" },
 
     // ── Notes (optional) ──
     notes: { type: String, default: "" },

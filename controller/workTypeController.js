@@ -94,7 +94,16 @@ exports.getAllWorkTypes = async (req, res) => {
     const filter = {};
 
     if (req.query.status) {
-      filter.status = req.query.status;
+      const cleanStatus = String(req.query.status).trim();
+      if (cleanStatus.toLowerCase() === "active") {
+        filter.$or = [
+          { status: { $regex: /^active$/i } },
+          { status: { $exists: false } },
+          { status: null }
+        ];
+      } else {
+        filter.status = { $regex: new RegExp(`^${cleanStatus}$`, "i") };
+      }
     }
 
     const workTypes = await WorkType.find(filter)
@@ -221,14 +230,14 @@ exports.deleteWorkType = async (req, res) => {
       { new: true }
     );
 
-clearWorkspaceCache();  // ✅ ADD THIS
-
     if (!workType) {
       return res.status(404).json({
         success: false,
         message: "Work type not found"
       });
     }
+
+    clearWorkspaceCache();  // ✅ ADD THIS
 
     res.json({
       success: true,
@@ -376,9 +385,8 @@ exports.assignWorkToEmployee = async (req, res) => {
       remarks
     });
 
-clearWorkspaceCache();  // ✅ ADD THIS
-
     await workType.save();
+    clearWorkspaceCache();  // ✅ ADD THIS
 
     const newAssignment =
       workType.assignments[workType.assignments.length - 1];
@@ -422,7 +430,10 @@ exports.getWorkAssignments = async (req, res) => {
     }
 
     if (status) {
-      filter["assignments.status"] = status;
+      const cleanStatus = String(status).trim();
+      filter["assignments.status"] = cleanStatus.toLowerCase() === "active"
+        ? { $ne: "Inactive" }
+        : { $regex: new RegExp(`^${cleanStatus}$`, "i") };
     }
 
     if (month) {
@@ -475,8 +486,14 @@ exports.getWorkAssignments = async (req, res) => {
           return false;
         }
 
-        if (status && item.status !== status) {
-          return false;
+        if (status) {
+          const cleanStatus = String(status).trim().toLowerCase();
+          const itemStatus = String(item.status || "Active").trim().toLowerCase();
+          if (cleanStatus === "active") {
+            if (itemStatus === "inactive") return false;
+          } else if (itemStatus !== cleanStatus) {
+            return false;
+          }
         }
 
         if (month) {

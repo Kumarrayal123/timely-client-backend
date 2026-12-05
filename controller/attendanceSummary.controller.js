@@ -9659,6 +9659,66 @@ const resolveDateKeyISTGlobal = (targetDate = null) => {
   return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
 };
 
+
+const resolveAssignmentForDateGlobal = (assignment, effectiveDateKey) => {
+  const ea = assignment?.employeeAssignment || {};
+  const monthKey = String(effectiveDateKey || "").slice(0, 7);
+  const rangeSchedules = Array.isArray(ea.rangeSchedules) ? ea.rangeSchedules : [];
+  const monthlySchedules = Array.isArray(ea.monthlySchedules) ? ea.monthlySchedules : [];
+
+  const matchedRange = rangeSchedules.find(
+    (r) => r?.fromDate && r?.toDate && r.fromDate <= effectiveDateKey && r.toDate >= effectiveDateKey
+  ) || null;
+  const matchedMonth = !matchedRange
+    ? (monthlySchedules.find((m) => m?.month === monthKey) || null)
+    : null;
+
+  const hasScopedSchedules = monthlySchedules.length > 0 || rangeSchedules.length > 0;
+  const legacyMode = ea.assignmentMode || "standard";
+  const legacyMonths = Array.isArray(ea.selectedMonths) ? ea.selectedMonths : [];
+  const legacyMatches =
+    !hasScopedSchedules &&
+    (!["monthly", "weekly"].includes(legacyMode) || legacyMonths.length === 0 || legacyMonths.includes(monthKey));
+
+  if (!matchedRange && !matchedMonth && !legacyMatches) {
+    return { active: false, mode: "standard", shiftType: null, timeRange: null, weekwiseShifts: [], fromDate: null, toDate: null };
+  }
+
+  if (matchedRange) {
+    return {
+      active: true,
+      mode: "standard",
+      shiftType: matchedRange.shiftType || assignment?.shiftType || null,
+      timeRange: matchedRange.selectedTimeRange || null,
+      weekwiseShifts: [],
+      fromDate: matchedRange.fromDate,
+      toDate: matchedRange.toDate
+    };
+  }
+
+  if (matchedMonth) {
+    return {
+      active: true,
+      mode: matchedMonth.assignmentMode || "monthly",
+      shiftType: matchedMonth.shiftType || assignment?.shiftType || null,
+      timeRange: matchedMonth.selectedTimeRange || null,
+      weekwiseShifts: Array.isArray(matchedMonth.weekwiseShifts) ? matchedMonth.weekwiseShifts : [],
+      fromDate: null,
+      toDate: null
+    };
+  }
+
+  return {
+    active: Boolean(assignment),
+    mode: legacyMode,
+    shiftType: assignment?.shiftType || ea.shiftType || null,
+    timeRange: ea.selectedTimeRange || null,
+    weekwiseShifts: Array.isArray(ea.weekwiseShifts) ? ea.weekwiseShifts : [],
+    fromDate: ea.fromDate || null,
+    toDate: ea.toDate || null
+  };
+};
+
 const EMPLOYEE_WEEKOFF_MAP = {
   'EMP001': { weekOffDay: 'Sunday', dayNum: 0, weekOffType: '0+4', weekOffPerMonth: 4 },
   'EMP002': { weekOffDay: 'Sunday', dayNum: 0, weekOffType: '0+4', weekOffPerMonth: 4 },
@@ -9771,19 +9831,41 @@ const getEmployeeShift = (employeeId, shiftsData = [], masterShifts = [], emp = 
   };
 
   const dateKey = resolveDateKeyISTGlobal(targetDate);
+  const monthKey = dateKey.slice(0, 7);
   const dayNum = parseInt(dateKey.slice(8, 10), 10) || 1;
   const weekNum = Math.min(5, Math.ceil(dayNum / 7));
 
   if (assignedShift) {
     const empAssign = assignedShift.employeeAssignment || {};
-    shiftName = assignedShift.shiftName || shiftName;
-    shiftType = assignedShift.shiftType || shiftType;
-    isBrakeShift = Boolean(assignedShift.isBrakeShift || assignedShift.shiftCategory === "Brake");
+    const rangeSchedules = Array.isArray(empAssign.rangeSchedules) ? empAssign.rangeSchedules : [];
+    const monthlySchedules = Array.isArray(empAssign.monthlySchedules) ? empAssign.monthlySchedules : [];
+    const matchedRange = rangeSchedules.find((r) => r?.fromDate && r?.toDate && r.fromDate <= dateKey && r.toDate >= dateKey) || null;
+    const matchedMonth = !matchedRange ? (monthlySchedules.find((m) => m?.month === monthKey) || null) : null;
 
-    const mode = empAssign.assignmentMode || "standard";
+    shiftName = matchedRange?.shiftName || matchedMonth?.shiftName || assignedShift.shiftName || shiftName;
+    shiftType = matchedRange?.shiftType || matchedMonth?.shiftType || assignedShift.shiftType || shiftType;
+    isBrakeShift = matchedRange
+      ? Boolean(matchedRange.isBrakeShift)
+      : matchedMonth
+        ? Boolean(matchedMonth.isBrakeShift)
+        : Boolean(assignedShift.isBrakeShift || assignedShift.shiftCategory === "Brake");
+
+    const mode = matchedRange
+      ? "standard"
+      : (matchedMonth?.assignmentMode || empAssign.assignmentMode || "standard");
+    const effectiveWeekwise = matchedMonth
+      ? (Array.isArray(matchedMonth.weekwiseShifts) ? matchedMonth.weekwiseShifts : [])
+      : (matchedRange ? [] : (Array.isArray(empAssign.weekwiseShifts) ? empAssign.weekwiseShifts : []));
+
+    const hasScopedSchedules = monthlySchedules.length > 0 || rangeSchedules.length > 0;
+    const legacyMonths = Array.isArray(empAssign.selectedMonths) ? empAssign.selectedMonths : [];
+    const legacyCoversMonth =
+      !hasScopedSchedules ||
+      ((mode === "monthly" || mode === "weekly") && (legacyMonths.length === 0 || legacyMonths.includes(monthKey)));
+
     const weekShift =
-      mode === "weekly" && Array.isArray(empAssign.weekwiseShifts)
-        ? empAssign.weekwiseShifts.find((w) => Number(w.week) === weekNum && w.shiftType)
+      mode === "weekly" && (matchedMonth || legacyCoversMonth)
+        ? effectiveWeekwise.find((w) => Number(w.week) === weekNum && w.shiftType)
         : null;
 
     if (weekShift) {
@@ -9797,7 +9879,13 @@ const getEmployeeShift = (employeeId, shiftsData = [], masterShifts = [], emp = 
       const parsedWeek = parseTimeRangePartsGlobal(weekShift.timeRange, weekMaster);
       startTime = parsedWeek.startTime;
       endTime = parsedWeek.endTime;
-    } else {
+    } else if (matchedRange || matchedMonth) {
+      const scoped = matchedRange || matchedMonth;
+      const scopedMaster = findMaster(shiftType);
+      const parsedScoped = parseTimeRangePartsGlobal(scoped.selectedTimeRange, scopedMaster || assignedShift);
+      startTime = parsedScoped.startTime;
+      endTime = parsedScoped.endTime;
+    } else if (legacyCoversMonth) {
       const baseMaster = findMaster(shiftType);
       if (empAssign.startTime && empAssign.endTime) {
         startTime = empAssign.startTime;
@@ -12251,15 +12339,16 @@ exports.getSummaryPageData = async (req, res) => {
       const emp = empMap[employeeId];
       const assignment = shiftMap[employeeId];
       const ea = assignment?.employeeAssignment || {};
-      const assignmentMode = ea.assignmentMode || 'standard';
+      const resolved = resolveAssignmentForDateGlobal(assignment, effectiveDateKey);
+      const assignmentMode = resolved.mode || 'standard';
 
-      const cacheKey = assignmentMode === 'weekly' ? `${employeeId}:w${weekNum}` : employeeId;
+      const cacheKey = `${employeeId}:${effectiveDateKey}`;
       if (timingCache[cacheKey]) return timingCache[cacheKey];
 
       let start = null, end = null, shiftType = null;
 
-      const weekShift = (assignmentMode === 'weekly' && Array.isArray(ea.weekwiseShifts))
-        ? ea.weekwiseShifts.find(w => Number(w.week) === weekNum && w.shiftType)
+      const weekShift = (resolved.active && assignmentMode === 'weekly' && Array.isArray(resolved.weekwiseShifts))
+        ? resolved.weekwiseShifts.find(w => Number(w.week) === weekNum && w.shiftType)
         : null;
 
       if (weekShift) {
@@ -12268,10 +12357,14 @@ exports.getSummaryPageData = async (req, res) => {
         const parsed = parseTimeRangePartsGlobal(weekShift.timeRange, wMaster);
         start = parsed.startTime;
         end = parsed.endTime;
-      } else if (assignment) {
-        shiftType = assignment.shiftType || ea.shiftType;
+      } else if (assignment && resolved.active) {
+        shiftType = resolved.shiftType || assignment.shiftType || ea.shiftType;
         const bMaster = shiftType ? masterShiftMap.get(String(shiftType).trim().toUpperCase()) : null;
-        if (ea.startTime && ea.endTime) {
+        if (resolved.timeRange) {
+          const parsed = parseTimeRangePartsGlobal(resolved.timeRange, bMaster || assignment);
+          start = parsed.startTime;
+          end = parsed.endTime;
+        } else if (ea.startTime && ea.endTime) {
           start = String(ea.startTime).trim();
           end = String(ea.endTime).trim();
         } else if (ea.selectedTimeRange) {
@@ -12321,9 +12414,10 @@ exports.getSummaryPageData = async (req, res) => {
 
     const hoursCache = {};
     const getShiftHours = (employeeId, dateKey = null) => {
-      const t = getShiftTimings(employeeId, dateKey);
-      const cacheKey = t.assignmentMode === 'weekly' ? `${employeeId}:w${t.weekNum}` : employeeId;
+      const effectiveDateKey = (typeof dateKey === 'string' && dateKey.length >= 10) ? dateKey.slice(0, 10) : defaultDateKeyForMonth;
+      const cacheKey = `${employeeId}:${effectiveDateKey}`;
       if (hoursCache[cacheKey] !== undefined) return hoursCache[cacheKey];
+      const t = getShiftTimings(employeeId, effectiveDateKey);
       let sm = t.startHour * 60 + t.startMinute;
       let em = t.endHour * 60 + t.endMinute;
       if (em <= sm) em += 1440;
@@ -12431,6 +12525,8 @@ exports.getSummaryPageData = async (req, res) => {
         }
       }
 
+      const resolvedForTargetMonth = resolveAssignmentForDateGlobal(assignment, defaultDateKeyForMonth);
+
       return {
         employeeId: empId, name: emp.name,
         department: emp.department || '-',
@@ -12438,11 +12534,11 @@ exports.getSummaryPageData = async (req, res) => {
         weekOffDay: emp.weekOffDay || 'Sunday',
         month: targetMonth, shiftHours: shiftHrs,
         shiftStart: timings.start, shiftEnd: timings.end, shiftType: timings.shiftType,
-        assignmentMode: ea.assignmentMode || 'standard',
-        weekwiseShifts: Array.isArray(ea.weekwiseShifts) ? ea.weekwiseShifts : [],
+        assignmentMode: resolvedForTargetMonth.active ? resolvedForTargetMonth.mode : 'standard',
+        weekwiseShifts: resolvedForTargetMonth.active ? resolvedForTargetMonth.weekwiseShifts : [],
         selectedMonths: Array.isArray(ea.selectedMonths) ? ea.selectedMonths : [],
-        fromDate: ea.fromDate || null,
-        toDate: ea.toDate || null,
+        fromDate: resolvedForTargetMonth.fromDate || null,
+        toDate: resolvedForTargetMonth.toDate || null,
         presentDays, fullDays: presentDays, halfDays,
         workingDays: +workingDays.toFixed(1),
         lateDays, onsiteDays, remoteDays,
@@ -13517,7 +13613,7 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
     const AttendanceSummary = require("../models/AttendanceSummary");
     const WeekOff = require("../models/WeekOff");
     const ClaimedOT = require("../models/ClaimedOT");
-    const Shift = require("../models/Shift"); // ✅ NEW — shift resolution
+    const Shift = require("../models/Shift");
 
     // ---------- 3. Find employee ----------
     let employeeQuery;
@@ -13545,7 +13641,7 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
       compOffs,
       weekOffRecords,
       approvedOTClaims,
-      allShifts, // ✅ NEW — Shift collection fetch
+      allShifts,
     ] = await Promise.all([
       Attendance.find({
         employeeId: empIdStr,
@@ -13593,7 +13689,6 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
         }
       })(),
 
-      // ✅ NEW — bilkul bulk-payroll jaisi query
       Shift.find({
         $or: [
           { isMasterShift: true, isActive: true },
@@ -13608,31 +13703,22 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
     ]);
 
     // ============================================================================
-    // 🚀 ✅ NEW: SHIFT RESOLUTION (bulk-payroll jaisa — 100% same)
+    // 🚀 ✅ PER-DATE SHIFT RESOLUTION (summary page jaisa — 100% same)
     // ============================================================================
-    const masterShifts = allShifts.filter((s) => s.isMasterShift);
 
-    const masterShiftMap = new Map();
-    masterShifts.forEach((s) => {
-      if (s.shiftType) masterShiftMap.set(String(s.shiftType).trim().toUpperCase(), s);
-    });
+    // ── Inline helpers (summary page se copy) ──
+    const HARDCODED = {
+      "A": { start: "07:00", end: "17:00" }, "B": { start: "10:00", end: "19:00" },
+      "C": { start: "11:00", end: "20:00" }, "D": { start: "09:00", end: "21:00" },
+      "E": { start: "07:00", end: "21:30" }, "F": { start: "06:30", end: "22:00" },
+      "G": { start: "16:00", end: "23:00" }, "H": { start: "17:00", end: "22:00" },
+      "I": { start: "18:00", end: "22:00" }, "J": { start: "10:00", end: "22:00" },
+      "K": { start: "10:00", end: "21:30" }, "L": { start: "01:00", end: "12:00" },
+      "M": { start: "08:00", end: "14:00" }, "N": { start: "18:00", end: "23:00" },
+      "O": { start: "17:00", end: "23:00" }, "P": { start: "06:30", end: "17:00" },
+      "S": { start: "06:30", end: "13:00" }, "BR": { start: "07:00", end: "21:30" },
+    };
 
-    const shiftMap = {};
-    allShifts.forEach((s) => {
-      if (s.isMasterShift) return;
-      if (s.employeeAssignment?.employeeId) {
-        const id = String(s.employeeAssignment.employeeId).trim();
-        if (!shiftMap[id] || s.isActive) shiftMap[id] = s;
-      }
-      const addEmp = (emp) => {
-        const id = typeof emp === "object" ? emp.employeeId : emp;
-        if (id) shiftMap[String(id).trim()] = s;
-      };
-      s.employeeAssignment?.selectedEmployees?.forEach(addEmp);
-      s.selectedEmployees?.forEach(addEmp);
-    });
-
-    // resolve hours from time range string (same as bulk)
     const parseHM = (t) => {
       if (!t) return null;
       const m = String(t).trim().match(/(\d{1,2})[:.](\d{2})\s*(AM|PM|am|pm)?/i);
@@ -13645,69 +13731,243 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
       return { h, m: mn };
     };
 
-    const parseRange = (range, master) => {
+    const parseTimeRangePartsGlobal = (range, master) => {
+      const out = { startTime: null, endTime: null };
+      const splitRange = (r) =>
+        String(r || "").split(/[-–]| to /i).map((s) => s.trim()).filter(Boolean);
+
       if (master?.isBrakeShift && Array.isArray(master.timeSlots) && master.timeSlots.length >= 2) {
-        const p1 = String(master.timeSlots[0]?.timeRange || "").split(/[-]| to /i).map((s) => s.trim());
-        const p2 = String(master.timeSlots[1]?.timeRange || "").split(/[-]| to /i).map((s) => s.trim());
-        if (p1[0] && p2[p2.length - 1]) return { start: p1[0], end: p2[p2.length - 1] };
+        const p1 = splitRange(master.timeSlots[0]?.timeRange);
+        const p2 = splitRange(master.timeSlots[1]?.timeRange);
+        if (p1[0] && p2[p2.length - 1]) {
+          out.startTime = p1[0];
+          out.endTime = p2[p2.length - 1];
+          return out;
+        }
       }
       if (master?.timeSlots?.[0]?.timeRange) {
-        const parts = String(master.timeSlots[0].timeRange).split(/[-]| to /i).map((s) => s.trim());
-        if (parts.length >= 2) return { start: parts[0], end: parts[parts.length - 1] };
+        const p = splitRange(master.timeSlots[0].timeRange);
+        if (p.length >= 2) {
+          out.startTime = p[0];
+          out.endTime = p[p.length - 1];
+          return out;
+        }
       }
       if (range) {
-        const parts = String(range).split(/[-]| to /i).map((s) => s.trim()).filter(Boolean);
-        if (parts.length >= 2) return { start: parts[0], end: parts[parts.length - 1] };
+        const p = splitRange(range);
+        if (p.length >= 2) {
+          out.startTime = p[0];
+          out.endTime = p[p.length - 1];
+        }
       }
-      return { start: null, end: null };
+      return out;
     };
 
-    const getShiftHoursForEmp = (empId, empDoc) => {
-      const cleanId = String(empId).trim();
-      const assignment = shiftMap[cleanId];
+    const resolveAssignmentForDateGlobal = (assignment, effectiveDateKey) => {
       const ea = assignment?.employeeAssignment || {};
+      const monthKey = String(effectiveDateKey || "").slice(0, 7);
+      const rangeSchedules = Array.isArray(ea.rangeSchedules) ? ea.rangeSchedules : [];
+      const monthlySchedules = Array.isArray(ea.monthlySchedules) ? ea.monthlySchedules : [];
+
+      const matchedRange = rangeSchedules.find(
+        (r) => r?.fromDate && r?.toDate && r.fromDate <= effectiveDateKey && r.toDate >= effectiveDateKey
+      ) || null;
+      const matchedMonth = !matchedRange
+        ? (monthlySchedules.find((m) => m?.month === monthKey) || null)
+        : null;
+
+      const hasScopedSchedules = monthlySchedules.length > 0 || rangeSchedules.length > 0;
+      const legacyMode = ea.assignmentMode || "standard";
+      const legacyMonths = Array.isArray(ea.selectedMonths) ? ea.selectedMonths : [];
+      const legacyMatches =
+        !hasScopedSchedules &&
+        (!["monthly", "weekly"].includes(legacyMode) ||
+          legacyMonths.length === 0 ||
+          legacyMonths.includes(monthKey));
+
+      if (!matchedRange && !matchedMonth && !legacyMatches) {
+        return { active: false, mode: "standard", shiftType: null, timeRange: null, weekwiseShifts: [], fromDate: null, toDate: null };
+      }
+
+      if (matchedRange) {
+        return {
+          active: true,
+          mode: "standard",
+          shiftType: matchedRange.shiftType || assignment?.shiftType || null,
+          timeRange: matchedRange.selectedTimeRange || null,
+          weekwiseShifts: [],
+          fromDate: matchedRange.fromDate,
+          toDate: matchedRange.toDate,
+        };
+      }
+
+      if (matchedMonth) {
+        return {
+          active: true,
+          mode: matchedMonth.assignmentMode || "monthly",
+          shiftType: matchedMonth.shiftType || assignment?.shiftType || null,
+          timeRange: matchedMonth.selectedTimeRange || null,
+          weekwiseShifts: Array.isArray(matchedMonth.weekwiseShifts) ? matchedMonth.weekwiseShifts : [],
+          fromDate: null,
+          toDate: null,
+        };
+      }
+
+      return {
+        active: Boolean(assignment),
+        mode: legacyMode,
+        shiftType: assignment?.shiftType || ea.shiftType || null,
+        timeRange: ea.selectedTimeRange || null,
+        weekwiseShifts: Array.isArray(ea.weekwiseShifts) ? ea.weekwiseShifts : [],
+        fromDate: ea.fromDate || null,
+        toDate: ea.toDate || null,
+      };
+    };
+
+    // ── Master shift map + employee shift map ──
+    const masterShiftMap = new Map();
+    allShifts.filter((s) => s.isMasterShift).forEach((s) => {
+      if (s.shiftType) masterShiftMap.set(String(s.shiftType).trim().toUpperCase(), s);
+    });
+
+    const shiftMap = {};
+    allShifts.forEach((s) => {
+      if (s.isMasterShift) return;
+      if (s.employeeAssignment?.employeeId) {
+        const id = String(s.employeeAssignment.employeeId).trim();
+        if (!shiftMap[id] || s.isActive || !shiftMap[id].employeeAssignment) shiftMap[id] = s;
+      }
+      const addEmp = (emp) => {
+        const id = typeof emp === "object" ? emp.employeeId : emp;
+        if (id) shiftMap[String(id).trim()] = s;
+      };
+      s.employeeAssignment?.selectedEmployees?.forEach(addEmp);
+      s.selectedEmployees?.forEach(addEmp);
+    });
+
+    // ── Default date key for this month (month start / today) ──
+    const todayISTKey = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+    const currentMonthIST = todayISTKey.slice(0, 7);
+    const defaultDateKeyForMonth =
+      month === currentMonthIST ? todayISTKey : `${month}-01`;
+
+    // ── Per-date timings resolver (summary jaisa) ──
+    const timingCache = {};
+    const getShiftTimings = (empId, dateKey = null) => {
+      const effectiveDateKey =
+        typeof dateKey === "string" && dateKey.length >= 10
+          ? dateKey.slice(0, 10)
+          : defaultDateKeyForMonth;
+      const dayNum = parseInt(effectiveDateKey.slice(8, 10), 10) || 1;
+      const weekNum = Math.min(5, Math.ceil(dayNum / 7));
+
+      const cacheKey = `${empId}:${effectiveDateKey}`;
+      if (timingCache[cacheKey]) return timingCache[cacheKey];
+
+      const assignment = shiftMap[String(empId).trim()];
+      const ea = assignment?.employeeAssignment || {};
+      const resolved = resolveAssignmentForDateGlobal(assignment, effectiveDateKey);
+      const assignmentMode = resolved.mode || "standard";
 
       let start = null, end = null, shiftType = null;
 
-      if (assignment) {
-        shiftType = assignment.shiftType || ea.shiftType;
-        const master = shiftType ? masterShiftMap.get(String(shiftType).trim().toUpperCase()) : null;
+      const weekShift =
+        resolved.active && assignmentMode === "weekly" && Array.isArray(resolved.weekwiseShifts)
+          ? resolved.weekwiseShifts.find((w) => Number(w.week) === weekNum && w.shiftType)
+          : null;
 
-        if (ea.startTime && ea.endTime) {
-          start = ea.startTime; end = ea.endTime;
+      if (weekShift) {
+        shiftType = String(weekShift.shiftType).trim().toUpperCase();
+        const wMaster = masterShiftMap.get(shiftType);
+        const parsed = parseTimeRangePartsGlobal(weekShift.timeRange, wMaster);
+        start = parsed.startTime;
+        end = parsed.endTime;
+      } else if (assignment && resolved.active) {
+        shiftType = resolved.shiftType || assignment.shiftType || ea.shiftType;
+        const bMaster = shiftType ? masterShiftMap.get(String(shiftType).trim().toUpperCase()) : null;
+        if (resolved.timeRange) {
+          const parsed = parseTimeRangePartsGlobal(resolved.timeRange, bMaster || assignment);
+          start = parsed.startTime;
+          end = parsed.endTime;
+        } else if (ea.startTime && ea.endTime) {
+          start = String(ea.startTime).trim();
+          end = String(ea.endTime).trim();
         } else if (ea.selectedTimeRange) {
-          const p = parseRange(ea.selectedTimeRange, master || assignment);
-          start = p.start; end = p.end;
+          const parsed = parseTimeRangePartsGlobal(ea.selectedTimeRange, bMaster || assignment);
+          start = parsed.startTime;
+          end = parsed.endTime;
         } else if (assignment.startTime && assignment.endTime) {
-          start = assignment.startTime; end = assignment.endTime;
-        } else if (master) {
-          const p = parseRange(null, master);
-          start = p.start; end = p.end;
+          start = String(assignment.startTime).trim();
+          end = String(assignment.endTime).trim();
+        } else if (bMaster) {
+          const parsed = parseTimeRangePartsGlobal(null, bMaster);
+          start = parsed.startTime;
+          end = parsed.endTime;
         }
       }
 
-      // Fallback to emp's shiftType
-      if ((!start || !end) && empDoc?.shiftType) {
-        const m = masterShiftMap.get(String(empDoc.shiftType).trim().toUpperCase());
-        if (m) {
-          const p = parseRange(null, m);
-          start = start || p.start; end = end || p.end;
+      if (!shiftType && employee?.shiftType) shiftType = employee.shiftType;
+      if ((!start || !end) && shiftType) {
+        const mShift = masterShiftMap.get(String(shiftType).trim().toUpperCase());
+        if (mShift) {
+          const parsed = parseTimeRangePartsGlobal(null, mShift);
+          start = start || parsed.startTime;
+          end = end || parsed.endTime;
         }
       }
+      if ((!start || !end) && shiftType && HARDCODED[shiftType]) {
+        start = start || HARDCODED[shiftType].start;
+        end = end || HARDCODED[shiftType].end;
+      }
+      if (!start && employee?.shiftStart) start = employee.shiftStart;
+      if (!end && employee?.shiftEnd) end = employee.shiftEnd;
+      if (!start) start = "09:00";
+      if (!end) end = "18:00";
 
-      if (!start && empDoc?.shiftStart) start = empDoc.shiftStart;
-      if (!end && empDoc?.shiftEnd) end = empDoc.shiftEnd;
+      const st = parseHM(start) || { h: 9, m: 0 };
+      const en = parseHM(end) || { h: 18, m: 0 };
+      const result = {
+        start: `${String(st.h).padStart(2, "0")}:${String(st.m).padStart(2, "0")}`,
+        end: `${String(en.h).padStart(2, "0")}:${String(en.m).padStart(2, "0")}`,
+        startHour: st.h,
+        startMinute: st.m,
+        endHour: en.h,
+        endMinute: en.m,
+        shiftType,
+        assignmentMode,
+        weekNum,
+      };
+      timingCache[cacheKey] = result;
+      return result;
+    };
 
-      const st = parseHM(start);
-      const en = parseHM(end);
-      if (!st || !en) return empDoc?.shiftHours || 9;
-
-      let sm = st.h * 60 + st.m;
-      let em = en.h * 60 + en.m;
+    const hoursCache = {};
+    const getShiftHours = (empId, dateKey = null) => {
+      const effectiveDateKey =
+        typeof dateKey === "string" && dateKey.length >= 10
+          ? dateKey.slice(0, 10)
+          : defaultDateKeyForMonth;
+      const cacheKey = `${empId}:${effectiveDateKey}`;
+      if (hoursCache[cacheKey] !== undefined) return hoursCache[cacheKey];
+      const t = getShiftTimings(empId, effectiveDateKey);
+      let sm = t.startHour * 60 + t.startMinute;
+      let em = t.endHour * 60 + t.endMinute;
       if (em <= sm) em += 1440;
       const h = (em - sm) / 60;
-      return h > 0 && h < 24 ? +h.toFixed(2) : empDoc?.shiftHours || 9;
+      const out =
+        h > 0 && h < 24
+          ? +h.toFixed(2)
+          : employee?.shiftHours > 0
+          ? employee.shiftHours
+          : 9;
+      hoursCache[cacheKey] = out;
+      return out;
     };
+
+    // ✅ Default month ke resolved shift (response ke liye)
+    const defaultTimings = getShiftTimings(empIdStr, defaultDateKeyForMonth);
+    const shiftHours = getShiftHours(empIdStr, defaultDateKeyForMonth);
+    const resolvedDefault = resolveAssignmentForDateGlobal(shiftMap[empIdStr], defaultDateKeyForMonth);
 
     // ---------- 5. Department-wise holiday filter ----------
     const empDept = (employee.department || "").trim().toLowerCase();
@@ -13733,7 +13993,7 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
     // ============================================================================
     // 🚀 WEEK OFF DATES CALCULATION
     // ============================================================================
-    const WEEK_DAYS = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
+    const WEEK_DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
     const DAY_MAP = { Sunday: 0, Monday: 1, Tuesday: 2, Wednesday: 3, Thursday: 4, Friday: 5, Saturday: 6 };
 
     const resolveDayName = (dayName) => {
@@ -13808,7 +14068,9 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
         });
       }
       if (Array.isArray(record.specificDates)) {
-        record.specificDates.forEach((d) => { if (d.startsWith(targetMonth)) dates.push(d); });
+        record.specificDates.forEach((d) => {
+          if (d.startsWith(targetMonth)) dates.push(d);
+        });
       }
       return Array.from(new Set(dates)).sort();
     };
@@ -13835,8 +14097,6 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
       return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
     };
 
-    // ✅ FIX 1: Employee doc ke bajaye resolved shift use karo
-    const shiftHours = getShiftHoursForEmp(empIdStr, employee);
     const weekOffPerMonth = employee.weekOffPerMonth || 4;
     const weekOffDateSet = new Set(weekOffDates);
 
@@ -13915,11 +14175,13 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
       }
       const hoursWorked = attendanceMap.get(dateKey);
       if (hoursWorked !== undefined && hoursWorked > 0) {
-        if (hoursWorked >= shiftHours * 0.8) {
+        // ✅ per-date shift hours
+        const dayShiftHours = getShiftHours(empIdStr, dateKey);
+        if (hoursWorked >= dayShiftHours * 0.8) {
           presentDays++;
           presentDates.push(dateKey);
           totalWorkingDays += 1;
-        } else if (hoursWorked >= shiftHours * 0.4) {
+        } else if (hoursWorked >= dayShiftHours * 0.4) {
           halfDays += 0.5;
           halfDayDates.push(dateKey);
           totalWorkingDays += 0.5;
@@ -13963,8 +14225,10 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
         if (isLeaveDay(d)) { weekLeaves++; continue; }
         const hoursWorked = attendanceMap.get(dateKey);
         if (hoursWorked !== undefined && hoursWorked > 0) {
-          if (hoursWorked >= shiftHours * 0.8) weekPresent++;
-          else if (hoursWorked >= shiftHours * 0.4) weekHalf += 0.5;
+          // ✅ per-date shift hours
+          const dayShiftHours = getShiftHours(empIdStr, dateKey);
+          if (hoursWorked >= dayShiftHours * 0.8) weekPresent++;
+          else if (hoursWorked >= dayShiftHours * 0.4) weekHalf += 0.5;
         }
       }
       weeklyBreakdown.push({
@@ -13981,40 +14245,36 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
       weekNumber++;
     }
 
-    // salary
-   // ✅ Month-wise salary resolve karo (inline, no DB call)
-// ✅ Month-wise salary resolve karo (inline, no DB call)
-let salaryForMonth = employee.salaryPerMonth || 0;
+    // salary — month-wise increments resolve (inline)
+    let salaryForMonth = employee.salaryPerMonth || 0;
 
-const activeIncrements = (employee.salaryIncrements || []).filter(inc => inc.isActive !== false);
+    const activeIncrements = (employee.salaryIncrements || []).filter((inc) => inc.isActive !== false);
 
-if (activeIncrements.length > 0) {
-  const targetMonthStr = month; // "2026-11"
+    if (activeIncrements.length > 0) {
+      const targetMonthStr = month;
 
-  const applicableIncrements = activeIncrements
-    .filter(inc => {
-      if (!inc.effectiveFrom) return false;
-      const incMonthStr = formatDateLocal(inc.effectiveFrom).slice(0, 7); // "2026-12"
-      return incMonthStr <= targetMonthStr;
-    })
-    .sort((a, b) => new Date(b.effectiveFrom) - new Date(a.effectiveFrom));
+      const applicableIncrements = activeIncrements
+        .filter((inc) => {
+          if (!inc.effectiveFrom) return false;
+          const incMonthStr = formatDateLocal(inc.effectiveFrom).slice(0, 7);
+          return incMonthStr <= targetMonthStr;
+        })
+        .sort((a, b) => new Date(b.effectiveFrom) - new Date(a.effectiveFrom));
 
-  if (applicableIncrements.length > 0) {
-    salaryForMonth = applicableIncrements[0].newSalaryPerMonth ?? employee.salaryPerMonth ?? 0;
-  } else {
-    const earliest = [...activeIncrements].sort(
-      (a, b) => new Date(a.effectiveFrom) - new Date(b.effectiveFrom)
-    )[0];
-    salaryForMonth = earliest.oldSalaryPerMonth ?? 0;
-  }
-}
+      if (applicableIncrements.length > 0) {
+        salaryForMonth = applicableIncrements[0].newSalaryPerMonth ?? employee.salaryPerMonth ?? 0;
+      } else {
+        const earliest = [...activeIncrements].sort(
+          (a, b) => new Date(a.effectiveFrom) - new Date(b.effectiveFrom)
+        )[0];
+        salaryForMonth = earliest.oldSalaryPerMonth ?? 0;
+      }
+    }
     const dailyRate = salaryForMonth > 0 ? salaryForMonth / daysInMonth : 0;
 
-
-    // ✅ Ye line add karo
-const originalSalary = activeIncrements.length > 0
-  ? [...activeIncrements].sort((a, b) => new Date(a.effectiveFrom) - new Date(b.effectiveFrom))[0].oldSalaryPerMonth ?? 0
-  : employee.salaryPerMonth || 0;
+    const originalSalary = activeIncrements.length > 0
+      ? [...activeIncrements].sort((a, b) => new Date(a.effectiveFrom) - new Date(b.effectiveFrom))[0].oldSalaryPerMonth ?? 0
+      : employee.salaryPerMonth || 0;
 
     // holidays that actually count
     let holidayCount = 0;
@@ -14046,7 +14306,7 @@ const originalSalary = activeIncrements.length > 0
       }
     }
 
-    // raw OT (for display)
+    // raw OT (for display) — ✅ per-date shift hours
     let totalOTHours = 0;
     attendanceRecords.forEach((rec) => {
       let hoursWorked = 0;
@@ -14055,14 +14315,14 @@ const originalSalary = activeIncrements.length > 0
       else if (rec.checkInTime && rec.checkOutTime) {
         hoursWorked = (new Date(rec.checkOutTime) - new Date(rec.checkInTime)) / (1000 * 60 * 60);
       }
-      if (hoursWorked > shiftHours) totalOTHours += hoursWorked - shiftHours;
+      const recDateKey = formatDateLocal(rec.date || rec.checkInTime);
+      const otShiftHours = getShiftHours(empIdStr, recDateKey);
+      if (hoursWorked > otShiftHours) totalOTHours += hoursWorked - otShiftHours;
     });
     totalOTHours = Number(totalOTHours.toFixed(2));
     const formattedOTHours = `${Math.floor(totalOTHours)}h ${Math.round((totalOTHours - Math.floor(totalOTHours)) * 60)}m`;
 
-    // ============================================================================
     // ✅ APPROVED OT FROM CLAIMED_OT
-    // ============================================================================
     let approvedOTAmount = 0;
     let approvedOTHours = 0;
     let approvedOTCount = 0;
@@ -14077,7 +14337,6 @@ const originalSalary = activeIncrements.length > 0
     approvedOTHours = Number(approvedOTHours.toFixed(2));
 
     const finalOTAmount = approvedOTAmount > 0 ? approvedOTAmount : 0;
-
     const finalPay = Math.max(0, Math.round(baseCalculatedSalary + finalOTAmount));
 
     // leaves breakdown
@@ -14178,7 +14437,6 @@ const originalSalary = activeIncrements.length > 0
       canDownload,
 
       invoiceUrl,
-
       incrementDetails: null,
 
       employeeId: employee.employeeId,
@@ -14186,7 +14444,11 @@ const originalSalary = activeIncrements.length > 0
       department: employee.department,
       designation: employee.designation || employee.role,
       role: employee.role || employee.designation,
-      shiftHours, // ✅ resolved (6.5)
+      shiftHours, // ✅ resolved default date ka
+      shiftStart: defaultTimings.start,
+      shiftEnd: defaultTimings.end,
+      shiftType: defaultTimings.shiftType,
+      assignmentMode: resolvedDefault.mode || "standard",
       joiningDate: employee.joinDate || employee.joiningDate || "",
       location: employee.location || "",
       bankAccount: employee.bankAccount || employee.bankAccountNo || "",
@@ -14304,6 +14566,1147 @@ exports.downloadInvoicePDF = async (req, res) => {
 
   } catch (error) {
     console.error("❌ Invoice download error:", error.message);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+
+
+exports.getPayrollDashboardStats = async (req, res) => {
+  try {
+    const t0 = Date.now();
+    const { month } = req.query;
+
+    if (!month || !month.match(/^\d{4}-\d{2}$/)) {
+      return res.status(400).json({
+        success: false,
+        message: "Valid month required (YYYY-MM)",
+      });
+    }
+
+    // ✅ Frontend localStorage data (same as bulk API)
+    const parseJSONSafe = (val, fallback) => {
+      if (!val) return fallback;
+      if (typeof val === "object") return val;
+      try {
+        return JSON.parse(val);
+      } catch {
+        return fallback;
+      }
+    };
+
+    const body = req.body || {};
+    const query = req.query || {};
+
+    const manualDeductionMap = parseJSONSafe(
+      body.manualDeductionMap || query.manualDeductionMap,
+      {}
+    );
+    const otAppliedMap = parseJSONSafe(
+      body.otAppliedMap || query.otAppliedMap,
+      {}
+    );
+    const selectedOTEmployeesRaw = parseJSONSafe(
+      body.selectedOTEmployees || query.selectedOTEmployees,
+      []
+    );
+    const otStatusMap = parseJSONSafe(
+      body.otStatusMap || query.otStatusMap,
+      {}
+    );
+    const otMultiplierMap = parseJSONSafe(
+      body.otMultiplierMap || query.otMultiplierMap,
+      {}
+    );
+    const statusMap = parseJSONSafe(
+      body.statusMap || query.statusMap,
+      {}
+    );
+    const statusTimeMap = parseJSONSafe(
+      body.statusTimeMap || query.statusTimeMap,
+      {}
+    );
+
+    const selectedOTSet = new Set(
+      (Array.isArray(selectedOTEmployeesRaw)
+        ? selectedOTEmployeesRaw
+        : []
+      ).map(String)
+    );
+
+    const [year, monthNum] = month.split("-").map(Number);
+
+    const IST_MS = 330 * 60 * 1000;
+    const toDateKey = (date) => {
+      const t = new Date(date).getTime();
+      if (isNaN(t)) return "";
+      return new Date(t + IST_MS).toISOString().slice(0, 10);
+    };
+    const addDaysKey = (key, n) => {
+      const [y, m, d] = key.split("-").map(Number);
+      return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
+    };
+    const todayKey = toDateKey(Date.now());
+    const startDate = new Date(Date.UTC(year, monthNum - 1, 1) - IST_MS);
+    const endDate = new Date(Date.UTC(year, monthNum, 1) - IST_MS - 1);
+    const daysInMonth = new Date(Date.UTC(year, monthNum, 0)).getUTCDate();
+    const monthPrefix = `${year}-${String(monthNum).padStart(2, "0")}`;
+
+    const EMP_FIELDS =
+      "employeeId name department role designation joinDate joiningDate salaryPerMonth originalSalary salaryIncrements shiftHours weekOffDay weekOffPerMonth weekOffType bankAccount bankAccountNo panCard panNumber pfNumber pfNo uanNumber uanNo esicNumber esicNo branch basicPay hra conveyanceAllowance medicalAllowance performanceAllowance specialAllowance gmc gmcAmount ptax profTax otherDeductions status isActive isHidden hidden";
+    const ATT_FIELDS =
+      "employeeId date checkInTime checkOutTime totalHours workingHours hours";
+
+    const Employee = require("../models/Employee");
+    const Attendance = require("../models/Attendance");
+    const Leave = require("../models/Leave");
+    const Holiday = require("../models/Holiday");
+    const AttendanceSummary = require("../models/AttendanceSummary");
+    const WeekOff = require("../models/WeekOff");
+    const Shift = require("../models/Shift"); // ✅ NEW — shift resolution ke liye
+
+    // ✅ NEW — same helpers jo getSummaryPageData / getBulkPayrollData mein hain.
+    // Agar shared util file bana rakhi hai to wahan se import karo.
+    // Warna yahan apne existing implementations paste kar do.
+    const parseTimeRangePartsGlobal = (range, fallback) => {
+      // 👇 apna existing implementation yahan paste karo
+    };
+    const parseHM = (t) => {
+      // 👇 apna existing implementation yahan paste karo
+    };
+    const HARDCODED = {
+      // 👇 apna existing implementation yahan paste karo
+    };
+
+    let OTClaim;
+    for (const name of ["ClaimedOT", "OTClaim", "ClaimedOt"]) {
+      try {
+        OTClaim = require(`../models/${name}`);
+        if (OTClaim) break;
+      } catch (e) {}
+    }
+
+    const empQuery = Employee.find({});
+    empQuery.select(EMP_FIELDS);
+    const attQuery = Attendance.find({
+      checkInTime: { $gte: startDate, $lte: endDate },
+    });
+    attQuery.select(ATT_FIELDS);
+
+    const tDb0 = Date.now();
+    const [
+      employees,
+      attendanceRecords,
+      leaves,
+      holidays,
+      summaries,
+      compOffs,
+      weekOffRecords,
+      approvedOTClaims,
+      allShifts, // ✅ NEW
+    ] = await Promise.all([
+      empQuery.lean(),
+      attQuery.lean(),
+      Leave.find({
+        status: "approved",
+        $or: [
+          { startDate: { $regex: `^${month}` } },
+          { endDate: { $regex: `^${month}` } },
+        ],
+      })
+        .select("employeeId startDate endDate leaveType reason status")
+        .lean(),
+      Holiday.find({
+        isActive: { $ne: false },
+        $or: [
+          { fromDate: { $regex: `^${month}` } },
+          { toDate: { $regex: `^${month}` } },
+        ],
+      })
+        .select("name fromDate toDate type departments department isActive")
+        .lean(),
+      AttendanceSummary.find({ month })
+        .select(
+          "employeeId month paymentStatus overTimeHours role fullDayNotWorking statusUpdatedAt updatedAt"
+        )
+        .lean(),
+      (async () => {
+        try {
+          const CompOff = require("../models/CompOff");
+          return await CompOff.find({
+            status: "approved",
+            workDate: { $regex: `^${month}` },
+          })
+            .select("employeeId workDate count reason")
+            .lean();
+        } catch (e) {
+          return [];
+        }
+      })(),
+      WeekOff.find().sort({ createdAt: -1 }).lean(),
+      (async () => {
+        if (!OTClaim) return [];
+        const statusQ = { $regex: /^approved$/i };
+        try {
+          const from = new Date(startDate.getTime() - 2 * 86400000);
+          const to = new Date(endDate.getTime() + 2 * 86400000);
+          const rows = await OTClaim.find({
+            status: statusQ,
+            date: { $gte: from, $lte: to },
+          }).lean();
+          if (rows.length > 0) return rows;
+        } catch (e) {}
+        return OTClaim.find({ status: statusQ }).lean();
+      })(),
+      // ✅ NEW — bilkul summary / bulk jaisi query
+      Shift.find({
+        $or: [
+          { isMasterShift: true, isActive: true },
+          { isMasterShift: false, isActive: true },
+          { isMasterShift: { $exists: false } },
+        ],
+      })
+        .select(
+          "employeeId isMasterShift isActive shiftType shiftName shiftCategory isBrakeShift timeSlots startTime endTime employeeAssignment selectedEmployees"
+        )
+        .lean(),
+    ]);
+    const dbMs = Date.now() - tDb0;
+
+    // ============ HELPERS (same as bulk API) ============
+    const formatDateLocal = toDateKey;
+
+    const isEmployeeHidden = (emp) => {
+      if (!emp) return false;
+      const status = String(emp.status || "").toLowerCase().trim();
+      if (status === "inactive") return true;
+      if (status === "hidden") return true;
+      if (emp.isActive === false) return true;
+      if (emp.isHidden === true) return true;
+      if (emp.hidden === true) return true;
+      return false;
+    };
+
+    const WEEK_DAYS = [
+      "Sunday",
+      "Monday",
+      "Tuesday",
+      "Wednesday",
+      "Thursday",
+      "Friday",
+      "Saturday",
+    ];
+    const DAY_MAP = {
+      Sunday: 0,
+      Monday: 1,
+      Tuesday: 2,
+      Wednesday: 3,
+      Thursday: 4,
+      Friday: 5,
+      Saturday: 6,
+    };
+
+    const resolveDayName = (dayName) => {
+      if (!dayName) return "";
+      if (dayName.length === 3)
+        return WEEK_DAYS.find((d) => d.startsWith(dayName)) || dayName;
+      return dayName;
+    };
+
+    const generateWeeklyDates = (yearVal, monthVal, dayName) => {
+      const daysInM = new Date(yearVal, monthVal, 0).getDate();
+      const targetDay = DAY_MAP[resolveDayName(dayName)];
+      if (targetDay === undefined) return [];
+      const dates = [];
+      for (let day = 1; day <= daysInM; day++) {
+        const d = new Date(yearVal, monthVal - 1, day);
+        if (d.getDay() === targetDay) {
+          dates.push(
+            `${yearVal}-${String(monthVal).padStart(2, "0")}-${String(
+              day
+            ).padStart(2, "0")}`
+          );
+        }
+      }
+      return dates;
+    };
+
+    const calculateWeekOffDatesFromRecord = (record, targetMonth) => {
+      const [y, m] = targetMonth.split("-").map(Number);
+      const daysInM = new Date(y, m, 0).getDate();
+      const dates = [];
+      const pushDate = (day) => {
+        if (day >= 1 && day <= daysInM)
+          dates.push(
+            `${y}-${String(m).padStart(2, "0")}-${String(day).padStart(2, "0")}`
+          );
+      };
+
+      const hasSpecificMonths =
+        Array.isArray(record.selectedMonths) && record.selectedMonths.length > 0;
+      if (hasSpecificMonths && !record.selectedMonths.includes(targetMonth)) {
+        if (Array.isArray(record.specificDates))
+          return record.specificDates.filter((d) => d.startsWith(targetMonth));
+        return [];
+      }
+
+      const selectionMode = record.selectionMode || "weekly";
+      if (selectionMode === "weekly" && Array.isArray(record.weekOffDays)) {
+        record.weekOffDays.forEach((dayName) => {
+          const targetDay = DAY_MAP[resolveDayName(dayName)];
+          if (targetDay === undefined) return;
+          for (let day = 1; day <= daysInM; day++) {
+            const d = new Date(y, m - 1, day);
+            if (d.getDay() === targetDay) pushDate(day);
+          }
+        });
+      }
+      if (
+        selectionMode === "weekwise" &&
+        Array.isArray(record.weekwiseSelection)
+      ) {
+        record.weekwiseSelection.forEach(({ week, day }) => {
+          const targetDay = DAY_MAP[resolveDayName(day)];
+          if (targetDay === undefined) return;
+          const firstDayOfMonth = new Date(y, m - 1, 1);
+          const offset = (targetDay - firstDayOfMonth.getDay() + 7) % 7;
+          pushDate(1 + offset + (week - 1) * 7);
+        });
+      }
+      if (
+        selectionMode === "monthly" &&
+        Array.isArray(record.monthlyPattern)
+      ) {
+        record.monthlyPattern.forEach(({ occurrence, day }) => {
+          const targetDay = DAY_MAP[resolveDayName(day)];
+          if (targetDay === undefined) return;
+          const matching = [];
+          for (let d = 1; d <= daysInM; d++) {
+            if (new Date(y, m - 1, d).getDay() === targetDay) matching.push(d);
+          }
+          const occMap = { "1st": 1, "2nd": 2, "3rd": 3, "4th": 4, last: -1 };
+          const occ = occMap[occurrence];
+          if (occ === -1) pushDate(matching[matching.length - 1]);
+          else if (occ && matching[occ - 1]) pushDate(matching[occ - 1]);
+        });
+      }
+      if (Array.isArray(record.specificDates)) {
+        record.specificDates.forEach((d) => {
+          if (d.startsWith(targetMonth)) dates.push(d);
+        });
+      }
+      return Array.from(new Set(dates)).sort();
+    };
+
+    const weekOffDatesMap = {};
+    employees.forEach((emp) => {
+      const empId = String(emp.employeeId);
+      const fallbackWeekOffDay = emp.weekOffDay || "Sunday";
+      const specific = weekOffRecords.find(
+        (rec) =>
+          !rec.selectAllEmployees &&
+          rec.selectedEmployees?.some((e) => String(e.employeeId) === empId)
+      );
+      const record =
+        specific || weekOffRecords.find((rec) => rec.selectAllEmployees === true);
+      let dates = [];
+      if (record) dates = calculateWeekOffDatesFromRecord(record, month);
+      if (!dates || dates.length === 0)
+        dates = generateWeeklyDates(year, monthNum, fallbackWeekOffDay);
+      weekOffDatesMap[emp.employeeId] = dates;
+    });
+
+    const holidayApplies = (h, dept) => {
+      let depts = [];
+      if (Array.isArray(h.departments) && h.departments.length > 0)
+        depts = h.departments;
+      else if (
+        h.department &&
+        h.department !== "All" &&
+        h.department !== "All Departments"
+      ) {
+        depts = h.department.split(",").map((d) => d.trim()).filter(Boolean);
+      }
+      if (depts.length === 0) return true;
+      if (
+        depts.some(
+          (d) =>
+            d.toLowerCase() === "all" ||
+            d.toLowerCase() === "all departments"
+        )
+      )
+        return true;
+      if (!dept) return true;
+      return depts.some(
+        (d) => d.toLowerCase().trim() === String(dept).toLowerCase().trim()
+      );
+    };
+
+    // ─────────────────────────────────────────────
+    // ✅ NEW: SHIFT RESOLUTION (100% same as bulk API)
+    // ─────────────────────────────────────────────
+    const masterShiftMap = new Map();
+    const shiftMap = {};
+    allShifts.forEach((s) => {
+      if (s.isMasterShift) {
+        if (s.shiftType)
+          masterShiftMap.set(String(s.shiftType).trim().toUpperCase(), s);
+        return;
+      }
+      if (s.employeeId) shiftMap[s.employeeId] = s;
+    });
+    allShifts.forEach((s) => {
+      if (s.isMasterShift) return;
+      if (s.employeeAssignment?.employeeId) {
+        const id = s.employeeAssignment.employeeId;
+        if (!shiftMap[id] || s.isActive || !shiftMap[id].employeeAssignment)
+          shiftMap[id] = s;
+      }
+      const addEmp = (emp) => {
+        const id = typeof emp === "object" ? emp.employeeId : emp;
+        if (id) shiftMap[id] = s;
+      };
+      s.employeeAssignment?.selectedEmployees?.forEach(addEmp);
+      s.selectedEmployees?.forEach(addEmp);
+    });
+
+    const currentMonthIST = todayKey.slice(0, 7);
+    const defaultDateKeyForMonth =
+      month === currentMonthIST ? todayKey : `${month}-01`;
+
+    const timingCache = {};
+const getShiftTimings = (employeeId, empDoc, dateKey = null) => {
+      const effectiveDateKey =
+        typeof dateKey === "string" && dateKey.length >= 10
+          ? dateKey.slice(0, 10)
+          : defaultDateKeyForMonth;
+      const dayNum = parseInt(effectiveDateKey.slice(8, 10), 10) || 1;
+      const weekNum = Math.min(5, Math.ceil(dayNum / 7));
+
+      const assignment = shiftMap[employeeId];
+      const ea = assignment?.employeeAssignment || {};
+      const resolved = resolveAssignmentForDateGlobal(assignment, effectiveDateKey);
+      const assignmentMode = resolved.mode || "standard";
+
+      const cacheKey = `${employeeId}:${effectiveDateKey}`;
+      if (timingCache[cacheKey]) return timingCache[cacheKey];
+
+      let start = null,
+        end = null,
+        shiftType = null;
+
+      const weekShift =
+        resolved.active && assignmentMode === "weekly" && Array.isArray(resolved.weekwiseShifts)
+          ? resolved.weekwiseShifts.find(
+              (w) => Number(w.week) === weekNum && w.shiftType
+            )
+          : null;
+
+      if (weekShift) {
+        shiftType = String(weekShift.shiftType).trim().toUpperCase();
+        const wMaster = masterShiftMap.get(shiftType);
+        const parsed = parseTimeRangePartsGlobal(weekShift.timeRange, wMaster);
+        start = parsed.startTime;
+        end = parsed.endTime;
+      } else if (assignment && resolved.active) {
+        shiftType = resolved.shiftType || assignment.shiftType || ea.shiftType;
+        const bMaster = shiftType
+          ? masterShiftMap.get(String(shiftType).trim().toUpperCase())
+          : null;
+        if (resolved.timeRange) {
+          const parsed = parseTimeRangePartsGlobal(
+            resolved.timeRange,
+            bMaster || assignment
+          );
+          start = parsed.startTime;
+          end = parsed.endTime;
+        } else if (ea.startTime && ea.endTime) {
+          start = String(ea.startTime).trim();
+          end = String(ea.endTime).trim();
+        } else if (ea.selectedTimeRange) {
+          const parsed = parseTimeRangePartsGlobal(
+            ea.selectedTimeRange,
+            bMaster || assignment
+          );
+          start = parsed.startTime;
+          end = parsed.endTime;
+        } else if (assignment.startTime && assignment.endTime) {
+          start = String(assignment.startTime).trim();
+          end = String(assignment.endTime).trim();
+        } else if (bMaster) {
+          const parsed = parseTimeRangePartsGlobal(null, bMaster);
+          start = parsed.startTime;
+          end = parsed.endTime;
+        }
+      }
+
+      if (!shiftType && empDoc?.shiftType) shiftType = empDoc.shiftType;
+      if ((!start || !end) && shiftType) {
+        const mShift = masterShiftMap.get(String(shiftType).trim().toUpperCase());
+        if (mShift) {
+          const parsed = parseTimeRangePartsGlobal(null, mShift);
+          start = start || parsed.startTime;
+          end = end || parsed.endTime;
+        }
+      }
+      if ((!start || !end) && shiftType && HARDCODED[shiftType]) {
+        start = HARDCODED[shiftType].start;
+        end = HARDCODED[shiftType].end;
+      }
+      if (!start && empDoc?.shiftStart) start = empDoc.shiftStart;
+      if (!end && empDoc?.shiftEnd) end = empDoc.shiftEnd;
+      if (!start) start = "09:00";
+      if (!end) end = "18:00";
+
+      const st = parseHM(start) || { h: 9, m: 0 };
+      const en = parseHM(end) || { h: 18, m: 0 };
+      const result = {
+        start: `${String(st.h).padStart(2, "0")}:${String(st.m).padStart(2, "0")}`,
+        end: `${String(en.h).padStart(2, "0")}:${String(en.m).padStart(2, "0")}`,
+        startHour: st.h,
+        startMinute: st.m,
+        endHour: en.h,
+        endMinute: en.m,
+        shiftType,
+        assignmentMode,
+        weekNum,
+      };
+      timingCache[cacheKey] = result;
+      return result;
+    };
+
+    const hoursCache = {};
+    const getShiftHours = (employeeId, empDoc, dateKey = null) => {
+      const t = getShiftTimings(employeeId, empDoc, dateKey);
+      const cacheKey =
+        t.assignmentMode === "weekly" ? `${employeeId}:w${t.weekNum}` : employeeId;
+      if (hoursCache[cacheKey] !== undefined) return hoursCache[cacheKey];
+      let sm = t.startHour * 60 + t.startMinute;
+      let em = t.endHour * 60 + t.endMinute;
+      if (em <= sm) em += 1440;
+      const h = (em - sm) / 60;
+      const out =
+        h > 0 && h < 24
+          ? +h.toFixed(2)
+          : empDoc?.shiftHours > 0
+          ? empDoc.shiftHours
+          : 9;
+      hoursCache[cacheKey] = out;
+      return out;
+    };
+    // ─────────────────────────────────────────────
+
+    const attendanceByEmployee = {};
+    attendanceRecords.forEach((rec) => {
+      if (!rec.employeeId) return;
+      if (!attendanceByEmployee[rec.employeeId])
+        attendanceByEmployee[rec.employeeId] = [];
+      attendanceByEmployee[rec.employeeId].push(rec);
+    });
+
+    const leavesByEmployee = {};
+    leaves.forEach((leave) => {
+      if (!leave.employeeId) return;
+      if (!leavesByEmployee[leave.employeeId])
+        leavesByEmployee[leave.employeeId] = [];
+      leavesByEmployee[leave.employeeId].push(leave);
+    });
+
+    const compOffsByEmployee = {};
+    compOffs.forEach((co) => {
+      if (!co.employeeId) return;
+      if (!compOffsByEmployee[co.employeeId])
+        compOffsByEmployee[co.employeeId] = [];
+      compOffsByEmployee[co.employeeId].push(co);
+    });
+
+    const approvedOTMap = {};
+    const monthClaims = approvedOTClaims.filter(
+      (c) =>
+        c.employeeId && c.date && formatDateLocal(c.date).startsWith(month)
+    );
+    monthClaims.forEach((claim) => {
+      if (!approvedOTMap[claim.employeeId]) {
+        approvedOTMap[claim.employeeId] = {
+          totalOTHours: 0,
+          totalOTAmount: 0,
+        };
+      }
+      approvedOTMap[claim.employeeId].totalOTHours += claim.otHours || 0;
+      approvedOTMap[claim.employeeId].totalOTAmount += claim.otAmount || 0;
+    });
+
+    const summaryMap = {};
+    summaries.forEach((s) => {
+      if (s.employeeId) {
+        const raw = String(s.employeeId).trim();
+        summaryMap[raw] = s;
+        summaryMap[raw.toUpperCase()] = s;
+      }
+    });
+
+    const cardRecords = [];
+    const currentYear = Number(todayKey.slice(0, 4));
+    const currentMonth = Number(todayKey.slice(5, 7));
+    const isHistorical =
+      year < currentYear || (year === currentYear && monthNum < currentMonth);
+    const isCurrent = year === currentYear && monthNum === currentMonth;
+
+    const employeesForMonth = employees.filter((emp) => {
+      const jdRaw = emp.joinDate || emp.joiningDate;
+      if (!jdRaw) return true;
+      const jk = formatDateLocal(jdRaw);
+      if (!jk) return true;
+      const jy = Number(jk.slice(0, 4)),
+        jm = Number(jk.slice(5, 7));
+      return !(jy > year || (jy === year && jm > monthNum));
+    });
+
+    // ✅ SAME per-employee computation as bulk API
+    employeesForMonth.forEach((emp) => {
+      const cleanId = String(emp.employeeId || "").trim();
+      const upperId = cleanId.toUpperCase();
+      const summary = summaryMap[cleanId] || summaryMap[upperId] || {};
+
+      const attendanceForEmployee = attendanceByEmployee[emp.employeeId] || [];
+      const weekOffDates = weekOffDatesMap[emp.employeeId] || [];
+      const weekOffSet = new Set(weekOffDates);
+
+      // ✅ FIX: Employee doc ke bajaye resolved shift use karo
+      const shiftHours = getShiftHours(emp.employeeId, emp);
+
+      let salaryForMonth = emp.salaryPerMonth || 0;
+      if (
+        Array.isArray(emp.salaryIncrements) &&
+        emp.salaryIncrements.length > 0
+      ) {
+        const targetKey = `${monthPrefix}-15`;
+        let applicable = emp.originalSalary || emp.salaryPerMonth;
+        emp.salaryIncrements.forEach((inc) => {
+          if (
+            inc.effectiveFrom &&
+            formatDateLocal(inc.effectiveFrom) <= targetKey &&
+            inc.newSalary
+          )
+            applicable = inc.newSalary;
+        });
+        salaryForMonth = applicable;
+      }
+      const dailyRate = daysInMonth > 0 ? salaryForMonth / daysInMonth : 0;
+
+      const attendanceMap = new Map();
+      attendanceForEmployee.forEach((r) => {
+        if (!r.date && !r.checkInTime) return;
+        const dk = formatDateLocal(r.date || r.checkInTime);
+        let h = 0;
+        if (r.totalHours && parseFloat(r.totalHours) > 0)
+          h = parseFloat(r.totalHours);
+        else if (r.workingHours && parseFloat(r.workingHours) > 0)
+          h = parseFloat(r.workingHours);
+        else if (r.checkInTime && r.checkOutTime)
+          h = (new Date(r.checkOutTime) - new Date(r.checkInTime)) / 3600000;
+        if (h > 0) attendanceMap.set(dk, (attendanceMap.get(dk) || 0) + h);
+      });
+
+      const empLeaves = leavesByEmployee[emp.employeeId] || [];
+      const isLeaveDay = (dk) =>
+        empLeaves.some(
+          (lv) =>
+            dk >= formatDateLocal(lv.startDate) &&
+            dk <= formatDateLocal(lv.endDate)
+        );
+
+      let presentDays = 0,
+        halfDays = 0,
+        totalWorkingDays = 0;
+      for (let dayNo = 1; dayNo <= daysInMonth; dayNo++) {
+        const dk = `${monthPrefix}-${String(dayNo).padStart(2, "0")}`;
+        if (dk > todayKey) continue;
+        if (isLeaveDay(dk)) continue;
+        // ✅ FIX: per-day shift hours use karo
+        const dayShiftHours = getShiftHours(emp.employeeId, emp, dk);
+        const hrs = attendanceMap.get(dk);
+        if (hrs !== undefined && hrs > 0) {
+          if (hrs >= dayShiftHours * 0.8) {
+            presentDays++;
+            totalWorkingDays += 1;
+          } else if (hrs >= dayShiftHours * 0.4) {
+            halfDays += 0.5;
+            totalWorkingDays += 0.5;
+          }
+        }
+      }
+
+      const employeeCompOffs = compOffsByEmployee[emp.employeeId] || [];
+      const totalCompOffDays = employeeCompOffs.reduce(
+        (s, co) => s + (co.count || 1),
+        0
+      );
+
+      let rawUsedWeekOffs = 0,
+        workedOnWeekOff = 0;
+      Array.from(weekOffSet).forEach((dk) => {
+        if (!dk.startsWith(monthPrefix)) return;
+        const hrs = attendanceMap.get(dk);
+        if (isLeaveDay(dk)) rawUsedWeekOffs++;
+        else if (hrs !== undefined && hrs > 0) workedOnWeekOff++;
+        else rawUsedWeekOffs++;
+      });
+
+      const weekOffCap = emp.weekOffPerMonth || 4;
+      const earnedWeekOffs = Math.min(
+        Math.floor(totalWorkingDays / 5),
+        weekOffCap
+      );
+      const usedWeekOffs = Math.min(rawUsedWeekOffs, earnedWeekOffs);
+      const unearnedAbsentDays = Math.max(0, rawUsedWeekOffs - earnedWeekOffs);
+
+      let holidayCount = 0;
+      (holidays || []).forEach((h) => {
+        if (h.isActive === false) return;
+        if (!holidayApplies(h, emp.department)) return;
+        if (!h.fromDate || !h.toDate) return;
+        const endKey = String(h.toDate).slice(0, 10);
+        let dk = String(h.fromDate).slice(0, 10);
+        for (
+          let guard = 0;
+          dk <= endKey && guard < 400;
+          guard++, dk = addDaysKey(dk, 1)
+        ) {
+          if (!dk.startsWith(monthPrefix)) continue;
+          if (dk > todayKey) continue;
+          if (attendanceMap.has(dk) && attendanceMap.get(dk) > 0) continue;
+          if (weekOffSet.has(dk)) continue;
+          if (isLeaveDay(dk)) continue;
+          holidayCount++;
+        }
+      });
+
+      const payablePresentDays = presentDays + halfDays * 0.5;
+      let calculatedSalary = 0;
+      if (salaryForMonth > 0 && daysInMonth > 0) {
+        if (
+          presentDays === 0 &&
+          halfDays === 0 &&
+          usedWeekOffs === 0 &&
+          totalCompOffDays === 0 &&
+          holidayCount === 0
+        ) {
+          calculatedSalary = 0;
+        } else {
+          const effectivePaidDaysRaw =
+            payablePresentDays +
+            usedWeekOffs +
+            totalCompOffDays +
+            holidayCount;
+          calculatedSalary =
+            Math.min(effectivePaidDaysRaw, daysInMonth) * dailyRate;
+        }
+      }
+      const baseCalculatedSalary = Math.round(calculatedSalary);
+
+      let totalOTHours = Number(summary.overTimeHours) || 0;
+      let calculatedOTHours = 0;
+      attendanceForEmployee.forEach((r) => {
+        let h = 0;
+        if (r.hours) h = parseFloat(r.hours);
+        else if (r.totalHours) h = parseFloat(r.totalHours);
+        else if (r.checkInTime && r.checkOutTime)
+          h = (new Date(r.checkOutTime) - new Date(r.checkInTime)) / 3600000;
+        // ✅ FIX: per-day shift hours use karo
+        const dkOT = formatDateLocal(r.date || r.checkInTime);
+        const dayShiftHoursOT = getShiftHours(emp.employeeId, emp, dkOT);
+        if (h > dayShiftHoursOT) calculatedOTHours += h - dayShiftHoursOT;
+      });
+      if (totalOTHours === 0 && calculatedOTHours > 0)
+        totalOTHours = calculatedOTHours;
+      totalOTHours = Number(totalOTHours.toFixed(2));
+
+      const approvedOTData = approvedOTMap[emp.employeeId] || {
+        totalOTAmount: 0,
+        totalOTHours: 0,
+      };
+      const approvedOTAmount = approvedOTData.totalOTAmount || 0;
+      const approvedOTHours = approvedOTData.totalOTHours || 0;
+      const dashboardOTHours =
+        otAppliedMap[emp.employeeId] !== undefined
+          ? otAppliedMap[emp.employeeId]
+          : null;
+
+      const otRatePerHour = shiftHours > 0 ? dailyRate / shiftHours : 0;
+      let finalOTAmount = 0;
+      let otSource = "none";
+
+      if (approvedOTAmount > 0) {
+        finalOTAmount = approvedOTAmount;
+        otSource = "approved";
+      } else if (dashboardOTHours !== null && dashboardOTHours > 0) {
+        finalOTAmount = dashboardOTHours * otRatePerHour * 2;
+        otSource = "dashboard";
+      } else {
+        const isApprovedInOTPage = otStatusMap[emp.employeeId] === "approved";
+        if (
+          totalOTHours > 0 &&
+          (selectedOTSet.has(String(emp.employeeId)) || isApprovedInOTPage)
+        ) {
+          const multiplier = Number(otMultiplierMap[emp.employeeId]) || 2;
+          finalOTAmount = totalOTHours * otRatePerHour * multiplier;
+          otSource = "manual";
+        }
+      }
+
+      const manualEntry = manualDeductionMap[emp.employeeId] || {
+        amount: 0,
+        reason: "",
+      };
+      const manualDeductionAmount = Number(manualEntry.amount) || 0;
+      const manualDeductionReason = manualEntry.reason || "";
+
+      const finalPay = Math.max(
+        0,
+        Math.round(baseCalculatedSalary + finalOTAmount - manualDeductionAmount)
+      );
+
+      const cachedStatus =
+        statusMap[emp.employeeId] || statusMap[cleanId] || statusMap[upperId];
+      let paymentStatus = cachedStatus || summary.paymentStatus;
+      if (!paymentStatus) paymentStatus = isHistorical ? "Paid" : "Pending";
+
+      const statusUpdatedAt =
+        summary.statusUpdatedAt ||
+        summary.updatedAt ||
+        statusTimeMap[emp.employeeId] ||
+        statusTimeMap[cleanId] ||
+        statusTimeMap[upperId] ||
+        null;
+
+      const lopDays = Math.max(
+        0,
+        daysInMonth -
+          (payablePresentDays + usedWeekOffs + totalCompOffDays + holidayCount)
+      );
+      const lopAmount = Math.round(lopDays * dailyRate);
+      const halfDayDeduction = Math.round(halfDays * 0.5 * dailyRate);
+      const gmcAmount = emp.gmc || emp.gmcAmount || 0;
+      const profTax = emp.ptax || emp.profTax || 0;
+      const otherDeductions = emp.otherDeductions || 0;
+      const holidayAmount = Math.round(holidayCount * dailyRate);
+      const compOffAmount = Math.round(totalCompOffDays * dailyRate);
+      const designation = summary.role || emp.role || emp.designation || "";
+
+      cardRecords.push({
+        employeeId: emp.employeeId,
+        name: emp.name,
+        department: emp.department || "Other",
+        designation,
+        role: designation,
+        month,
+
+        // attendance
+        presentDays,
+        halfDayWorking: halfDays,
+        workingDays: totalWorkingDays,
+        totalWorkingDays,
+        fullDayNotWorking: summary.fullDayNotWorking ?? 0,
+        overTimeHours: totalOTHours,
+        totalOtHours: totalOTHours,
+        otHours: totalOTHours,
+
+        // week offs
+        earnedWeekOffs,
+        usedWeekOffs,
+        unearnedAbsentDays,
+        weekOffs: usedWeekOffs,
+        workedOnWeekOff,
+        carryForwardWeekOffs: workedOnWeekOff,
+
+        // holidays / comp-off
+        holidayCount,
+        holidayAmount,
+        compOffDays: totalCompOffDays,
+        compOffAmount,
+
+        // salary
+        salaryPerMonth: salaryForMonth,
+        currentSalary: emp.salaryPerMonth || 0,
+        originalSalary: emp.originalSalary || emp.salaryPerMonth || 0,
+        salaryPerDay: dailyRate,
+        calculatedSalary: baseCalculatedSalary,
+        baseCalculatedSalary,
+
+        // OT
+        shiftHours,
+        hourlyRate: otRatePerHour,
+        otAmount: Math.round(finalOTAmount),
+        finalOTAmount: Math.round(finalOTAmount),
+        hasApprovedOT: approvedOTAmount > 0,
+        approvedOTAmount,
+        approvedOTHours,
+        dashboardOTHours,
+        otAppliedHours: dashboardOTHours,
+        otSource,
+
+        // final
+        finalPay,
+        manualDeduction: manualDeductionAmount,
+        manualDeductionReason,
+
+        // deductions
+        lopDays,
+        lopAmount,
+        halfDayDeduction,
+        gmcAmount,
+        profTax,
+        otherDeductions,
+        deductions:
+          lopAmount +
+          halfDayDeduction +
+          gmcAmount +
+          profTax +
+          otherDeductions +
+          manualDeductionAmount,
+
+        // allowances
+        basicPay: emp.basicPay || 0,
+        hra: emp.hra || 0,
+        conveyanceAllowance: emp.conveyanceAllowance || 0,
+        medicalAllowance: emp.medicalAllowance || 0,
+        performanceAllowance: emp.performanceAllowance || 0,
+        specialAllowance: emp.specialAllowance || 0,
+
+        // meta
+        paymentStatus,
+        statusUpdatedAt,
+        isProcessed: paymentStatus === "Paid",
+        isInactive: isEmployeeHidden(emp),
+        monthDays: daysInMonth,
+        isHistoricalMonth: isHistorical,
+        isCurrentMonth: isCurrent,
+      });
+    });
+
+    // ============ STATS BUILDER (same as bulk) ============
+    const buildCardStats = (list) => {
+      const sum = (arr, key) => arr.reduce((s, e) => s + (e[key] || 0), 0);
+      const processedList = list.filter((r) => r.paymentStatus === "Paid");
+      const pendingList = list.filter((r) => r.paymentStatus === "Pending");
+
+      const totalGrossPayroll = sum(list, "finalPay");
+      const totalPaidAmount = sum(processedList, "finalPay");
+      const totalPendingAmount = sum(pendingList, "finalPay");
+
+      // status analytics
+      const total = list.length;
+      const completedIds = new Set(processedList.map((e) => e.employeeId));
+      const notStartedList = list.filter(
+        (e) =>
+          !completedIds.has(e.employeeId) &&
+          ((e.finalPay || 0) === 0 || (e.presentDays || 0) === 0)
+      );
+      const notStartedIds = new Set(notStartedList.map((e) => e.employeeId));
+      const delayedList = list.filter(
+        (e) =>
+          !completedIds.has(e.employeeId) &&
+          !notStartedIds.has(e.employeeId) &&
+          ((e.manualDeduction || 0) > 0 || (e.lopDays || 0) >= 5)
+      );
+      const delayedIds = new Set(delayedList.map((e) => e.employeeId));
+      const inProgressList = list.filter(
+        (e) =>
+          !completedIds.has(e.employeeId) &&
+          !notStartedIds.has(e.employeeId) &&
+          !delayedIds.has(e.employeeId)
+      );
+      const pct = (n) =>
+        total > 0 ? ((n / total) * 100).toFixed(1) : "0.0";
+
+      const statusAnalytics = {
+        total,
+        completed: processedList.length,
+        completedPct: pct(processedList.length),
+        inProgress: inProgressList.length,
+        inProgressPct: pct(inProgressList.length),
+        delayed: delayedList.length,
+        delayedPct: pct(delayedList.length),
+        notStarted: notStartedList.length,
+        notStartedPct: pct(notStartedList.length),
+      };
+
+      // department bar data
+      const deptMap = {};
+      list.forEach((emp) => {
+        const dept = emp.department || "General";
+        if (!deptMap[dept])
+          deptMap[dept] = {
+            name: dept,
+            budget: 0,
+            spent: 0,
+            count: 0,
+            paidCount: 0,
+          };
+        deptMap[dept].budget += emp.finalPay || 0;
+        deptMap[dept].count += 1;
+        if (emp.paymentStatus === "Paid") {
+          deptMap[dept].spent += emp.finalPay || 0;
+          deptMap[dept].paidCount += 1;
+        }
+      });
+      const deptList = Object.values(deptMap).sort(
+        (a, b) => b.budget - a.budget
+      );
+
+      // totals
+      const totalBasic = sum(list, "basicPay");
+      const totalHra = sum(list, "hra");
+      const totalConveyance = sum(list, "conveyanceAllowance");
+      const totalMedical = sum(list, "medicalAllowance");
+      const totalPerformance = sum(list, "performanceAllowance");
+      const totalSpecial = sum(list, "specialAllowance");
+      const totalAllowances =
+        totalConveyance + totalMedical + totalPerformance + totalSpecial;
+      const totalHolidayAmount = sum(list, "holidayAmount");
+      const totalOT = sum(list, "otAmount");
+      const totalCompOffAmount = sum(list, "compOffAmount");
+
+      return {
+        summary: {
+          totalEmployees: total,
+          processedCount: processedList.length,
+          pendingCount: pendingList.length,
+          totalGrossPayroll,
+          totalNetPay: totalGrossPayroll,
+          totalPaidAmount,
+          totalPendingAmount,
+          totalDeductions: sum(list, "deductions"),
+          totalAssignedSalary: Math.round(sum(list, "salaryPerMonth")),
+          budgetUtilization:
+            totalGrossPayroll > 0
+              ? ((totalPaidAmount / totalGrossPayroll) * 100).toFixed(1)
+              : "0.0",
+        },
+        statusAnalytics,
+        departmentBarData: deptList.slice(0, 6),
+        progressItems: deptList.slice(0, 8).map((d) => ({
+          name: d.name,
+          progress:
+            d.budget > 0
+              ? Math.min(100, Math.round((d.spent / d.budget) * 100))
+              : d.paidCount === d.count && d.count > 0
+              ? 100
+              : 0,
+        })),
+        totals: {
+          totalBasic,
+          totalHra,
+          totalConveyance,
+          totalMedical,
+          totalPerformance,
+          totalSpecial,
+          totalAllowances,
+          totalHolidayAmount,
+          totalOT,
+          totalCompOffDays: sum(list, "compOffDays"),
+          totalCompOffAmount,
+          totalLOP: sum(list, "lopAmount"),
+          totalHalfDayDed: sum(list, "halfDayDeduction"),
+          totalGMC: sum(list, "gmcAmount"),
+          totalProfTax: sum(list, "profTax"),
+          totalOtherDed: sum(list, "otherDeductions"),
+          totalManualDeduction: sum(list, "manualDeduction"),
+          totalPresentDays: sum(list, "presentDays"),
+          totalLeavesDays: list.reduce(
+            (s, e) => s + (e.halfDayWorking || 0) * 0.5,
+            0
+          ),
+          totalWeekoffs: sum(list, "weekOffs"),
+          totalOTHours: sum(list, "totalOtHours"),
+          totalFinalPay: totalGrossPayroll,
+          grandGross:
+            totalBasic +
+            totalHra +
+            totalAllowances +
+            totalHolidayAmount +
+            totalOT +
+            totalCompOffAmount,
+        },
+      };
+    };
+
+    // ✅ All / Active / Inactive — teeno ka pura detail ek saath
+    const activeList = cardRecords.filter((r) => !r.isInactive);
+    const inactiveList = cardRecords.filter((r) => r.isInactive);
+
+    const allStats = buildCardStats(cardRecords);
+    const activeStats = buildCardStats(activeList);
+    const inactiveStats = buildCardStats(inactiveList);
+
+    const modes = {
+      all: {
+        ...allStats,
+        summary: {
+          ...allStats.summary,
+          activeEmployees: activeList.length,
+          inactiveEmployees: inactiveList.length,
+          allEmployees: cardRecords.length,
+        },
+        employees: cardRecords,
+      },
+      active: {
+        ...activeStats,
+        summary: {
+          ...activeStats.summary,
+          activeEmployees: activeList.length,
+          inactiveEmployees: inactiveList.length,
+          allEmployees: cardRecords.length,
+        },
+        employees: activeList,
+      },
+      inactive: {
+        ...inactiveStats,
+        summary: {
+          ...inactiveStats.summary,
+          activeEmployees: activeList.length,
+          inactiveEmployees: inactiveList.length,
+          allEmployees: cardRecords.length,
+        },
+        employees: inactiveList,
+      },
+    };
+
+    const totalMs = Date.now() - t0;
+
+    res.set(
+      "Server-Timing",
+      `db;dur=${dbMs}, compute;dur=${totalMs - dbMs}, total;dur=${totalMs}`
+    );
+
+    res.json({
+      success: true,
+      month,
+      daysInMonth,
+
+      // ✅ Teeno modes — frontend tab switch pe API call nahi karna padega
+      modes,
+
+      // convenience: default mode (all) top-level bhi
+      // taaki purana frontend code (data.statusAnalytics etc.) bhi kaam kare
+      ...allStats,
+
+      meta: {
+        timezone: "IST (forced in code)",
+        todayKey,
+        timingsMs: { db: dbMs, compute: totalMs - dbMs, total: totalMs },
+        otModelLoaded: !!OTClaim,
+        approvedClaimsThisMonth: monthClaims.length,
+        inputsReceived: {
+          manualDeductions: Object.keys(manualDeductionMap).length,
+          otApplied: Object.keys(otAppliedMap).length,
+          statusOverrides: Object.keys(statusMap).length,
+        },
+      },
+    });
+  } catch (error) {
+    console.error("❌ Payroll dashboard stats error:", error);
     res.status(500).json({ success: false, message: error.message });
   }
 };
