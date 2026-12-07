@@ -7,7 +7,8 @@ const {
   updateDoctor,
   deleteDoctor,
   getDoctorStats,
-  doctorLogin
+  doctorLogin,
+  getAllDoctorsForOp
 } = require('../controller/doctorController');
 
 // =============================================
@@ -16,6 +17,8 @@ const {
 
 // GET /api/doctors - Get all doctors (with filters, search, pagination)
 router.get('/getalldoctors', getAllDoctors);
+router.get('/getalldoctorsforop', getAllDoctorsForOp);
+
 
 // GET /api/doctors/stats - Get doctor statistics
 router.get('/stats', getDoctorStats);

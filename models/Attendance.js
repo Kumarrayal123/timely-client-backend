@@ -276,6 +276,12 @@ attendanceSchema.index({ status: 1, checkInTime: -1 });
 // Onsite count
 attendanceSchema.index({ onsite: 1, checkInTime: -1 });
 
+// ✅ PERFORMANCE INDEXES
+attendanceSchema.index({ employeeId: 1, checkInTime: -1 });        // main list query
+attendanceSchema.index({ checkInTime: -1 });                       // date filter + sort
+attendanceSchema.index({ employeeId: 1, checkInTime: -1, onsite: 1 });
+attendanceSchema.index({ employeeId: 1, checkInTime: -1, status: 1 });
+
 // ✅ NEW: compound index for common filter combo (status + onsite + date)
 // Agar dashboard me "checked-in + onsite + aaj" wali query chalti hai
 attendanceSchema.index({ status: 1, onsite: 1, checkInTime: -1 });

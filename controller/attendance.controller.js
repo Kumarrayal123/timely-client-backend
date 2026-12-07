@@ -4717,16 +4717,33 @@ exports.getMyAttendanceForApp = async (req, res) => {
     });
   }
 };
+const attendanceListCache = new Map();
+const ATT_LIST_CACHE_TTL = 30 * 1000; // 30 seconds
 
+function getAttListCached(key) {
+  const item = attendanceListCache.get(key);
+  if (!item) return null;
+  if (Date.now() - item.ts > ATT_LIST_CACHE_TTL) {
+    attendanceListCache.delete(key);
+    return null;
+  }
+  return item.data;
+}
 
+function setAttListCached(key, data) {
+  // simple size cap — 200 entries max
+  if (attendanceListCache.size > 200) {
+    const firstKey = attendanceListCache.keys().next().value;
+    attendanceListCache.delete(firstKey);
+  }
+  attendanceListCache.set(key, { ts: Date.now(), data });
+}
 
-
-// ============================================================================
-// 🚀 Attendance List Page — SERVER-SIDE PAGINATION (10 records per page)
-// GET /api/attendance/page-data?month=&fromDate=&toDate=&page=1&limit=10
-//     &search=&department=&designation=
-// ============================================================================
+// ═══════════════════════════════════════════════════════════════
+//  Controller
+// ═══════════════════════════════════════════════════════════════
 exports.getAttendanceListPageData = async (req, res) => {
+  const reqStart = process.hrtime.bigint();
   try {
     const {
       month,
@@ -4743,32 +4760,53 @@ exports.getAttendanceListPageData = async (req, res) => {
     const limitNum = Math.min(100, Math.max(1, parseInt(limit) || 10));
     const skip = (pageNum - 1) * limitNum;
 
-    // ── 1. Fetch employees (needed for emp map + dropdown lists) ──
-    const employees = await Employee.find({}).lean();
+    // ── CACHE CHECK ──
+    const cacheKey = `attList:${month || ''}:${fromDate || ''}:${toDate || ''}:${pageNum}:${limitNum}:${search || ''}:${department || ''}:${designation || ''}`;
+    const cached = getAttListCached(cacheKey);
+    if (cached) {
+      const elapsed = Number(process.hrtime.bigint() - reqStart) / 1e6;
+      res.set('X-Cache', 'HIT');
+      res.set('X-Response-Time', `${elapsed.toFixed(2)}ms`);
+      return res.json(cached);
+    }
 
+    // ── 1. Employees — sirf zaroori fields, inactive DB par hi filter ──
     const INACTIVE_IDS = ['EMP002', 'EMP003', 'EMP004', 'EMP008', 'EMP010', 'EMP018', 'EMP019'];
-    const activeEmployees = employees.filter((emp) => {
-      if (emp.status === 'inactive') return false;
-      if (emp.status === 'active') return true;
-      return !INACTIVE_IDS.includes(emp.employeeId);
-    });
 
-    const empMap = {};
-    activeEmployees.forEach((emp) => {
+    const employees = await Employee.find({
+      status: { $ne: 'inactive' },
+      employeeId: { $nin: INACTIVE_IDS },
+    })
+      .select('employeeId name department departmentName designation role profilePicture status')
+      .lean();
+
+    // ── 2. empMap + dropdown sets — ek hi loop ──
+    const empMap = Object.create(null);
+    const depts = new Set();
+    const designationsSet = new Set();
+
+    for (let i = 0; i < employees.length; i++) {
+      const emp = employees[i];
+      const dept = emp.department || emp.departmentName || 'N/A';
+      const desig = emp.designation || emp.role || 'N/A';
+
       empMap[emp.employeeId] = {
         employeeId: emp.employeeId,
         name: emp.name || 'Unknown',
-        department: emp.department || emp.departmentName || 'N/A',
-        designation: emp.designation || emp.role || 'N/A',
+        department: dept,
+        designation: desig,
         profilePicture: emp.profilePicture || null,
+        status: emp.status,
       };
-    });
 
-    // ── 2. Build MongoDB filter (server-side) ──
-    // Start with all active employees
+      if (emp.department) depts.add(emp.department);
+      if (desig !== 'N/A') designationsSet.add(desig);
+    }
+
+    const activeEmployees = employees;
     let allowedIds = activeEmployees.map((e) => e.employeeId);
 
-    // Search filter (name or employeeId) — apply on employee list first
+    // ── 3. Filters — in-memory (empMap already hai, fast) ──
     if (search && search.trim()) {
       const term = search.trim().toLowerCase();
       allowedIds = allowedIds.filter((id) => {
@@ -4780,14 +4818,12 @@ exports.getAttendanceListPageData = async (req, res) => {
       });
     }
 
-    // Department filter
     if (department) {
       allowedIds = allowedIds.filter(
         (id) => (empMap[id]?.department || '') === department
       );
     }
 
-    // Designation filter
     if (designation) {
       allowedIds = allowedIds.filter(
         (id) => (empMap[id]?.designation || '') === designation
@@ -4796,7 +4832,7 @@ exports.getAttendanceListPageData = async (req, res) => {
 
     const filter = { employeeId: { $in: allowedIds } };
 
-    // Date filter
+    // ── 4. Date filter ──
     if (fromDate && toDate) {
       const from = new Date(fromDate); from.setHours(0, 0, 0, 0);
       const to = new Date(toDate); to.setHours(23, 59, 59, 999);
@@ -4813,34 +4849,59 @@ exports.getAttendanceListPageData = async (req, res) => {
       };
     }
 
-    // ── 3. Count total + fetch ONLY 1 page (parallel) ──
-    const [totalRecords, pageRecords, onsiteCount, activeCount] = await Promise.all([
-      Attendance.countDocuments(filter),
-      Attendance.find(filter)
-        .sort({ checkInTime: -1 })
-        .skip(skip)
-        .limit(limitNum)
-        .lean(),
-      Attendance.countDocuments({ ...filter, onsite: true }),
-      Attendance.countDocuments({ ...filter, status: 'checked-in' }),
+    // ── 5. ✅ Ek hi aggregation: page records + 3 counts (facet) ──
+    const [agg] = await Attendance.aggregate([
+      { $match: filter },
+      {
+        $facet: {
+          pageRecords: [
+            { $sort: { checkInTime: -1 } },
+            { $skip: skip },
+            { $limit: limitNum },
+          ],
+          totals: [
+            {
+              $group: {
+                _id: null,
+                totalRecords: { $sum: 1 },
+                onsiteEntries: { $sum: { $cond: ['$onsite', 1, 0] } },
+                activeCheckedIn: {
+                  $sum: { $cond: [{ $eq: ['$status', 'checked-in'] }, 1, 0] },
+                },
+              },
+            },
+          ],
+        },
+      },
     ]);
 
-    // ── 4. Enrich ONLY the current page's records ──
-    const enrichedRecords = pageRecords.map((rec) => {
+    const pageRecords = agg?.pageRecords || [];
+    const totals = agg?.totals?.[0] || {
+      totalRecords: 0,
+      onsiteEntries: 0,
+      activeCheckedIn: 0,
+    };
+    const { totalRecords, onsiteEntries, activeCheckedIn } = totals;
+
+    // ── 6. Enrich ONLY current page ──
+    const enrichedRecords = new Array(pageRecords.length);
+    for (let i = 0; i < pageRecords.length; i++) {
+      const rec = pageRecords[i];
       const emp = empMap[rec.employeeId] || {
         name: 'Unknown',
         department: 'N/A',
         designation: 'N/A',
         profilePicture: null,
       };
+
       let totalBreakMinutes = rec.totalBreakMinutes || 0;
       if (!totalBreakMinutes && Array.isArray(rec.breaks)) {
-        totalBreakMinutes = rec.breaks.reduce(
-          (sum, b) => sum + (b.breakMinutes || 0),
-          0
-        );
+        for (let j = 0; j < rec.breaks.length; j++) {
+          totalBreakMinutes += rec.breaks[j].breakMinutes || 0;
+        }
       }
-      return {
+
+      enrichedRecords[i] = {
         ...rec,
         employeeName: emp.name,
         employeeDepartment: emp.department,
@@ -4848,19 +4909,10 @@ exports.getAttendanceListPageData = async (req, res) => {
         employeeProfilePicture: emp.profilePicture,
         totalBreakMinutes,
       };
-    });
+    }
 
-    // ── 5. Unique dropdown lists ──
-    const depts = new Set();
-    const designationsSet = new Set();
-    activeEmployees.forEach((e) => {
-      if (e.department) depts.add(e.department);
-      const d = e.designation || e.role;
-      if (d) designationsSet.add(d);
-    });
-
-    // ── 6. Response ──
-    res.json({
+    // ── 7. Response build ──
+    const response = {
       success: true,
       meta: {
         totalRecords,
@@ -4873,8 +4925,8 @@ exports.getAttendanceListPageData = async (req, res) => {
       },
       stats: {
         totalRecords,
-        onsiteEntries: onsiteCount,
-        activeCheckedIn: activeCount,
+        onsiteEntries,
+        activeCheckedIn,
       },
       employees: activeEmployees.map((emp) => ({
         employeeId: emp.employeeId,
@@ -4885,7 +4937,15 @@ exports.getAttendanceListPageData = async (req, res) => {
         status: emp.status,
       })),
       records: enrichedRecords,
-    });
+    };
+
+    // ── 8. Cache set + headers ──
+    setAttListCached(cacheKey, response);
+
+    const elapsed = Number(process.hrtime.bigint() - reqStart) / 1e6;
+    res.set('X-Cache', 'MISS');
+    res.set('X-Response-Time', `${elapsed.toFixed(2)}ms`);
+    res.json(response);
   } catch (error) {
     console.error('❌ getAttendanceListPageData error:', error);
     res.status(500).json({ success: false, message: error.message });

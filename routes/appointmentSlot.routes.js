@@ -6623,15 +6623,85 @@ router.put("/updatelabtotal/:id", async (req, res) => {
 //   }
 // });
 
+// ═══════════════════════════════════════════════════════════
+// ✅ DOCTOR CONSULTATION VALIDITY (revisit free within validity)
+// ═══════════════════════════════════════════════════════════
+const parseValidityDays = (v) => {
+  const str = String(v || "").trim().toLowerCase();
+  if (!str) return 0;
+  const m = str.match(/(\d+(?:\.\d+)?)\s*(day|days|d|week|weeks|w|month|months|m)?/);
+  if (!m) return 0;
+  const n = Number(m[1]) || 0;
+  const unit = m[2] || "day";
+  if (unit.startsWith("w")) return Math.round(n * 7);
+  if (unit.startsWith("m")) return Math.round(n * 30);
+  return Math.round(n);
+};
+const isConsultSvc = (s) => /doctor\s*consultation/i.test(String(s?.name || ""));
+const svcNetOf = (s) => {
+  const p = Number(s?.price) || 0;
+  const d = Number(s?.discount) || 0;
+  const disc = s?.discountType === "%" ? (p * d) / 100 : d;
+  return Math.max(0, p - disc);
+};
+const dayNum = (str) => {
+  const m = String(str || "").match(/^(\d{4})-(\d{2})-(\d{2})/);
+  return m ? Math.floor(Date.UTC(+m[1], +m[2] - 1, +m[3]) / 86400000) : NaN;
+};
+const dayStr = (n) => new Date(n * 86400000).toISOString().split("T")[0];
 
+// Patient (phone) ne isi doctor ko pehle PAID consultation di thi aur aaj validity ke andar hai => free
+const checkConsultationValidity = async ({ phone, doctorId, doctorName, date, validity }) => {
+  const none = { free: false };
+  const ph = String(phone || "").trim();
+  const target = dayNum(date);
+  if (!ph || (!doctorId && !doctorName) || Number.isNaN(target)) return none;
 
+  const docOr = [];
+  if (doctorId) docOr.push({ "slotDetails.doctorId": String(doctorId) });
+  if (doctorName) docOr.push({ "slotDetails.doctorName": String(doctorName) });
 
-// ============================================================
-// POST /appointment-slots/book — Book Appointment (NO VALIDATION)
-// Trusts frontend financials + Force-overrides after save
-// ✅ OFFER APPLIED SUPPORT
-// ✅ "Pending" replaced with "Due" everywhere
-// ============================================================
+  const prev = await Appointment.find({
+    patientPhone: ph,
+    $or: docOr,
+    status: { $nin: ["cancelled", "Cancelled"] },
+    appointmentDate: { $lte: String(date) },
+  })
+    .select("appointmentDate services validity createdAt")
+    .sort({ appointmentDate: -1, createdAt: -1 })
+    .lean();
+
+  for (const p of prev) {
+    const paidConsult = (p.services || []).some((s) => isConsultSvc(s) && svcNetOf(s) > 0);
+    if (!paidConsult) continue; // free revisit validity ko aage extend nahi karta
+    const days = parseValidityDays(p.validity) || parseValidityDays(validity);
+    const start = dayNum(p.appointmentDate);
+    if (!days || Number.isNaN(start)) return none;
+    const diff = target - start;
+    if (diff >= 0 && diff <= days) {
+      return { free: true, paidOn: p.appointmentDate, validUntil: dayStr(start + days), validityDays: days };
+    }
+    return none; // sabse latest paid consultation hi count hota hai
+  }
+  return none;
+};
+
+// ✅ UI ke liye: validity check (frontend fee 0 dikhane ke liye)
+router.get("/consultation-validity", async (req, res) => {
+  try {
+    const { phone, doctorId, doctorName, date, validity } = req.query;
+    const result = await checkConsultationValidity({
+      phone, doctorId, doctorName,
+      date: date || new Date().toISOString().split("T")[0],
+      validity,
+    });
+    return res.status(200).json({ success: true, ...result });
+  } catch (error) {
+    console.error("❌ consultation-validity error:", error);
+    return res.status(500).json({ success: false, free: false, message: error.message });
+  }
+});
+
 router.post("/book", async (req, res) => {
   try {
     const {
@@ -6713,6 +6783,7 @@ router.post("/book", async (req, res) => {
 
       // ===== ✅ OFFER APPLIED =====
       offerApplied,
+      validity, // ✅ NEW: doctor ki validity (e.g. "3 days")
       addedBy // ✅ NEW FIELD ADD KIYA
     } = req.body;
 
@@ -6844,7 +6915,37 @@ router.post("/book", async (req, res) => {
     console.log("🆔 Generated Custom PID:", customPID, "| bookingType:", bookingType || "(online)");
 
     // ===== ✅ COMPUTE FINANCIALS — TRUST FRONTEND FIRST =====
-    const finalServices = serviceItems || services || [];
+    let finalServices = serviceItems || services || [];
+
+    // ===== ✅ VALIDITY: R-Walkin + same doctor + validity ke andar => Doctor Consultation fee 0 =====
+    let consultFreedAmt = 0;
+    try {
+      if (isOP === true && patientPhone && (doctorId || doctorName) && finalServices.some((s) => isConsultSvc(s) && svcNetOf(s) > 0)) {
+        const vc = await checkConsultationValidity({
+          phone: patientPhone,
+          doctorId: (slot && slot.doctorId) || doctorId,
+          doctorName: (slot && slot.doctorName) || doctorName,
+          date: finalDate,
+          validity,
+        });
+        if (vc.free) {
+          finalServices = finalServices.map((s) => {
+            if (isConsultSvc(s) && svcNetOf(s) > 0) {
+              consultFreedAmt += svcNetOf(s);
+              return {
+                ...s, price: 0, discount: 0, paidAmount: 0, paymentStatus: "Due", paymentMode: "",
+                description: `Free revisit (valid till ${vc.validUntil})`,
+              };
+            }
+            return s;
+          });
+          console.log("🆓 Consultation fee waived (validity):", vc);
+        }
+      }
+    } catch (e) {
+      console.error("⚠️ Validity check failed (ignored):", e.message);
+    }
+    const useClientFin = consultFreedAmt <= 0; // fee badli to frontend ke totals stale hain => server calc
     // ✅ per-service discount (₹ ya %) minus karke net total
     const servicesTotal = finalServices.reduce((sum, s) => {
       const p = Number(s.price) || 0;
@@ -6932,24 +7033,24 @@ router.post("/book", async (req, res) => {
       serverSubtotal - serverCommissionAmount - serverDiscountAmount - offerAmount;
 
     const subtotal =
-      Number.isFinite(Number(clientSubtotal)) && Number(clientSubtotal) > 0
+      useClientFin && Number.isFinite(Number(clientSubtotal)) && Number(clientSubtotal) > 0
         ? Number(clientSubtotal)
         : serverSubtotal;
 
     const commissionAmount =
-      Number.isFinite(Number(clientCommissionAmount))
+      useClientFin && Number.isFinite(Number(clientCommissionAmount))
         ? Number(clientCommissionAmount)
         : serverCommissionAmount;
 
     const discountAmount = Number(discount) || 0;
     const offerDeduction = offerAmount;
 
-    const finalPayableFromClient =
+    const finalPayableFromClient = !useClientFin ? 0 : (
       Number(clientFinalPayable) ||
       Number(clientFinalPayableAmount) ||
       Number(clientGrandTotal) ||
       Number(clientTotalAmount) ||
-      0;
+      0);
 
     const finalPayable =
       finalPayableFromClient > 0 ? finalPayableFromClient : Math.max(0, serverFinalPayable);
@@ -6958,6 +7059,7 @@ router.post("/book", async (req, res) => {
     const clientSentAmountPaid = Number(clientAmountPaid);
     const clientSentBalance = Number(clientBalanceAmount);
     const frontendTrusted =
+      useClientFin &&
       Number.isFinite(clientSentAmountPaid) &&
       Number.isFinite(clientSentBalance) &&
       (clientSentAmountPaid > 0 || clientSentBalance > 0);
@@ -7072,6 +7174,7 @@ router.post("/book", async (req, res) => {
       patientMedicalHistory: patientMedicalHistory || "",
       patientAllergies: patientAllergies || "",
       patientMedications: patientMedications || "",
+      validity: validity ? String(validity) : "", // ✅ NEW
       purpose: purpose || "",
       symptoms: symptoms || "",
 
@@ -7398,7 +7501,6 @@ router.post("/book", async (req, res) => {
     });
   }
 });
-
 
 router.delete("/delete-booking/:id", async (req, res) => {
   try {
@@ -8181,6 +8283,347 @@ const itemNetAmount = (price, discount, discountType) => {
 };
 
 
+// router.put("/updateop/:bookingId", async (req, res) => {
+//   try {
+//     const { bookingId } = req.params;
+
+//     if (!mongoose.Types.ObjectId.isValid(bookingId)) {
+//       return res.status(400).json({ success: false, message: "Invalid booking ID" });
+//     }
+
+//     const existing = await Appointment.findById(bookingId);
+//     if (!existing) {
+//       return res.status(404).json({ success: false, message: "Booking not found" });
+//     }
+
+//     const {
+//       slotId, appointmentDate, doctorId,
+//       patientTitle, patientName, patientAge, patientDob, patientGender, patientPhone, patientEmail,
+//       patientAddress, patientLandmark, patientCity, patientPincode, purpose, symptoms, paymentType, paymentStatus, partialAmount,
+//       referredByCustomer, referredByDoctor, referralCustomerId, referralDoctorId, referralContactId, referredBy,
+//       referralCommission, referralCommissionType, discount, discountType,
+//       removeReferral, replaceReferral,
+//       subtotal: clientSubtotal, commissionAmount: clientCommissionAmount, finalPayable: clientFinalPayable,
+//       finalPayableAmount: clientFinalPayableAmount, grandTotal: clientGrandTotal, totalAmount: clientTotalAmount,
+//       amountPaid: clientAmountPaid, balanceAmount: clientBalanceAmount,
+//       serviceItems, services, status,
+//       medicineTotal: reqMedicineTotal, labTotal: reqLabTotal,
+//       labItems: reqLabItems, medicineItems: reqMedicineItems,
+//     } = req.body;
+
+//     // ===== NORMALIZE REFERRALS =====
+//     // removeReferral=true  -> referral ke saare details DB se clean
+//     // replaceReferral=true -> body ke referral fields hi final (purane ids/naam overwrite)
+//     // dono nahi (payment-update jaise flows) -> existing referral untouched
+//     const toObjId = (v) => {
+//       const raw = v && typeof v === "object" && v._id ? v._id : v;
+//       return raw && mongoose.Types.ObjectId.isValid(String(raw)) ? String(raw) : null;
+//     };
+//     const isRemove = removeReferral === true || removeReferral === "true";
+//     const isReplace = isRemove || replaceReferral === true || replaceReferral === "true";
+
+//     let finalReferralContactId = existing.referralContactId || null;
+//     let finalReferralCustomerId = existing.referralCustomerId || null;
+//     let finalReferralDoctorId = existing.referralDoctorId || null;
+//     let finalReferredByCustomer = existing.referredByCustomer || "";
+//     let finalReferredByDoctor = existing.referredByDoctor || "";
+//     let finalReferredBy = existing.referredBy || "";
+//     let finalReferralCommission = existing.referralCommission || "";
+//     let finalReferralCommissionType = existing.referralCommissionType || "";
+
+//     if (isRemove) {
+//       finalReferralContactId = null; finalReferralCustomerId = null; finalReferralDoctorId = null;
+//       finalReferredByCustomer = ""; finalReferredByDoctor = ""; finalReferredBy = "";
+//       finalReferralCommission = ""; finalReferralCommissionType = "";
+//     } else if (isReplace) {
+//       finalReferralDoctorId = toObjId(referralDoctorId);
+//       finalReferralCustomerId = toObjId(referralCustomerId);
+//       finalReferralContactId = finalReferralDoctorId || finalReferralCustomerId || null;
+//       finalReferredByCustomer = referredByCustomer || "";
+//       finalReferredByDoctor = referredByDoctor || "";
+//       finalReferredBy = finalReferredByDoctor || finalReferredByCustomer || "";
+//       const hasAnyReferral = !!(finalReferralContactId || finalReferredByCustomer || finalReferredByDoctor);
+//       finalReferralCommission = hasAnyReferral ? (referralCommission ?? "") : "";
+//       finalReferralCommissionType = hasAnyReferral ? (referralCommissionType || "") : "";
+//     } else {
+//       const d = toObjId(referralDoctorId), cu = toObjId(referralCustomerId), ct = toObjId(referralContactId);
+//       if (d) { finalReferralDoctorId = d; finalReferralContactId = d; }
+//       if (cu) { finalReferralCustomerId = cu; if (!finalReferralContactId) finalReferralContactId = cu; }
+//       if (!finalReferralContactId && ct) finalReferralContactId = ct;
+//       if (referredByCustomer) finalReferredByCustomer = referredByCustomer;
+//       if (referredByDoctor) finalReferredByDoctor = referredByDoctor;
+//       finalReferredBy = referredByDoctor || referredByCustomer || referredBy || existing.referredBy || "";
+//       if (referralCommission !== undefined) finalReferralCommission = referralCommission || "";
+//       if (referralCommissionType !== undefined) finalReferralCommissionType = referralCommissionType || "";
+//     }
+
+//     // ===== NORMALIZE SERVICES =====
+//     const finalServices = (Array.isArray(serviceItems) && serviceItems.length > 0 && serviceItems) || (Array.isArray(services) && services.length > 0 && services) || [];
+//     // ✅ per-service net amount (discount: ₹ ya %) — Lab items jaisa hi
+//     const svcNet = (s) => {
+//       const price = Number(s.price) || 0;
+//       const d = Number(s.discount) || 0;
+//       const disc = s.discountType === "%" ? (price * d) / 100 : d;
+//       return Math.max(0, price - disc);
+//     };
+//     const normalizedServices = finalServices.map((s) => ({
+//       serviceId: s.serviceId || s._id || "",
+//       name: s.name || "Service",
+//       price: Number(s.price) || 0,
+//       paidAmount: Number(s.paidAmount) || (s.paymentStatus === "Paid" ? svcNet(s) : 0),
+//       discount: Number(s.discount) || 0,
+//       discountType: s.discountType === "%" ? "%" : "₹",
+//       transactionId: s.transactionId || "",
+//       description: s.description || "",
+//       category: s.category || s.serviceCategory || s.type || "",
+//       paymentMode: s.paymentMode || "",
+//       paymentStatus: s.paymentStatus && s.paymentStatus !== "Pending" ? s.paymentStatus : "Due",
+//       addedAt: s.addedAt || new Date(),
+//     }));
+
+//     // ===== NORMALIZE LAB ITEMS =====
+//     const normalizedLabItems = Array.isArray(reqLabItems)
+//       ? reqLabItems.map((item) => {
+//         const price = Number(item.price) || 0;
+//         const discount = Number(item.discount) || 0;
+//         const discountType = item.discountType === "%" ? "%" : "₹"; // 👈 NAYA
+//         const paidAmount = Number(item.paidAmount) || 0;
+
+//         // 👈 NAYA: % discount ko amount me convert karo
+//         const discountAmt = discountType === "%" ? (price * discount) / 100 : discount;
+//         const netAmount = Math.max(0, price - discountAmt);
+//         const dueAmount = Math.max(0, netAmount - paidAmount);
+
+//         return {
+//           serviceId: item.serviceId || item._id || "",
+//           name: item.name || "Lab Test",
+//           price: price,
+//           discount: discount,
+//           discountType: discountType, // 👈 NAYA FIELD
+//           paidAmount: paidAmount,
+//           dueAmount: dueAmount,
+//           transactionId: item.transactionId || "",
+//           description: item.description || "",
+//           category: "lab",
+//           paymentMode: item.paymentMode || "",
+//           paymentStatus: item.paymentStatus || "Due",
+//         };
+//       })
+//       : [];
+//     // ===== NORMALIZE MEDICINE ITEMS =====
+//     const normalizedMedicineItems = Array.isArray(reqMedicineItems)
+//       ? reqMedicineItems.map((item) => {
+//         const price = Number(item.price) || 0;
+//         const discount = Number(item.discount) || 0;
+//         const discountType = item.discountType === "%" ? "%" : "₹";
+//         const paidAmount = Number(item.paidAmount) || 0;
+//         const netAmount = itemNetAmount(price, discount, discountType);
+//         const dueAmount = Math.max(0, netAmount - paidAmount); // ✅ Calculate Due
+
+//         return {
+//           serviceId: item.serviceId || item._id || "",
+//           name: item.name || "Medicine",
+//           price: price,
+//           discount: discount,
+//           discountType: discountType,
+//           paidAmount: paidAmount,
+//           dueAmount: dueAmount, // ✅ Save Due
+//           transactionId: item.transactionId || "",
+//           description: item.description || "",
+//           category: "pharmacy",
+//           paymentMode: item.paymentMode || "",
+//           paymentStatus: item.paymentStatus || "Due",
+//         };
+//       })
+//       : [];
+//     // ===== COMPUTE FINANCIALS =====
+//     // Note: Total = Price - Discount
+//     const servicesTotal = normalizedServices.reduce((sum, s) => sum + svcNet(s), 0);
+//     // 👈 NAYA: discountType ke hisaab se total calculate karo
+//     const computedLabFromItems = normalizedLabItems.reduce((sum, x) => {
+//       const price = Number(x.price) || 0;
+//       const discountVal = Number(x.discount) || 0;
+//       const dType = x.discountType || "₹";
+//       const discountAmt = dType === "%" ? (price * discountVal) / 100 : discountVal;
+//       return sum + Math.max(0, price - discountAmt);
+//     }, 0);
+//     const computedMedFromItems = normalizedMedicineItems.reduce((sum, x) => sum + itemNetAmount(x.price, x.discount, x.discountType), 0);
+
+//     const medicineTotal = normalizedMedicineItems.length > 0
+//       ? computedMedFromItems
+//       : (reqMedicineTotal !== undefined && reqMedicineTotal !== null ? Number(reqMedicineTotal) : Number(existing.medicineTotal) || 0);
+
+//     const labTotal = normalizedLabItems.length > 0
+//       ? computedLabFromItems
+//       : (reqLabTotal !== undefined && reqLabTotal !== null ? Number(reqLabTotal) : Number(existing.labTotal) || 0);
+
+//     // ===== ✅ LAB PEHLI BAAR ADD + REFERRAL KHALI => CONSULT DOCTOR AUTO "REFERRED BY" =====
+//     // (edit form se explicit referral replace/remove ho to touch nahi karte)
+//     if (
+//       !isReplace &&
+//       normalizedLabItems.length > 0 &&
+//       !(Array.isArray(existing.labItems) && existing.labItems.length > 0) &&
+//       isNoReferral({ contactId: finalReferralContactId, customer: finalReferredByCustomer || finalReferralCustomerId, doctor: finalReferredByDoctor || finalReferredBy })
+//     ) {
+//       try {
+//         const auto = await resolveConsultDoctor({
+//           phone: existing.patientPhone,
+//           selfId: existing._id,
+//           ownDoctorName: existing.slotDetails?.doctorName,
+//           ownServices: normalizedServices,
+//         });
+//         if (auto) {
+//           finalReferredByDoctor = auto.doctorName;
+//           finalReferredBy = auto.doctorName;
+//           finalReferralDoctorId = auto.contactId;
+//           finalReferralContactId = auto.contactId;
+//         }
+//       } catch (e) {
+//         console.error("⚠️ Consult doctor auto-referral failed (ignored):", e.message);
+//       }
+//     }
+
+//     const commissionPercent = parseFloat(finalReferralCommission) || 0;
+//     const serverSubtotal = servicesTotal + medicineTotal + labTotal;
+//     const serverCommissionAmount = (serverSubtotal * commissionPercent) / 100;
+//     const serverDiscountAmount = Number(discount) || 0;
+//     const serverFinalPayable = Math.max(0, serverSubtotal - serverCommissionAmount - serverDiscountAmount);
+
+//     const subtotal = Number.isFinite(Number(clientSubtotal)) && Number(clientSubtotal) > 0 ? Number(clientSubtotal) : serverSubtotal;
+//     const commissionAmount = isRemove ? 0
+//       : (isReplace && !(finalReferralContactId || finalReferredByCustomer || finalReferredByDoctor)) ? 0
+//         : (Number.isFinite(Number(clientCommissionAmount)) ? Number(clientCommissionAmount) : serverCommissionAmount);
+//     const discountAmount = Number(discount) || 0;
+
+//     const finalPayableFromClient = Number(clientFinalPayable) || Number(clientFinalPayableAmount) || Number(clientGrandTotal) || Number(clientTotalAmount) || 0;
+//     const finalPayable = finalPayableFromClient > 0 ? finalPayableFromClient : serverFinalPayable;
+
+//     // ===== COMPUTE PAID AMOUNTS =====
+//     const clinicPaidSum = normalizedServices.reduce((sum, s) => sum + (Number(s.paidAmount) || 0), 0);
+//     const labPaidSum = normalizedLabItems.reduce((sum, s) => sum + (Number(s.paidAmount) || 0), 0);
+//     const pharmacyPaidSum = normalizedMedicineItems.reduce((sum, s) => sum + (Number(s.paidAmount) || 0), 0);
+
+//     const computedCategoryPayment = {
+//       clinic: { paidAmount: clinicPaidSum },
+//       lab: { paidAmount: labPaidSum },
+//       pharmacy: { paidAmount: pharmacyPaidSum },
+//     };
+
+//     const totalPaidAll = clinicPaidSum + labPaidSum + pharmacyPaidSum;
+//     let finalAmountPaid = Math.min(totalPaidAll, finalPayable);
+//     let finalBalanceAmount = Math.max(0, finalPayable - finalAmountPaid);
+//     let finalPaymentStatus = "Due";
+
+//     if (finalAmountPaid > 0 && finalBalanceAmount <= 0.5) {
+//       finalPaymentStatus = "Paid";
+//       finalAmountPaid = finalPayable;
+//       finalBalanceAmount = 0;
+//     } else if (finalAmountPaid > 0) {
+//       finalPaymentStatus = "Partial";
+//     }
+
+//     // ===== UPDATE DATA =====
+//     const updateData = {
+//       patientTitle: patientTitle || "Mr.", patientName: patientName || existing.patientName,
+//       patientAge: patientAge ?? existing.patientAge, patientDob: patientDob || "",
+//       patientGender: patientGender || existing.patientGender, patientPhone: patientPhone || existing.patientPhone,
+//       patientEmail: patientEmail || "", patientAddress: patientAddress || "",
+//       patientLandmark: patientLandmark ?? existing.patientLandmark ?? "",
+//       patientCity: patientCity || existing.patientCity || "", patientPincode: patientPincode || existing.patientPincode || "",
+//       purpose: purpose || "", symptoms: symptoms || "",
+//       paymentType: paymentType || "cash", paymentStatus: finalPaymentStatus,
+//       partialAmount: finalAmountPaid, amountPaid: finalAmountPaid, balanceAmount: finalBalanceAmount,
+//       referredBy: finalReferredBy, referralContactId: finalReferralContactId,
+//       referralCustomerId: finalReferralCustomerId, referralDoctorId: finalReferralDoctorId,
+//       referredByCustomer: finalReferredByCustomer, referredByDoctor: finalReferredByDoctor,
+//       referralCommission: finalReferralCommission, referralCommissionType: finalReferralCommissionType,
+//       services: normalizedServices, serviceItems: normalizedServices,
+//       labItems: normalizedLabItems, medicineItems: normalizedMedicineItems,
+//       servicesTotal, medicineTotal, labTotal, subtotal, commissionAmount,
+//       discount: discountAmount, discountType: discountType || "₹",
+//       finalPayable, finalPayableAmount: finalPayable, grandTotal: finalPayable,
+//       totalAmount: finalPayable, totalFee: finalPayable,
+//       status: status || existing.status,
+//       categoryPayment: computedCategoryPayment,
+//     };
+
+//     if (doctorId && mongoose.Types.ObjectId.isValid(doctorId)) updateData.doctorId = doctorId;
+//     if (slotId && mongoose.Types.ObjectId.isValid(slotId)) updateData.slotId = slotId;
+//     if (appointmentDate) updateData.appointmentDate = appointmentDate;
+
+//     // ===== ✅ DOCTOR / SLOT CHANGE: slotDetails (doctorId, doctorName, time, date) bhi update karo =====
+//     // Pehle sirf slotId badalta tha, slotDetails purana hi rehta tha => UI me doctor change nahi dikhta tha
+//     let oldSlotToFree = null;
+//     let newSlotDoc = null;
+//     if (slotId && mongoose.Types.ObjectId.isValid(slotId)) {
+//       try {
+//         newSlotDoc = await AppointmentSlot.findById(slotId);
+//       } catch (e) {
+//         console.error("⚠️ Slot lookup failed (ignored):", e.message);
+//       }
+//       if (newSlotDoc) {
+//         updateData["slotDetails.dayOfWeek"] = newSlotDoc.dayOfWeek || existing.slotDetails?.dayOfWeek || "";
+//         updateData["slotDetails.date"] = newSlotDoc.date || appointmentDate || existing.slotDetails?.date || "";
+//         updateData["slotDetails.startTime"] = newSlotDoc.startTime || "";
+//         updateData["slotDetails.endTime"] = newSlotDoc.endTime || "";
+//         updateData["slotDetails.startTime24"] = newSlotDoc.startTime24 || "";
+//         updateData["slotDetails.endTime24"] = newSlotDoc.endTime24 || "";
+//         updateData["slotDetails.doctorId"] = String(newSlotDoc.doctorId || doctorId || "");
+//         updateData["slotDetails.doctorName"] = newSlotDoc.doctorName || "";
+//         updateData["slotDetails.doctorSpecialization"] = newSlotDoc.doctorSpecialization || "";
+//         if (!appointmentDate && newSlotDoc.date) updateData.appointmentDate = newSlotDoc.date;
+//         if (existing.slotId && String(existing.slotId) !== String(newSlotDoc._id)) oldSlotToFree = existing.slotId;
+//       }
+//     }
+
+//     await Appointment.findByIdAndUpdate(bookingId, updateData, { new: true, runValidators: false });
+
+//     // ============================================================
+//     // FORCE OVERRIDE (Bypass middleware)
+//     // ============================================================
+//     const forceSet = { ...updateData };
+//     delete forceSet.patientTitle; delete forceSet.patientName; delete forceSet.patientAge;
+//     delete forceSet.patientDob; delete forceSet.patientGender; delete forceSet.patientPhone;
+//     delete forceSet.patientEmail; delete forceSet.patientAddress; delete forceSet.patientLandmark; delete forceSet.patientCity;
+//     delete forceSet.patientPincode; delete forceSet.purpose; delete forceSet.symptoms;
+
+//     await Appointment.updateOne({ _id: bookingId }, { $set: forceSet });
+
+//     // ===== ✅ Slot status sync: naya slot booked, purana slot (agar koi aur booking nahi) available =====
+//     try {
+//       if (newSlotDoc) {
+//         await AppointmentSlot.updateOne({ _id: newSlotDoc._id }, { $set: { status: "booked" } });
+//       }
+//       if (oldSlotToFree) {
+//         const stillUsed = await Appointment.exists({
+//           _id: { $ne: bookingId },
+//           slotId: oldSlotToFree,
+//           status: { $nin: ["cancelled", "Cancelled"] },
+//         });
+//         if (!stillUsed) await AppointmentSlot.updateOne({ _id: oldSlotToFree }, { $set: { status: "available" } });
+//       }
+//     } catch (e) {
+//       console.error("⚠️ Slot status sync failed (ignored):", e.message);
+//     }
+
+//     const populatedAppointment = await Appointment.findById(bookingId)
+//       .populate("referralContactId").populate("referralCustomerId")
+//       .populate("referralDoctorId").populate("slotId")
+//       .setOptions({ strictPopulate: false });
+
+//     return res.status(200).json({
+//       success: true,
+//       message: "✅ Appointment updated successfully!",
+//       appointment: populatedAppointment,
+//     });
+//   } catch (error) {
+//     console.error("❌ Error updating appointment:", error);
+//     return res.status(500).json({ success: false, message: error.message });
+//   }
+// });
+
+
+
 
 router.put("/updateop/:bookingId", async (req, res) => {
   try {
@@ -8450,6 +8893,31 @@ router.put("/updateop/:bookingId", async (req, res) => {
     if (slotId && mongoose.Types.ObjectId.isValid(slotId)) updateData.slotId = slotId;
     if (appointmentDate) updateData.appointmentDate = appointmentDate;
 
+    // ===== ✅ DOCTOR / SLOT CHANGE: slotDetails (doctorId, doctorName, time, date) bhi update karo =====
+    // Pehle sirf slotId badalta tha, slotDetails purana hi rehta tha => UI me doctor change nahi dikhta tha
+    let oldSlotToFree = null;
+    let newSlotDoc = null;
+    if (slotId && mongoose.Types.ObjectId.isValid(slotId)) {
+      try {
+        newSlotDoc = await AppointmentSlot.findById(slotId);
+      } catch (e) {
+        console.error("⚠️ Slot lookup failed (ignored):", e.message);
+      }
+      if (newSlotDoc) {
+        updateData["slotDetails.dayOfWeek"] = newSlotDoc.dayOfWeek || existing.slotDetails?.dayOfWeek || "";
+        updateData["slotDetails.date"] = newSlotDoc.date || appointmentDate || existing.slotDetails?.date || "";
+        updateData["slotDetails.startTime"] = newSlotDoc.startTime || "";
+        updateData["slotDetails.endTime"] = newSlotDoc.endTime || "";
+        updateData["slotDetails.startTime24"] = newSlotDoc.startTime24 || "";
+        updateData["slotDetails.endTime24"] = newSlotDoc.endTime24 || "";
+        updateData["slotDetails.doctorId"] = String(newSlotDoc.doctorId || doctorId || "");
+        updateData["slotDetails.doctorName"] = newSlotDoc.doctorName || "";
+        updateData["slotDetails.doctorSpecialization"] = newSlotDoc.doctorSpecialization || "";
+        if (!appointmentDate && newSlotDoc.date) updateData.appointmentDate = newSlotDoc.date;
+        if (existing.slotId && String(existing.slotId) !== String(newSlotDoc._id)) oldSlotToFree = existing.slotId;
+      }
+    }
+
     await Appointment.findByIdAndUpdate(bookingId, updateData, { new: true, runValidators: false });
 
     // ============================================================
@@ -8462,6 +8930,23 @@ router.put("/updateop/:bookingId", async (req, res) => {
     delete forceSet.patientPincode; delete forceSet.purpose; delete forceSet.symptoms;
 
     await Appointment.updateOne({ _id: bookingId }, { $set: forceSet });
+
+    // ===== ✅ Slot status sync: naya slot booked, purana slot (agar koi aur booking nahi) available =====
+    try {
+      if (newSlotDoc) {
+        await AppointmentSlot.updateOne({ _id: newSlotDoc._id }, { $set: { status: "booked" } });
+      }
+      if (oldSlotToFree) {
+        const stillUsed = await Appointment.exists({
+          _id: { $ne: bookingId },
+          slotId: oldSlotToFree,
+          status: { $nin: ["cancelled", "Cancelled"] },
+        });
+        if (!stillUsed) await AppointmentSlot.updateOne({ _id: oldSlotToFree }, { $set: { status: "available" } });
+      }
+    } catch (e) {
+      console.error("⚠️ Slot status sync failed (ignored):", e.message);
+    }
 
     const populatedAppointment = await Appointment.findById(bookingId)
       .populate("referralContactId").populate("referralCustomerId")
@@ -8478,6 +8963,9 @@ router.put("/updateop/:bookingId", async (req, res) => {
     return res.status(500).json({ success: false, message: error.message });
   }
 });
+
+
+
 
 router.put("/updatecharges/:id", async (req, res) => {
   try {

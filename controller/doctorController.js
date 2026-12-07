@@ -1,4 +1,5 @@
 const Doctor = require('../models/Doctor');
+const Appointment = require("../models/Appointment");
 
 // =============================================
 // Add Doctor
@@ -15,6 +16,7 @@ const addDoctor = async (req, res) => {
       experience,
       address,
       consultationFee,
+      validity,          // ✅ only new field
       availableDays,
       availableTime,
       status
@@ -28,7 +30,6 @@ const addDoctor = async (req, res) => {
       });
     }
 
-    // Check if doctor with same phone already exists
     const existingDoctor = await Doctor.findOne({ phone });
     if (existingDoctor) {
       return res.status(409).json({
@@ -37,7 +38,6 @@ const addDoctor = async (req, res) => {
       });
     }
 
-    // Check if doctor with same email already exists (if email provided)
     if (email) {
       const existingEmail = await Doctor.findOne({ email });
       if (existingEmail) {
@@ -48,17 +48,17 @@ const addDoctor = async (req, res) => {
       }
     }
 
-    // Create new doctor
     const doctor = new Doctor({
       name,
       email,
       phone,
-      password, // Note: In production, you should hash this password
+      password,
       specialization,
       qualification: qualification || '',
       experience: experience || 0,
       address: address || '',
       consultationFee: consultationFee || 0,
+      validity: (validity || '').trim(),     // ✅ saved
       availableDays: availableDays || [],
       availableTime: availableTime || '',
       status: status || 'active',
@@ -67,7 +67,6 @@ const addDoctor = async (req, res) => {
 
     await doctor.save();
 
-    // Remove password from response
     const doctorResponse = doctor.toObject();
     delete doctorResponse.password;
 
@@ -79,15 +78,10 @@ const addDoctor = async (req, res) => {
 
   } catch (error) {
     console.error('Error adding doctor:', error);
-    
-    // Handle mongoose validation errors
+
     if (error.name === 'ValidationError') {
       const errors = Object.values(error.errors).map(err => err.message);
-      return res.status(400).json({
-        success: false,
-        message: 'Validation error',
-        errors
-      });
+      return res.status(400).json({ success: false, message: 'Validation error', errors });
     }
 
     res.status(500).json({
@@ -166,6 +160,118 @@ const getAllDoctors = async (req, res) => {
   }
 };
 
+
+
+const normalizeDoctorNameForCount = (n) =>
+  String(n || "")
+    .toLowerCase()
+    .replace(/\bdr\b\.?/g, " ")
+    .replace(/[^a-z\s]/g, " ")
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((w) => w.replace(/h/g, "").replace(/y/g, "i").replace(/(.)\1+/g, "$1"))
+    .sort()
+    .join(" ");
+
+
+
+const getAllDoctorsForOp = async (req, res) => {
+  try {
+    // ── 1) Build maps: doctorId → count, normalizedName → count ──
+    const countByIdMap = new Map();
+    const countByNameMap = new Map();
+    let aggWarning = null;
+
+    try {
+      const rows = await Appointment.aggregate([
+        { $match: { isActive: { $ne: false } } },
+        {
+          $project: {
+            doctorId: "$slotDetails.doctorId",
+            doctorName: {
+              $ifNull: [
+                "$slotDetails.doctorName",
+                { $ifNull: ["$doctorName", ""] },
+              ],
+            },
+          },
+        },
+        {
+          $group: {
+            _id: { doctorId: "$doctorId", doctorName: "$doctorName" },
+            count: { $sum: 1 },
+          },
+        },
+      ]);
+
+      for (const row of rows) {
+        const { doctorId, doctorName } = row._id || {};
+        const cnt = row.count || 0;
+        const idStr = doctorId ? String(doctorId).trim() : "";
+
+        if (idStr) {
+          // Primary: match by doctorId (JSON.stringify type-safe)
+          countByIdMap.set(idStr, (countByIdMap.get(idStr) || 0) + cnt);
+        } else {
+          // Fallback: old records jinke paas doctorId nahi, sirf naam
+          const norm = normalizeDoctorNameForCount(doctorName);
+          if (norm) {
+            countByNameMap.set(norm, (countByNameMap.get(norm) || 0) + cnt);
+          }
+        }
+      }
+    } catch (aggErr) {
+      aggWarning = aggErr.message;
+      console.error(
+        "[getAllDoctorsForOp] ❌ Appointment aggregation FAILED — check that Appointment model is imported:",
+        aggErr
+      );
+    }
+
+    // ── 2) Fetch ALL doctors ──
+    const allDoctors = await Doctor.find({}).select("-password").lean();
+
+    // ── 3) Attach bookingCount ──
+    const enriched = allDoctors.map((d) => {
+      const idStr = String(d._id);
+      let count = countByIdMap.get(idStr);
+      if (count === undefined) {
+        const norm = normalizeDoctorNameForCount(d.name);
+        count = countByNameMap.get(norm) || 0;
+      }
+      return { ...d, bookingCount: count };
+    });
+
+    // ── 4) Sort: most bookings on top (tie → newer doctor first) ──
+    enriched.sort((a, b) => {
+      if (b.bookingCount !== a.bookingCount) {
+        return b.bookingCount - a.bookingCount;
+      }
+      return new Date(b.createdAt) - new Date(a.createdAt);
+    });
+
+    // ── 5) Response ──
+    return res.status(200).json({
+      success: true,
+      message: "Doctors fetched successfully (sorted by booking count)",
+      data: enriched,
+      total: enriched.length,
+      ...(aggWarning
+        ? { warning: `Appointment aggregation failed: ${aggWarning}` }
+        : {}),
+    });
+  } catch (error) {
+    console.error("Error fetching doctors:", error);
+    res.status(500).json({
+      success: false,
+      message: "Failed to fetch doctors",
+      error: error.message,
+    });
+  }
+};
+
+
+
 // =============================================
 // Get Single Doctor by ID
 // =============================================
@@ -214,7 +320,6 @@ const updateDoctor = async (req, res) => {
     const { id } = req.params;
     const updates = req.body;
 
-    // Check if doctor exists
     const existingDoctor = await Doctor.findById(id);
     if (!existingDoctor) {
       return res.status(404).json({
@@ -223,15 +328,16 @@ const updateDoctor = async (req, res) => {
       });
     }
 
-    // Prevent updating password through this endpoint (use separate endpoint)
+    // Password is never updated here
     delete updates.password;
 
-    // Check if phone is being updated and already exists
+    // ✅ Normalize validity if present
+    if (updates.validity !== undefined) {
+      updates.validity = String(updates.validity || '').trim();
+    }
+
     if (updates.phone && updates.phone !== existingDoctor.phone) {
-      const phoneExists = await Doctor.findOne({ 
-        phone: updates.phone,
-        _id: { $ne: id }
-      });
+      const phoneExists = await Doctor.findOne({ phone: updates.phone, _id: { $ne: id } });
       if (phoneExists) {
         return res.status(409).json({
           success: false,
@@ -240,12 +346,8 @@ const updateDoctor = async (req, res) => {
       }
     }
 
-    // Check if email is being updated and already exists
     if (updates.email && updates.email !== existingDoctor.email) {
-      const emailExists = await Doctor.findOne({ 
-        email: updates.email,
-        _id: { $ne: id }
-      });
+      const emailExists = await Doctor.findOne({ email: updates.email, _id: { $ne: id } });
       if (emailExists) {
         return res.status(409).json({
           success: false,
@@ -254,14 +356,10 @@ const updateDoctor = async (req, res) => {
       }
     }
 
-    // Update doctor
     const updatedDoctor = await Doctor.findByIdAndUpdate(
       id,
       { $set: updates },
-      { 
-        new: true, 
-        runValidators: true 
-      }
+      { new: true, runValidators: true }
     ).select('-password');
 
     res.status(200).json({
@@ -272,21 +370,14 @@ const updateDoctor = async (req, res) => {
 
   } catch (error) {
     console.error('Error updating doctor:', error);
-    
+
     if (error.name === 'ValidationError') {
       const errors = Object.values(error.errors).map(err => err.message);
-      return res.status(400).json({
-        success: false,
-        message: 'Validation error',
-        errors
-      });
+      return res.status(400).json({ success: false, message: 'Validation error', errors });
     }
 
     if (error.name === 'CastError') {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid doctor ID format'
-      });
+      return res.status(400).json({ success: false, message: 'Invalid doctor ID format' });
     }
 
     res.status(500).json({
@@ -296,7 +387,6 @@ const updateDoctor = async (req, res) => {
     });
   }
 };
-
 // =============================================
 // Delete Doctor
 // =============================================
@@ -510,5 +600,6 @@ module.exports = {
   deleteDoctor,
   updateDoctorPassword,
   getDoctorStats,
-  doctorLogin
+  doctorLogin,
+  getAllDoctorsForOp
 };

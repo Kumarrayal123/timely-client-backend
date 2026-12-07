@@ -40,6 +40,8 @@ const doctorSchema = new mongoose.Schema(
       enum: ['active', 'inactive'],
       default: 'active'
     },
+
+    validity: { type: String, default: "" },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',

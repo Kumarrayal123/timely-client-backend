@@ -374,6 +374,8 @@ const appointmentSchema = new mongoose.Schema(
     customPID: { type: String, default: "", index: true },  // ✅ "TH261003"
     bookingType: { type: String, default: "", index: true },  // ✅ "" | "N-Walkin" | "R-Walkin"
 
+    validity: { type: String, default: "" },    
+
     // =============================================
     // STATUS TRACKING
     // =============================================
