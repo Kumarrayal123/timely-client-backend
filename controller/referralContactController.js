@@ -365,13 +365,11 @@ const getAllReferralContacts = async (req, res) => {
 
 
 
-
 const getAllReferralContactsWithoutPagination = async (req, res) => {
   try {
     const {
-      type = "all", // 👈 1. Default "all" kar diya
+      type = "all",
       search = "",
-      status = "All",
       month = "",
       tzOffset = 0,
     } = req.query;
@@ -380,7 +378,7 @@ const getAllReferralContactsWithoutPagination = async (req, res) => {
     console.log("Type:", type);
 
     // ---- Validation ----
-    // 👈 2. Validation mein "all" add kar diya
+    // Status validation hata di kyunki ab hamesha 'active' hi fetch hoga
     if (!["customer", "doctor", "all"].includes(type)) {
       return res.status(400).json({
         success: false,
@@ -388,22 +386,14 @@ const getAllReferralContactsWithoutPagination = async (req, res) => {
       });
     }
 
-    if (status !== "All" && !["active", "inactive"].includes(status)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid status",
-      });
-    }
-
     // ---- Filters ----
-    // 👈 3. Agar type "all" hai toh query mein referralType mat dalo (sab data aayega)
     let query = {};
+    
+    // ✅ FIX: Hamesha sirf active data fetch karne ke liye force kiya
+    query.status = "active";
+
     if (type !== "all") {
       query.referralType = type;
-    }
-
-    if (status !== "All") {
-      query.status = status;
     }
 
     // ---- Month Filter ----
@@ -442,7 +432,7 @@ const getAllReferralContactsWithoutPagination = async (req, res) => {
       .sort({ createdAt: -1 })
       .lean();
 
-    console.log("Total Records:", records.length);
+    console.log("Total Active Records:", records.length);
     console.log("========== REFERRAL CONTACTS SUCCESS ==========");
 
     return res.status(200).json({
@@ -458,7 +448,6 @@ const getAllReferralContactsWithoutPagination = async (req, res) => {
     });
   }
 };
-
 
 // ==================== GET BY ID ====================
 const getReferralContactById = async (req, res) => {

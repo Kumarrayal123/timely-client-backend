@@ -11,6 +11,15 @@ const callDataSchema = new mongoose.Schema({
     contact: { type: String, required: true },
     address: { type: String, required: true },
     addressLink: { type: String },
+    visited: { type: String, default: "1" },
+    followedDate: { type: Date, default: null },
+    employeeLocation: {
+        latitude: { type: Number },
+        longitude: { type: Number },
+        accuracy: { type: Number },
+        capturedAt: { type: Date },
+        mapsLink: { type: String }
+    },
     status: { 
         type: String, 
         enum: ["Pending", "Lead", "Rejected"], 

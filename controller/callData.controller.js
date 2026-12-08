@@ -5,7 +5,8 @@ exports.addCallData = async (req, res) => {
     try {
         const {
             employeeId, centerName, clientName, contact,
-            address, addressLink, status, remarks
+            address, addressLink, status, remarks,
+            visited, followedDate, employeeLocation
         } = req.body;
 
         if (!employeeId || !centerName || !clientName || !contact || !address) {
@@ -22,6 +23,9 @@ exports.addCallData = async (req, res) => {
             contact,
             address,
             addressLink,
+            visited: visited || "1",
+            followedDate: followedDate ? new Date(followedDate) : null,
+            employeeLocation: employeeLocation || undefined,
             status: status || "Pending",
             remarks
         });
@@ -105,7 +109,10 @@ exports.getAllCallData = async (req, res) => {
 exports.updateCallData = async (req, res) => {
     try {
         const { id } = req.params;
-        const { centerName, clientName, contact, address, addressLink, status, remarks } = req.body;
+        const {
+            centerName, clientName, contact, address, addressLink,
+            status, remarks, visited, followedDate, employeeLocation
+        } = req.body;
 
         const callData = await CallData.findById(id);
         if (!callData) {
@@ -117,6 +124,13 @@ exports.updateCallData = async (req, res) => {
         callData.contact = contact || callData.contact;
         callData.address = address || callData.address;
         callData.addressLink = addressLink !== undefined ? addressLink : callData.addressLink;
+        callData.visited = visited !== undefined ? visited : callData.visited;
+        if (followedDate !== undefined) {
+            callData.followedDate = followedDate ? new Date(followedDate) : null;
+        }
+        if (employeeLocation !== undefined) {
+            callData.employeeLocation = employeeLocation;
+        }
         callData.status = status || callData.status;
         callData.remarks = remarks !== undefined ? remarks : callData.remarks;
 

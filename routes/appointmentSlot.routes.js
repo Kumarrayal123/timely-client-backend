@@ -5098,6 +5098,8 @@ router.put("/:bookingId/update-partner-payment", async (req, res) => {
     });
   }
 });
+
+
 router.get("/getallreferralbookings", async (req, res) => {
   console.log("🟢 FAST CODE v5 —", new Date().toISOString());
   try {
@@ -5220,6 +5222,7 @@ router.get("/getallreferralbookings", async (req, res) => {
         slotDetails: 1,
         labItems: 1, medicineItems: 1, // ✅ patient discount (gross price + discount) nikalne ke liye
         paymentQrImage: 1, // ✅ YAHAN ADD KIYA (QR IMAGE)
+        validity: 1, // ✅ free revisit validity (sirf dikhane ke liye)
       })
       .lean()
       .sort({ createdAt: -1 })
@@ -5393,6 +5396,14 @@ router.get("/getallreferralbookings", async (req, res) => {
       pharmacyGross = Math.max(pharmacyGross, pharmacyAmount);
       feesGross = Math.max(feesGross, feesAmount);
 
+      // ✅ Free revisit (validity active) — sirf response me flag, calculation me koi change nahi
+      const freeRevisitSvc = normalizedServices.find((s) => /free\s*revisit/i.test(String(s.description || "")));
+      const isFreeRevisit = !!freeRevisitSvc;
+      const freeRevisitTill = (() => {
+        const m = String(freeRevisitSvc?.description || "").match(/valid till\s*(\d{4}-\d{2}-\d{2})/i);
+        return m ? m[1] : "";
+      })();
+
       const servicesTotal = normalizedServices.reduce((sum, s) => sum + (Number(s.price) || 0), 0);
       const subtotal = Number(b.subtotal) || (servicesTotal + manualMedicineTotal + manualLabTotal);
       const commissionAmount = Number(b.commissionAmount) || 0;
@@ -5528,6 +5539,9 @@ router.get("/getallreferralbookings", async (req, res) => {
         feesDiscountGiven: feesShare.discountGiven,
         referralPayoutPct,
         status: b.status || "confirmed",
+        validity: b.validity || "",
+        isFreeRevisit,
+        freeRevisitTill,
         services: normalizedServices,
         serviceItems: normalizedServices,
         createdAt: b.createdAt || b.bookedAt || new Date().toISOString(),
@@ -6622,7 +6636,6 @@ router.put("/updatelabtotal/:id", async (req, res) => {
 //     });
 //   }
 // });
-
 // ═══════════════════════════════════════════════════════════
 // ✅ DOCTOR CONSULTATION VALIDITY (revisit free within validity)
 // ═══════════════════════════════════════════════════════════
@@ -6650,24 +6663,19 @@ const dayNum = (str) => {
 };
 const dayStr = (n) => new Date(n * 86400000).toISOString().split("T")[0];
 
-// Patient (phone) ne isi doctor ko pehle PAID consultation di thi aur aaj validity ke andar hai => free
-const checkConsultationValidity = async ({ phone, doctorId, doctorName, date, validity }) => {
+// Patient (phone) ki pehli PAID consultation (KOI BHI doctor) ki validity abhi active hai => free
+const checkConsultationValidity = async ({ phone, date, validity }) => {
   const none = { free: false };
   const ph = String(phone || "").trim();
   const target = dayNum(date);
-  if (!ph || (!doctorId && !doctorName) || Number.isNaN(target)) return none;
-
-  const docOr = [];
-  if (doctorId) docOr.push({ "slotDetails.doctorId": String(doctorId) });
-  if (doctorName) docOr.push({ "slotDetails.doctorName": String(doctorName) });
+  if (!ph || Number.isNaN(target)) return none;
 
   const prev = await Appointment.find({
     patientPhone: ph,
-    $or: docOr,
     status: { $nin: ["cancelled", "Cancelled"] },
     appointmentDate: { $lte: String(date) },
   })
-    .select("appointmentDate services validity createdAt")
+    .select("appointmentDate services validity createdAt slotDetails.doctorName")
     .sort({ appointmentDate: -1, createdAt: -1 })
     .lean();
 
@@ -6679,7 +6687,7 @@ const checkConsultationValidity = async ({ phone, doctorId, doctorName, date, va
     if (!days || Number.isNaN(start)) return none;
     const diff = target - start;
     if (diff >= 0 && diff <= days) {
-      return { free: true, paidOn: p.appointmentDate, validUntil: dayStr(start + days), validityDays: days };
+      return { free: true, paidOn: p.appointmentDate, validUntil: dayStr(start + days), validityDays: days, paidDoctor: p.slotDetails?.doctorName || "" };
     }
     return none; // sabse latest paid consultation hi count hota hai
   }
@@ -6689,9 +6697,9 @@ const checkConsultationValidity = async ({ phone, doctorId, doctorName, date, va
 // ✅ UI ke liye: validity check (frontend fee 0 dikhane ke liye)
 router.get("/consultation-validity", async (req, res) => {
   try {
-    const { phone, doctorId, doctorName, date, validity } = req.query;
+    const { phone, date, validity } = req.query;
     const result = await checkConsultationValidity({
-      phone, doctorId, doctorName,
+      phone,
       date: date || new Date().toISOString().split("T")[0],
       validity,
     });
@@ -6917,14 +6925,12 @@ router.post("/book", async (req, res) => {
     // ===== ✅ COMPUTE FINANCIALS — TRUST FRONTEND FIRST =====
     let finalServices = serviceItems || services || [];
 
-    // ===== ✅ VALIDITY: R-Walkin + same doctor + validity ke andar => Doctor Consultation fee 0 =====
+    // ===== ✅ VALIDITY: R-Walkin + koi bhi doctor + validity active => Doctor Consultation fee 0 =====
     let consultFreedAmt = 0;
     try {
-      if (isOP === true && patientPhone && (doctorId || doctorName) && finalServices.some((s) => isConsultSvc(s) && svcNetOf(s) > 0)) {
+      if (isOP === true && patientPhone && finalServices.some((s) => isConsultSvc(s) && svcNetOf(s) > 0)) {
         const vc = await checkConsultationValidity({
           phone: patientPhone,
-          doctorId: (slot && slot.doctorId) || doctorId,
-          doctorName: (slot && slot.doctorName) || doctorName,
           date: finalDate,
           validity,
         });
