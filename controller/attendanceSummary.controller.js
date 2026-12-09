@@ -9284,6 +9284,7 @@ const Leave = require("../models/Leave");
 const Shift = require("../models/Shift");
 const Holiday = require("../models/Holiday");
 const AttendanceEditRequest = require('../models/AttendanceEditRequest'); // ✅ YE ADD KARO
+const mongoose = require("mongoose");
 
 const formatDateLocal = (date) => {
   if (!date) return '';
@@ -10066,7 +10067,6 @@ const parseHoursToDecimal = (val) => {
   }
   return parseFloat(s) || 0;
 };
-
 exports.updateAttendance = async (req, res) => {
   try {
     const { attendanceId, hours, region, reason, employeeId, date, checkInTime, checkOutTime, comment } = req.body;
@@ -10111,11 +10111,24 @@ exports.updateAttendance = async (req, res) => {
 
     let updatedRecord;
     let targetDate;
+    let backupPayload = null;
+
+    const getISTDateKey = (dt) => {
+      if (!dt) return null;
+      const d = new Date(dt);
+      if (isNaN(d.getTime())) return null;
+      return d.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    };
 
     // ============================================================
     // CASE 1: Update by attendanceId
     // ============================================================
     if (attendanceId) {
+      const existingRecord = await Attendance.findById(attendanceId);
+      if (!existingRecord) {
+        return res.status(404).json({ success: false, message: 'Attendance record not found' });
+      }
+
       const updateData = {};
       if (hours !== undefined && hours !== null && hours !== "") {
         updateData.totalHours = parseHoursToDecimal(hours);
@@ -10155,15 +10168,30 @@ exports.updateAttendance = async (req, res) => {
       }
 
       if (updateData.totalHours !== undefined) {
-        const record = await Attendance.findById(attendanceId);
-        if (record) {
-          const allShifts = await Shift.find({});
-          const masterShifts = allShifts.filter(s => s.isMasterShift);
-          const recDate = updateData.checkInTime || record.checkInTime;
-          const shiftInfo = getEmployeeShift(record.employeeId, allShifts, masterShifts, null, recDate ? formatDateLocal(recDate) : null);
-          updateData.dayType = calculateShiftDayType(updateData.totalHours, shiftInfo?.duration || 9);
-        }
+        const allShifts = await Shift.find({});
+        const masterShifts = allShifts.filter(s => s.isMasterShift);
+        const recDate = updateData.checkInTime || existingRecord.checkInTime;
+        const shiftInfo = getEmployeeShift(existingRecord.employeeId, allShifts, masterShifts, null, recDate ? formatDateLocal(recDate) : null);
+        updateData.dayType = calculateShiftDayType(updateData.totalHours, shiftInfo?.duration || 9);
       }
+
+      const dateKeyForBackup = getISTDateKey(existingRecord.checkInTime || updateData.checkInTime) || (date ? String(date).slice(0, 10) : null);
+      let dayRecords = [];
+      if (dateKeyForBackup && existingRecord.employeeId) {
+        const sDay = new Date(`${dateKeyForBackup}T00:00:00.000+05:30`);
+        const eDay = new Date(`${dateKeyForBackup}T23:59:59.999+05:30`);
+        dayRecords = await Attendance.find({
+          employeeId: existingRecord.employeeId,
+          checkInTime: { $gte: sDay, $lte: eDay }
+        }).lean();
+      }
+      const prevPunchType =
+        dayRecords.length > 1
+          ? "multi_punch"
+          : (existingRecord.status === "single_punch" || (existingRecord.checkInTime && !existingRecord.checkOutTime))
+            ? "single_punch"
+            : "regular";
+      const prevSnapshot = existingRecord.toObject ? existingRecord.toObject() : { ...existingRecord };
 
       updatedRecord = await Attendance.findByIdAndUpdate(
         attendanceId,
@@ -10176,6 +10204,17 @@ exports.updateAttendance = async (req, res) => {
       }
 
       targetDate = updatedRecord.checkInTime;
+      backupPayload = {
+        employeeId: updatedRecord.employeeId,
+        employeeName: updatedRecord.name || "",
+        dateKey: dateKeyForBackup,
+        isNewRecord: false,
+        punchType: prevPunchType,
+        actionType: "single_row_update",
+        previousData: prevSnapshot,
+        allExistingDayRecords: dayRecords,
+        updatedRecord
+      };
     }
 
     // ============================================================
@@ -10217,13 +10256,23 @@ exports.updateAttendance = async (req, res) => {
       const endOfDay = new Date(date);
       endOfDay.setHours(23, 59, 59, 999);
 
-      const existingRecord = await Attendance.findOne({
+      const dayRecords = await Attendance.find({
         employeeId,
         checkInTime: { $gte: startOfDay, $lte: endOfDay }
-      });
+      }).lean();
+      const existingRecord = dayRecords.length > 0 ? await Attendance.findById(dayRecords[0]._id) : null;
+      const dateKeyForBackup = String(date).slice(0, 10);
 
       if (existingRecord) {
         // ✅ UPDATE existing record
+        const prevPunchType =
+          dayRecords.length > 1
+            ? "multi_punch"
+            : (existingRecord.status === "single_punch" || (existingRecord.checkInTime && !existingRecord.checkOutTime))
+              ? "single_punch"
+              : "regular";
+        const prevSnapshot = existingRecord.toObject ? existingRecord.toObject() : { ...existingRecord };
+
         const updateData = {
           checkInTime: newCheckIn,
           totalHours,
@@ -10250,6 +10299,18 @@ exports.updateAttendance = async (req, res) => {
           { new: true, runValidators: false }
         );
 
+        backupPayload = {
+          employeeId,
+          employeeName: empForDay?.name || updatedRecord.name || "",
+          dateKey: dateKeyForBackup,
+          isNewRecord: false,
+          punchType: prevPunchType,
+          actionType: "single_row_update",
+          previousData: prevSnapshot,
+          allExistingDayRecords: dayRecords,
+          updatedRecord
+        };
+
         console.log('✅ Existing record updated:', existingRecord._id);
       } else {
         // ✅ CREATE new record
@@ -10273,6 +10334,18 @@ exports.updateAttendance = async (req, res) => {
           dayType: calculateShiftDayType(totalHours, shiftInfo?.duration || 9)
         });
 
+        backupPayload = {
+          employeeId,
+          employeeName: emp?.name || updatedRecord.name || "",
+          dateKey: dateKeyForBackup,
+          isNewRecord: true,
+          punchType: "absent_created",
+          actionType: "single_row_create",
+          previousData: null,
+          allExistingDayRecords: [],
+          updatedRecord
+        };
+
         console.log('✅ New record created:', updatedRecord._id);
       }
 
@@ -10282,6 +10355,52 @@ exports.updateAttendance = async (req, res) => {
         success: false,
         message: 'Attendance ID OR (Employee ID + Date + Check-In) is required'
       });
+    }
+
+    // 💾 Store per-employee AttendanceBackup for every single Save / Update
+    try {
+      if (backupPayload && backupPayload.employeeId) {
+        const AttendanceBackup = require("../models/AttendanceBackup");
+        const dForMonth = new Date(targetDate || Date.now());
+        const monthForBackup =
+          (backupPayload.dateKey && backupPayload.dateKey.length >= 7)
+            ? backupPayload.dateKey.slice(0, 7)
+            : `${dForMonth.getFullYear()}-${String(dForMonth.getMonth() + 1).padStart(2, "0")}`;
+
+        let resolvedEmpName = backupPayload.employeeName;
+        if (!resolvedEmpName) {
+          const empDoc = await Employee.findOne({ employeeId: backupPayload.employeeId }).select("name").lean();
+          resolvedEmpName = empDoc?.name || "";
+        }
+
+        const batchId = `backup_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+        await AttendanceBackup.create({
+          batchId,
+          batchName: `${backupPayload.isNewRecord ? "Single Row Save" : "Single Row Update"} (${backupPayload.employeeId} - ${monthForBackup})`,
+          employeeId: backupPayload.employeeId,
+          employeeName: resolvedEmpName,
+          month: monthForBackup,
+          actionType: backupPayload.actionType,
+          comment: updatedRecord?.comment || comment || "Admin Update",
+          totalRecords: 1,
+          skippedWeekoffs: 0,
+          records: [
+            {
+              attendanceId: updatedRecord?._id || null,
+              employeeId: backupPayload.employeeId,
+              employeeName: resolvedEmpName,
+              date: backupPayload.dateKey,
+              isNewRecord: backupPayload.isNewRecord,
+              punchType: backupPayload.punchType,
+              previousData: backupPayload.previousData,
+              allExistingDayRecords: backupPayload.allExistingDayRecords,
+              updatedData: updatedRecord?.toObject ? updatedRecord.toObject() : updatedRecord
+            }
+          ]
+        });
+      }
+    } catch (bErr) {
+      console.warn("⚠️ Failed to write single-row AttendanceBackup (non-fatal):", bErr.message);
     }
 
     console.log('✅ Attendance record saved. Comment:', updatedRecord.comment);
@@ -10319,7 +10438,6 @@ exports.updateAttendance = async (req, res) => {
     });
   }
 };
-
 exports.calculateSummary = async (req, res, directMonth = null, directFromDate = null, directToDate = null) => {
   try {
     const body = (req && req.body) ? req.body : {};
@@ -12696,43 +12814,26 @@ exports.updatePayrollStatus = async (req, res) => {
 // =========================================================================
 // 🚀 BULK UPDATE ATTENDANCE (1-Click Bulk Save for Attendance Modal)
 // =========================================================================
-
 exports.bulkUpdateAttendance = async (req, res) => {
   try {
-    const { employeeId, month, updates, actionType, comment } = req.body;
+    const { employeeId, month, updates } = req.body;
 
-    const hasEmployeeId = employeeId || (Array.isArray(updates) && updates.length > 0 && updates.every(u => u.employeeId));
-    if (!hasEmployeeId || !Array.isArray(updates) || updates.length === 0) {
+    if (!employeeId || !Array.isArray(updates) || updates.length === 0) {
       return res.status(400).json({
         success: false,
-        message: 'employeeId (or per-update employeeId) and a non-empty updates array are required'
+        message: 'employeeId and a non-empty updates array are required'
       });
     }
 
     const Attendance = require("../models/Attendance");
     const Employee = require("../models/Employee");
     const Shift = require("../models/Shift");
-    const WeekOff = require("../models/WeekOff");
-    const AttendanceBackup = require("../models/AttendanceBackup");
 
-    // Fetch all week-off records to guard week-off dates
-    const weekOffRecords = await WeekOff.find().sort({ createdAt: -1 }).lean();
+    const emp = await Employee.findOne({ employeeId });
     const allShifts = await Shift.find({});
     const masterShifts = allShifts.filter(s => s.isMasterShift);
-
-    // Employee cache
-    const empCache = {};
-    const getEmpCached = async (empId) => {
-      if (!empId) return null;
-      if (!empCache[empId]) {
-        empCache[empId] = await Employee.findOne({ employeeId: empId });
-      }
-      return empCache[empId];
-    };
-
-    const primaryEmp = employeeId ? await getEmpCached(employeeId) : null;
-    const shiftInfo = primaryEmp ? getEmployeeShift(employeeId, allShifts, masterShifts, primaryEmp) : null;
-    const defaultShiftDuration = (shiftInfo?.duration && !isNaN(shiftInfo.duration)) ? shiftInfo.duration : (primaryEmp?.shiftHours || 9);
+    const shiftInfo = getEmployeeShift(employeeId, allShifts, masterShifts, emp);
+    const shiftDuration = (shiftInfo?.duration && !isNaN(shiftInfo.duration)) ? shiftInfo.duration : (emp?.shiftHours || 9);
 
     const sanitizeDateTime = (str) => {
       if (!str) return null;
@@ -12759,16 +12860,10 @@ exports.bulkUpdateAttendance = async (req, res) => {
     };
 
     let updatedCount = 0;
-    let skippedWeekoffsCount = 0;
     let targetMonth = month;
-    const backupRecordsList = [];
-    const batchId = `backup_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
 
     for (const item of updates) {
-      const currentEmpId = item.employeeId || employeeId;
-      const currentEmp = await getEmpCached(currentEmpId);
-
-      const { attendanceId, date, hours, region, reason, checkInTime, checkOutTime, comment: itemComment } = item;
+      const { attendanceId, date, hours, region, reason, checkInTime, checkOutTime, comment } = item;
       const sanitizedCheckIn = sanitizeDateTime(checkInTime);
       const sanitizedCheckOut = sanitizeDateTime(checkOutTime);
 
@@ -12777,18 +12872,6 @@ exports.bulkUpdateAttendance = async (req, res) => {
 
       let newCheckOut = sanitizedCheckOut ? new Date(sanitizedCheckOut) : null;
       if (newCheckOut && isNaN(newCheckOut.getTime())) newCheckOut = null;
-
-      // Determine date string key first so week-wise/monthly/date-range shift resolves accurately
-      let dateKey = date ? String(date).slice(0, 10) : "";
-      if (!dateKey && newCheckIn) {
-        const y = newCheckIn.getFullYear();
-        const m = String(newCheckIn.getMonth() + 1).padStart(2, '0');
-        const d = String(newCheckIn.getDate()).padStart(2, '0');
-        dateKey = `${y}-${m}-${d}`;
-      }
-
-      const currentShiftInfo = currentEmp ? getEmployeeShift(currentEmpId, allShifts, masterShifts, currentEmp, dateKey || null) : shiftInfo;
-      const shiftDuration = (currentShiftInfo?.duration && !isNaN(currentShiftInfo.duration)) ? currentShiftInfo.duration : (currentEmp?.shiftHours || defaultShiftDuration);
 
       let totalHours = parseHoursToDecimal(hours);
       if (newCheckIn && newCheckOut) {
@@ -12802,84 +12885,19 @@ exports.bulkUpdateAttendance = async (req, res) => {
         totalHours = shiftDuration;
       }
 
-      if (!targetMonth) {
-        if (dateKey) targetMonth = dateKey.slice(0, 7);
-        else if (newCheckIn) targetMonth = `${newCheckIn.getFullYear()}-${String(newCheckIn.getMonth() + 1).padStart(2, "0")}`;
+      if (!targetMonth && newCheckIn) {
+        targetMonth = `${newCheckIn.getFullYear()}-${String(newCheckIn.getMonth() + 1).padStart(2, "0")}`;
+      } else if (!targetMonth && date) {
+        targetMonth = String(date).slice(0, 7);
       }
 
-      const itemMonth = (dateKey ? dateKey.slice(0, 7) : targetMonth) || month;
-
-      // 🛡️ WEEK-OFF CHECK: Do NOT update data on week-off days!
-      const employeeWeekOffDates = getEmployeeWeekOffDatesForMonth(currentEmpId, itemMonth, weekOffRecords, currentEmp);
-
-      // Check for existing record by ID or by employeeId + dateKey
-      let existingRecord = null;
-      if (attendanceId && mongoose.Types.ObjectId.isValid(attendanceId)) {
-        existingRecord = await Attendance.findById(attendanceId);
-        if (!dateKey && existingRecord?.checkInTime) {
-          const recDate = new Date(existingRecord.checkInTime);
-          dateKey = `${recDate.getFullYear()}-${String(recDate.getMonth() + 1).padStart(2, '0')}-${String(recDate.getDate()).padStart(2, '0')}`;
-        }
-      }
-
-      const sDay = dateKey ? new Date(dateKey) : null;
-      if (sDay) sDay.setHours(0, 0, 0, 0);
-      const eDay = dateKey ? new Date(dateKey) : null;
-      if (eDay) eDay.setHours(23, 59, 59, 999);
-
-      const dayRecords = (dateKey && sDay && eDay) ? await Attendance.find({
-        employeeId: currentEmpId,
-        checkInTime: { $gte: sDay, $lte: eDay }
-      }).lean() : [];
-
-      if (!existingRecord && dayRecords.length > 0) {
-        existingRecord = await Attendance.findById(dayRecords[0]._id);
-      }
-
-      if (dateKey && employeeWeekOffDates.includes(dateKey)) {
-        console.log(`🛡️ [bulkUpdateAttendance] Protected Week-Off Date skipped: ${dateKey} for employee ${currentEmpId}`);
-        skippedWeekoffsCount++;
-        continue; // ⛔ SKIP: Never update or overwrite week-offs during bulk update
-      }
-
-      // Determine punch type for backup tracking
-      let punchType = "regular";
-      const isNewRecord = !existingRecord && dayRecords.length === 0;
-
-      if (dayRecords.length > 1) {
-        punchType = "multi_punch";
-      } else if (existingRecord) {
-        if (existingRecord.status === "single_punch" || (existingRecord.checkInTime && !existingRecord.checkOutTime)) {
-          punchType = "single_punch";
-        } else {
-          punchType = "regular";
-        }
-      } else if (isNewRecord) {
-        punchType = "absent_created";
-      }
-
-      const backupEntry = {
-        attendanceId: existingRecord ? existingRecord._id : null,
-        employeeId: currentEmpId,
-        employeeName: currentEmp ? currentEmp.name : (existingRecord?.name || ""),
-        date: dateKey,
-        isNewRecord,
-        punchType,
-        previousData: existingRecord ? (existingRecord.toObject ? existingRecord.toObject() : existingRecord) : null,
-        allExistingDayRecords: dayRecords,
-        updatedData: null
-      };
-      backupRecordsList.push(backupEntry);
-
-      // Perform update or create
-      if (existingRecord) {
-        const targetId = existingRecord._id;
+      if (attendanceId) {
         const updateData = {
           totalHours,
           hours: totalHours,
-          reason: reason || existingRecord.reason || "Onsite",
-          comment: itemComment || comment || "Bulk updated by Admin",
-          status: newCheckOut ? "checked-out" : (existingRecord.status || "checked-in"),
+          reason: reason || "Onsite",
+          comment: comment || "Bulk updated by Admin",
+          status: newCheckOut ? "checked-out" : "checked-in",
           onsite: reason === "Onsite",
           dayType: calculateShiftDayType(totalHours, shiftDuration),
           updatedAt: new Date()
@@ -12888,77 +12906,73 @@ exports.bulkUpdateAttendance = async (req, res) => {
         if (newCheckOut) updateData.checkOutTime = newCheckOut;
         if (region !== undefined) updateData.region = region;
 
-        const updatedDoc = await Attendance.findByIdAndUpdate(targetId, updateData, { new: true, runValidators: false });
-        backupEntry.attendanceId = targetId;
-        backupEntry.updatedData = updatedDoc ? (updatedDoc.toObject ? updatedDoc.toObject() : updatedDoc) : updateData;
+        await Attendance.findByIdAndUpdate(attendanceId, updateData, { new: true, runValidators: false });
         updatedCount++;
-      } else if (dateKey) {
-        const effectiveCheckIn = newCheckIn || (currentShiftInfo?.startTime ? new Date(`${dateKey}T${currentShiftInfo.startTime}:00+05:30`) : new Date(`${dateKey}T09:00:00+05:30`));
-        const effectiveCheckOut = newCheckOut || (currentShiftInfo?.endTime ? new Date(`${dateKey}T${currentShiftInfo.endTime}:00+05:30`) : new Date(`${dateKey}T18:00:00+05:30`));
+      } else if (date) {
+        const effectiveCheckIn = newCheckIn || (shiftInfo.startTime ? new Date(`${date}T${shiftInfo.startTime}:00+05:30`) : new Date(`${date}T09:00:00+05:30`));
+        const effectiveCheckOut = newCheckOut || (shiftInfo.endTime ? new Date(`${date}T${shiftInfo.endTime}:00+05:30`) : new Date(`${date}T18:00:00+05:30`));
 
-        const createdDoc = await Attendance.create({
-          employeeId: currentEmpId,
-          employeeEmail: currentEmp ? currentEmp.email : "",
-          name: currentEmp ? currentEmp.name : "",
-          checkInTime: effectiveCheckIn,
-          checkOutTime: effectiveCheckOut,
-          totalHours,
-          hours: totalHours,
-          reason: reason || "Onsite",
-          comment: itemComment || comment || "Bulk updated by Admin",
-          status: effectiveCheckOut ? "checked-out" : "checked-in",
-          onsite: reason === "Onsite",
-          dayType: calculateShiftDayType(totalHours, shiftDuration)
+        const startOfDay = new Date(date);
+        startOfDay.setHours(0, 0, 0, 0);
+        const endOfDay = new Date(date);
+        endOfDay.setHours(23, 59, 59, 999);
+
+        const existingRecord = await Attendance.findOne({
+          employeeId,
+          checkInTime: { $gte: startOfDay, $lte: endOfDay }
         });
 
-        backupEntry.attendanceId = createdDoc._id;
-        backupEntry.updatedData = createdDoc.toObject ? createdDoc.toObject() : createdDoc;
+        if (existingRecord) {
+          await Attendance.findByIdAndUpdate(existingRecord._id, {
+            totalHours,
+            hours: totalHours,
+            reason: reason || "Onsite",
+            comment: comment || "Bulk updated by Admin",
+            checkInTime: effectiveCheckIn,
+            checkOutTime: effectiveCheckOut,
+            status: effectiveCheckOut ? "checked-out" : "checked-in",
+            onsite: reason === "Onsite",
+            dayType: calculateShiftDayType(totalHours, shiftDuration),
+            updatedAt: new Date()
+          });
+        } else {
+          await Attendance.create({
+            employeeId,
+            employeeEmail: emp ? emp.email : "",
+            name: emp ? emp.name : "",
+            checkInTime: effectiveCheckIn,
+            checkOutTime: effectiveCheckOut,
+            totalHours,
+            hours: totalHours,
+            reason: reason || "Onsite",
+            comment: comment || "Bulk updated by Admin",
+            status: effectiveCheckOut ? "checked-out" : "checked-in",
+            onsite: reason === "Onsite",
+            dayType: calculateShiftDayType(totalHours, shiftDuration)
+          });
+        }
         updatedCount++;
       }
     }
 
-    // 💾 SAVE DATABASE BACKUP (Safe & Non-blocking)
-    try {
-      if (backupRecordsList.length > 0) {
-        await AttendanceBackup.create({
-          batchId,
-          batchName: `${actionType || 'Bulk Update'} (${employeeId || 'Multi'} - ${targetMonth || month || 'General'})`,
-          employeeId: employeeId || null,
-          employeeName: primaryEmp ? primaryEmp.name : "",
-          month: targetMonth || month,
-          actionType: actionType || "bulk_update",
-          comment: comment || "Bulk updated by Admin",
-          totalRecords: backupRecordsList.length,
-          skippedWeekoffs: skippedWeekoffsCount,
-          records: backupRecordsList
-        });
-      }
-    } catch (bErr) {
-      console.warn("⚠️ Failed to write AttendanceBackup (non-fatal):", bErr.message);
-    }
-
-    // 🔄 Immediately delete cached AttendanceSummary for the month and recalculate fresh
     if (targetMonth) {
       try {
-        const AttendanceSummary = require("../models/AttendanceSummary");
-        await AttendanceSummary.deleteMany({ month: targetMonth });
         await exports.calculateSummary(
-          { body: { month: targetMonth } },
-          { json: () => { } }
+          null,
+          null,
+          targetMonth,
+          null,
+          true
         );
       } catch (err) {
         console.warn("⚠️ calculateSummary warning after bulkUpdateAttendance:", err.message);
       }
     }
 
-    summaryCache.flushAll();
-
     return res.json({
       success: true,
-      message: `Successfully updated ${updatedCount} attendance records (${skippedWeekoffsCount} week-off days skipped and preserved).`,
-      count: updatedCount,
-      skippedWeekoffs: skippedWeekoffsCount,
-      batchId
+      message: `Successfully updated ${updatedCount} attendance records`,
+      count: updatedCount
     });
 
   } catch (error) {
@@ -13498,14 +13512,13 @@ exports.restoreAttendanceBackup = async (req, res) => {
   }
 };
 
-// =========================================================================
-// 📋 GET ATTENDANCE BACKUPS LIST
-// =========================================================================
 exports.getAttendanceBackups = async (req, res) => {
   try {
     const { employeeId, month, limit = 50 } = req.query;
     const filter = {};
-    if (employeeId) filter.employeeId = employeeId;
+    if (employeeId) {
+      filter.$or = [{ employeeId }, { "records.employeeId": employeeId }];
+    }
     if (month) filter.month = month;
 
     const AttendanceBackup = require("../models/AttendanceBackup");
@@ -13562,7 +13575,6 @@ exports.getAttendanceBackups = async (req, res) => {
     return res.status(500).json({ success: false, message: error.message });
   }
 };
-
 // =========================================================================
 // 🗑️ DELETE ATTENDANCE BACKUP
 // =========================================================================

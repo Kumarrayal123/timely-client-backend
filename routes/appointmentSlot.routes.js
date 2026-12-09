@@ -361,11 +361,12 @@ router.post("/generate", async (req, res) => {
 
 // =============================================
 // GET ALL SLOTS (ONLY FROM DB - NO GENERATION)
-// Optimized: doctorId + dayOfWeek + status + shift filters
+// ✅ Default = today's slots (backend hi decide karta hai)
+// ✅ date/today/doctorId/dayOfWeek/status/shift — sab DB-level
 // =============================================
 router.get("/", async (req, res) => {
   try {
-    const { dayOfWeek, status, shift, doctorId, date } = req.query; // ← date add kiya
+    const { dayOfWeek, status, shift, doctorId, date, today } = req.query;
 
     const filter = {};
 
@@ -377,16 +378,6 @@ router.get("/", async (req, res) => {
       filter.dayOfWeek = new RegExp(`^${dayOfWeek}$`, "i");
     }
 
-    // ✅ NEW: us date ke slots + wo slots jinki date khaali hai (weekly generic)
-    if (date) {
-      filter.$or = [
-        { date },
-        { date: "" },
-        { date: null },
-        { date: { $exists: false } },
-      ];
-    }
-
     if (status && status !== "All") {
       filter.status = status;
     }
@@ -395,21 +386,53 @@ router.get("/", async (req, res) => {
       filter.shift = new RegExp(`^${shift}$`, "i");
     }
 
-    // ✅ Safety: agar doctorId nahi aaya to bahut bada response na bheje
-    // (optional) — chaho to yahan 400 return kar sakte ho
-    // if (!doctorId) return res.status(400).json({ success:false, message:"doctorId required" });
+    // ✅ DATE RESOLUTION: today > date > (blank → today default)
+    let targetDate = null;
 
-    // ✅ DB-level filtering — sirf filtered slots fetch honge
+    if (today === "true" || today === "1") {
+      // IST-safe today
+      const n = new Date();
+      const istOffset = 5.5 * 60 * 60 * 1000;
+      const ist = new Date(n.getTime() + istOffset);
+      const yyyy = ist.getUTCFullYear();
+      const mm = String(ist.getUTCMonth() + 1).padStart(2, "0");
+      const dd = String(ist.getUTCDate()).padStart(2, "0");
+      targetDate = `${yyyy}-${mm}-${dd}`;
+    } else if (date) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid date format. Use YYYY-MM-DD.",
+        });
+      }
+      targetDate = date;
+    } else {
+      // ✅ DEFAULT: koi date nahi bheji → aaj ki date hi lo
+      const n = new Date();
+      const istOffset = 5.5 * 60 * 60 * 1000;
+      const ist = new Date(n.getTime() + istOffset);
+      const yyyy = ist.getUTCFullYear();
+      const mm = String(ist.getUTCMonth() + 1).padStart(2, "0");
+      const dd = String(ist.getUTCDate()).padStart(2, "0");
+      targetDate = `${yyyy}-${mm}-${dd}`;
+    }
+
+    // ✅ Sirf usi date ke slots (koi generic / blank-date slots nahi)
+    if (targetDate) {
+      filter.date = targetDate;
+    }
+
     const slots = await AppointmentSlot.find(filter)
       .sort({ startTime24: 1 })
       .populate(
         "doctorId",
         "name email phone specialization qualification experience address consultationFee"
       )
-      .lean(); // ✅ lean() = faster, plain JS objects
+      .lean();
 
     return res.status(200).json({
       success: true,
+      date: targetDate || null,
       count: slots.length,
       slots,
     });
@@ -421,7 +444,6 @@ router.get("/", async (req, res) => {
     });
   }
 });
-
 
 // =============================================
 // GET SLOTS BY DOCTOR ID
@@ -1502,6 +1524,8 @@ const gbSummarize = (docs) => {
 // =====================================================================
 //  ROUTE
 // =====================================================================
+
+
 router.get("/getallbookings", async (req, res) => {
   const t0 = Date.now();
   try {
