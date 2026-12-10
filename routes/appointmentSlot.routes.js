@@ -700,8 +700,10 @@ router.put("/updatecharges/:id", async (req, res) => {
 //    ?unpaged=true + filters  -> saari bookings (CSV export / calculation popup / doctor login)
 //    (koi param nahi)         -> OLD behaviour: saari bookings + stats  (dusre pages ke liye safe)
 // =====================================================================
-
 // ---------- fields jo stats / filters ko chahiye (baaki heavy fields nahi uthate) ----------
+
+
+
 const GB_PROJECTION =
   "isActive paymentStatus paymentType amountPaid categoryPayment services serviceItems " +
   "labItems medicineItems reviews labTotal medicineTotal finalPayable finalPayableAmount " +
@@ -872,10 +874,28 @@ const gbDerive = (b) => {
   };
 };
 
+// ✅ NEW: ek booking ka total discount (services + lab items + medicine items + booking discount) — ₹ ya % dono
+const gbBookingDiscount = (b) => {
+  const of = (item) => Math.max(0, (Number(item?.price) || 0) - gbItemNet(item));
+  const baseServices =
+    (Array.isArray(b.services) && b.services.length > 0 && b.services) ||
+    (Array.isArray(b.serviceItems) && b.serviceItems.length > 0 && b.serviceItems) ||
+    [];
+  const labs = Array.isArray(b.labItems) ? b.labItems : [];
+  const meds = Array.isArray(b.medicineItems) ? b.medicineItems : [];
+  return Math.round(
+    baseServices.reduce((sum, s) => sum + of(s), 0) +
+    labs.reduce((sum, i) => sum + of(i), 0) +
+    meds.reduce((sum, i) => sum + of(i), 0) +
+    (Number(b.discount) || 0)
+  );
+};
+
 const gbTransformRow = (b) => {
   const d = gbDerive(b);
   return {
     ...b,
+    totalDiscount: gbBookingDiscount(b), // ✅ NEW (har booking me)
     addedBy: b.addedBy || { name: "N/A", empId: "" },
     _originalFinalPayable: d.originalFinalPayable,
     _reviewServicesTotal: d.reviewServicesTotal,
@@ -1349,6 +1369,16 @@ const gbSummarize = (docs) => {
   const stats = {
     totalPatients: docs.length,
     active: 0, inactive: 0, paid: 0, partial: 0, pending: 0, due: 0, totalRevenue: 0,
+    // ✅ NEW: cards ke liye clinic/lab/pharmacy wise counts (kis source se booking aayi)
+    categorySplit: {
+      total: { clinic: 0, lab: 0, pharmacy: 0 },
+      active: { clinic: 0, lab: 0, pharmacy: 0 },
+      inactive: { clinic: 0, lab: 0, pharmacy: 0 },
+      paid: { clinic: 0, lab: 0, pharmacy: 0 },
+      partial: { clinic: 0, lab: 0, pharmacy: 0 },
+      due: { clinic: 0, lab: 0, pharmacy: 0 },
+    },
+    totalDiscount: 0, // ✅ NEW: sabhi discounts ka total (services + lab items + medicine items + booking discount)
     revenueBreakdown: {
       clinicRevenue: 0, labRevenue: 0, pharmacyRevenue: 0,
       cashCollected: 0, onlineCollected: 0, cardCollected: 0, insuranceCollected: 0,
@@ -1387,6 +1417,14 @@ const gbSummarize = (docs) => {
       (Array.isArray(b.services) && b.services.length > 0 && b.services) ||
       (Array.isArray(b.serviceItems) && b.serviceItems.length > 0 && b.serviceItems) ||
       [];
+
+    // ✅ NEW: is booking ka total discount (sirf stats.totalDiscount ke liye, baaki calculation me koi change nahi)
+    const gbDiscOf = (item) => Math.max(0, (Number(item?.price) || 0) - gbItemNet(item));
+    stats.totalDiscount +=
+      baseServices.reduce((sum, s) => sum + gbDiscOf(s), 0) +
+      labItemsArr.reduce((sum, i) => sum + gbDiscOf(i), 0) +
+      medItemsArr.reduce((sum, i) => sum + gbDiscOf(i), 0) +
+      (Number(b.discount) || 0);
 
     let clinic = 0, lab = 0, pharmacy = 0;
     baseServices.forEach((s) => {
@@ -1437,6 +1475,17 @@ const gbSummarize = (docs) => {
     else if (effectiveStatus === "partial") stats.partial++;
     else if (effectiveStatus === "due") stats.due++;
     else stats.pending++;
+
+    // ✅ NEW: category-wise split (sirf wahi category jisme amount > 0)
+    [["clinic", clinic, clinicPaid], ["lab", lab, labPaid], ["pharmacy", pharmacy, pharmacyPaid]].forEach(([cat, amt, pd]) => {
+      if (!(amt > 0)) return;
+      const sp = stats.categorySplit;
+      sp.total[cat]++;
+      if (b.isActive === false) sp.inactive[cat]++; else sp.active[cat]++;
+      if (pd >= amt - 0.5) sp.paid[cat]++;
+      else if (pd > 0) sp.partial[cat]++;
+      else sp.due[cat]++;
+    });
 
     if (clinic > 0) categoryBreakdown.clinic.footFall += 1;
     if (lab > 0) categoryBreakdown.lab.footFall += 1;
@@ -1503,6 +1552,7 @@ const gbSummarize = (docs) => {
     stats.revenueBreakdown.insuranceCollected += categoryBreakdown[cat].insurance;
   });
   stats.totalRevenue = stats.revenueBreakdown.totalCollected;
+  stats.totalDiscount = Math.round(stats.totalDiscount);
 
   Object.keys(categoryBreakdown).forEach((cat) => {
     Object.keys(categoryBreakdown[cat]).forEach((k) => {
@@ -1597,6 +1647,7 @@ router.get("/getallbookings", async (req, res) => {
       gbApplyMigration(rows);
       const bookings = rows.map(gbTransformRow);
       const totalPages = Math.ceil(total / limit);
+      const pageTotalDiscount = bookings.reduce((sum, x) => sum + (Number(x.totalDiscount) || 0), 0); // ✅ NEW
 
       res.set("Server-Timing", `total;dur=${Date.now() - t0}`);
       return res.status(200).json({
@@ -1607,6 +1658,7 @@ router.get("/getallbookings", async (req, res) => {
           hasNextPage: page < totalPages, hasPrevPage: page > 1,
         },
         count: total,
+        pageTotalDiscount, // ✅ NEW: is page ki bookings ke discount ka total
         bookings,
       });
     }
