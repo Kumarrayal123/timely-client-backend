@@ -3,6 +3,7 @@ const Employee = require("../models/Employee");
 const Attendance = require("../models/Attendance");
 const Shift = require("../models/Shift");
 const Leave = require("../models/Leave");
+const Department = require("../models/Department");
 
 // ✅ Safe Holiday import
 let Holiday = null;
@@ -957,6 +958,7 @@ const getDashboardSummary = async (req, res) => {
       allActiveShifts,
       leaves,
       holidays,
+      departments,
     ] = await Promise.all([
       Employee.find({ status: "active" })
         .select("employeeId name email department shiftType shiftHours weekOffCount dateOfBirth")
@@ -997,6 +999,9 @@ const getDashboardSummary = async (req, res) => {
       Leave.find({}).sort({ createdAt: -1 }).lean(),
 
       Holiday ? Holiday.find({}).lean().catch(() => []) : Promise.resolve([]),
+
+      // ADDED: departments fetch
+      Department.find().sort({ name: 1 }).lean(),
     ]);
 
     console.log(`✅ [SUMMARY] Leaves: ${leaves.length} | Holidays: ${holidays.length}`);
@@ -1094,6 +1099,68 @@ const getDashboardSummary = async (req, res) => {
         );
       }
     });
+
+    // ADDED: build department-wise employee stats
+    const deptStatsMap = new Map();
+
+    departments.forEach((dept) => {
+      const key = dept.name.trim().toLowerCase();
+      deptStatsMap.set(key, {
+        _id: dept._id,
+        name: dept.name,
+        employeeCount: 0,
+        presentCount: 0,
+        onLeaveCount: 0,
+        absentCount: 0,
+      });
+    });
+
+    const empDeptKeyById = new Map();
+    const empDeptKeyByObjectId = new Map();
+
+    employees.forEach((emp) => {
+      const name = emp?.department;
+      if (!name || typeof name !== "string") return;
+      const key = name.trim().toLowerCase();
+
+      empDeptKeyById.set(String(emp.employeeId), key);
+      empDeptKeyByObjectId.set(String(emp._id), key);
+
+      if (!deptStatsMap.has(key)) {
+        deptStatsMap.set(key, {
+          _id: null,
+          name: emp.department,
+          employeeCount: 0,
+          presentCount: 0,
+          onLeaveCount: 0,
+          absentCount: 0,
+        });
+      }
+      deptStatsMap.get(key).employeeCount += 1;
+    });
+
+    presentIds.forEach((empId) => {
+      const key = empDeptKeyById.get(empId) || empDeptKeyByObjectId.get(empId);
+      if (key && deptStatsMap.has(key)) {
+        deptStatsMap.get(key).presentCount += 1;
+      }
+    });
+
+    onLeaveIds.forEach((empId) => {
+      const key = empDeptKeyById.get(empId) || empDeptKeyByObjectId.get(empId);
+      if (key && deptStatsMap.has(key)) {
+        deptStatsMap.get(key).onLeaveCount += 1;
+      }
+    });
+
+    deptStatsMap.forEach((d) => {
+      d.absentCount = Math.max(0, d.employeeCount - d.presentCount - d.onLeaveCount);
+    });
+
+    const departmentStats = Array.from(deptStatsMap.values()).sort(
+      (a, b) => b.employeeCount - a.employeeCount || a.name.localeCompare(b.name)
+    );
+    // ADDED END
 
     const todayMD = `${String(nowIST.getMonth() + 1).padStart(2, "0")}-${String(nowIST.getDate()).padStart(2, "0")}`;
     const birthdaysToday = employees
@@ -1425,6 +1492,9 @@ const getDashboardSummary = async (req, res) => {
           forgotCheckoutToday: forgotCheckoutIds.size,
           attendanceRate,
           latestDate,
+          // ADDED: department stats
+          totalDepartments: departmentStats.length,
+          departments: departmentStats,
         },
         employees,
         masterShifts,
