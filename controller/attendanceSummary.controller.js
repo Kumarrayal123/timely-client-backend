@@ -11488,6 +11488,7 @@ exports.getEditedAttendanceRecords = async (req, res) => {
   }
 };
 
+
 exports.getBulkPayrollData = async (req, res) => {
   try {
     const t0 = Date.now();
@@ -11497,7 +11498,6 @@ exports.getBulkPayrollData = async (req, res) => {
       return res.status(400).json({ success: false, message: "Valid month required (YYYY-MM)" });
     }
 
-    // ✅ Frontend localStorage data (POST body se aata hai)
     const parseJSONSafe = (val, fallback) => {
       if (!val) return fallback;
       if (typeof val === "object") return val;
@@ -11515,7 +11515,6 @@ exports.getBulkPayrollData = async (req, res) => {
     const statusMap              = parseJSONSafe(body.statusMap            || query.statusMap, {});
     const statusTimeMap          = parseJSONSafe(body.statusTimeMap        || query.statusTimeMap, {});
 
-    // ✅ slim=1 => sirf records + cards (fast, chhota response). Dashboard ko yahi chahiye.
     const slim = String(query.slim) === "1" || body.slim === true || body.slim === "1";
 
     const selectedOTSet = new Set(
@@ -11523,7 +11522,6 @@ exports.getBulkPayrollData = async (req, res) => {
     );
 
     const [year, monthNum] = month.split("-").map(Number);
-    // ✅ SERVER TIMEZONE SE INDEPENDENT: sab kuch IST (UTC+5:30) me calculate hota hai.
     const IST_MS = 330 * 60 * 1000;
     const toDateKey = (date) => {
       const t = new Date(date).getTime();
@@ -11552,7 +11550,7 @@ exports.getBulkPayrollData = async (req, res) => {
     for (const name of ["ClaimedOT", "OTClaim", "ClaimedOt"]) {
       try { OTClaim = require(`../models/${name}`); if (OTClaim) break; } catch (e) {}
     }
-    if (!OTClaim) console.warn("⚠️ OT claim model nahi mila — approved OT 0 aayega. models/ ka sahi file naam check karo.");
+    if (!OTClaim) console.warn("⚠️ OT claim model nahi mila — approved OT 0 aayega.");
 
     const empQuery = Employee.find({});
     empQuery.select(EMP_FIELDS);
@@ -11560,8 +11558,8 @@ exports.getBulkPayrollData = async (req, res) => {
     attQuery.select(ATT_FIELDS);
 
     const tDb0 = Date.now();
-    const allShifts = await Shift.find({}).lean();   // 👈 NEW (Shift already file top pe imported hai)
-    const masterShiftsForShift = allShifts.filter(s => s.isMasterShift); // 👈 NEW (loop ke bahar ek baar)
+    const allShifts = await Shift.find({}).lean();
+    const masterShiftsForShift = allShifts.filter(s => s.isMasterShift);
 
     const [
       employees, attendanceRecords, leaves, holidays, summaries, compOffs, weekOffRecords, approvedOTClaims
@@ -11598,13 +11596,13 @@ exports.getBulkPayrollData = async (req, res) => {
           const to = new Date(endDate.getTime() + 2 * 86400000);
           const rows = await OTClaim.find({ status: statusQ, date: { $gte: from, $lte: to } }).lean();
           if (rows.length > 0) return rows;
-        } catch (e) { /* date type alag ho to neeche fallback */ }
+        } catch (e) { }
         return OTClaim.find({ status: statusQ }).lean();
       })()
     ]);
     const dbMs = Date.now() - tDb0;
 
-    const formatDateLocal = toDateKey; // IST date key (YYYY-MM-DD)
+    const formatDateLocal = toDateKey;
 
     const isEmployeeHidden = (emp) => {
       if (!emp) return false;
@@ -11784,39 +11782,34 @@ exports.getBulkPayrollData = async (req, res) => {
       const weekOffDates = weekOffDatesMap[emp.employeeId] || [];
       const weekOffSet = new Set(weekOffDates);
 
-      // ✅ FIX 1: Employee doc ke bajaye resolved shift se shiftHours lo
       const empShiftInfo = getEmployeeShift(emp.employeeId, allShifts, masterShiftsForShift, emp);
       const shiftHours = empShiftInfo?.duration || emp.shiftHours || 9;
 
-      // ✅ Month-wise salary resolve karo (inline, no DB call)
-let salaryForMonth = emp.salaryPerMonth || 0;
+      let salaryForMonth = emp.salaryPerMonth || 0;
 
-const activeIncrements = (emp.salaryIncrements || []).filter(inc => inc.isActive !== false);
+      const activeIncrements = (emp.salaryIncrements || []).filter(inc => inc.isActive !== false);
 
-if (activeIncrements.length > 0) {
-  const targetMonthStr = month; // "2026-11"
+      if (activeIncrements.length > 0) {
+        const targetMonthStr = month;
+        const applicableIncrements = activeIncrements
+          .filter(inc => {
+            if (!inc.effectiveFrom) return false;
+            const incMonthStr = formatDateLocal(inc.effectiveFrom).slice(0, 7);
+            return incMonthStr <= targetMonthStr;
+          })
+          .sort((a, b) => new Date(b.effectiveFrom) - new Date(a.effectiveFrom));
 
-  const applicableIncrements = activeIncrements
-    .filter(inc => {
-      if (!inc.effectiveFrom) return false;
-      const incMonthStr = formatDateLocal(inc.effectiveFrom).slice(0, 7); // "2026-12"
-      return incMonthStr <= targetMonthStr;
-    })
-    .sort((a, b) => new Date(b.effectiveFrom) - new Date(a.effectiveFrom));
-
-  if (applicableIncrements.length > 0) {
-    salaryForMonth = applicableIncrements[0].newSalaryPerMonth ?? emp.salaryPerMonth ?? 0;
-  } else {
-    const earliest = [...activeIncrements].sort(
-      (a, b) => new Date(a.effectiveFrom) - new Date(b.effectiveFrom)
-    )[0];
-    salaryForMonth = earliest.oldSalaryPerMonth ?? 0;
-  }
-}
+        if (applicableIncrements.length > 0) {
+          salaryForMonth = applicableIncrements[0].newSalaryPerMonth ?? emp.salaryPerMonth ?? 0;
+        } else {
+          const earliest = [...activeIncrements].sort(
+            (a, b) => new Date(a.effectiveFrom) - new Date(b.effectiveFrom)
+          )[0];
+          salaryForMonth = earliest.oldSalaryPerMonth ?? 0;
+        }
+      }
 
       const dailyRate = daysInMonth > 0 ? salaryForMonth / daysInMonth : 0;
-
-      
 
       const attendanceMap = new Map();
       attendanceForEmployee.forEach((r) => {
@@ -11833,18 +11826,24 @@ if (activeIncrements.length > 0) {
       const isLeaveDay = (dk) =>
         empLeaves.some((lv) => dk >= formatDateLocal(lv.startDate) && dk <= formatDateLocal(lv.endDate));
 
+      // ✅ FIX: halfDays ab count hoga (1, 2, 3...) na ki 0.5
       let presentDays = 0, halfDays = 0, totalWorkingDays = 0;
+
       for (let dayNo = 1; dayNo <= daysInMonth; dayNo++) {
         const dk = `${monthPrefix}-${String(dayNo).padStart(2, "0")}`;
         if (dk > todayKey) continue;
         if (isLeaveDay(dk)) continue;
-        // ✅ FIX 2: per-day shift hours use karo (weekly shifts ke liye safe)
         const dayShiftInfo = getEmployeeShift(emp.employeeId, allShifts, masterShiftsForShift, emp, dk);
         const dayShiftHours = dayShiftInfo?.duration || shiftHours;
         const hrs = attendanceMap.get(dk);
         if (hrs !== undefined && hrs > 0) {
-          if (hrs >= dayShiftHours * 0.8) { presentDays++; totalWorkingDays += 1; }
-          else if (hrs >= dayShiftHours * 0.4) { halfDays += 0.5; totalWorkingDays += 0.5; }
+          if (hrs >= dayShiftHours * 0.8) { 
+            presentDays++; 
+            totalWorkingDays += 1; 
+          } else if (hrs >= dayShiftHours * 0.4) { 
+            halfDays++;          // ✅ 0.5 nahi, direct 1 badha rahe hain (9 half days = 9)
+            totalWorkingDays += 0.5; // ✅ Working days me 0.5 hi count hoga salary ke liye
+          }
         }
       }
 
@@ -11861,9 +11860,7 @@ if (activeIncrements.length > 0) {
       });
 
       const weekOffDatesInMonth = Array.from(weekOffSet).filter((dk) => dk.startsWith(monthPrefix)).length;
-      const weekOffCap = weekOffDatesInMonth > 0
-        ? weekOffDatesInMonth
-        : (emp.weekOffPerMonth || 4);
+      const weekOffCap = weekOffDatesInMonth > 0 ? weekOffDatesInMonth : (emp.weekOffPerMonth || 4);
 
       const earnedWeekOffs = Math.min(
         Math.floor(totalWorkingDays / (weekOffCap === 5 ? 4 : 5)),
@@ -11888,6 +11885,7 @@ if (activeIncrements.length > 0) {
           holidayCount++;
         }
       });
+      
       const holidayList = (holidays || [])
         .filter((h) => h.isActive !== false && holidayApplies(h, emp.department))
         .map((h) => ({
@@ -11897,7 +11895,9 @@ if (activeIncrements.length > 0) {
             : (h.department ? h.department.split(",").map((d) => d.trim()).filter(Boolean) : ["All"]),
         }));
 
-      const payablePresentDays = presentDays + (halfDays * 0.5);
+      // ✅ FIX: Payable days calculate karte waqt halfDays (9) ko 0.5 se multiply kiya
+      const payablePresentDays = presentDays + (halfDays * 0.5); 
+      
       let calculatedSalary = 0;
       if (salaryForMonth > 0 && daysInMonth > 0) {
         if (presentDays === 0 && halfDays === 0 && usedWeekOffs === 0 && totalCompOffDays === 0 && holidayCount === 0) {
@@ -11916,7 +11916,6 @@ if (activeIncrements.length > 0) {
         if (r.hours) h = parseFloat(r.hours);
         else if (r.totalHours) h = parseFloat(r.totalHours);
         else if (r.checkInTime && r.checkOutTime) h = (new Date(r.checkOutTime) - new Date(r.checkInTime)) / 3600000;
-        // ✅ FIX 3: per-day shift hours use karo OT calculation ke liye
         const dkOT = formatDateLocal(r.date || r.checkInTime);
         const otShiftInfo = getEmployeeShift(emp.employeeId, allShifts, masterShiftsForShift, emp, dkOT);
         const otShiftHours = otShiftInfo?.duration || shiftHours;
@@ -11955,7 +11954,6 @@ if (activeIncrements.length > 0) {
 
       const finalPay = Math.max(0, Math.round(baseCalculatedSalary + finalOTAmount - manualDeductionAmount));
 
-      // ✅ FIX: Default fallback ko "Pending" kar diya taaki bina update kiye koi Paid na ho
       const cachedStatus = statusMap[emp.employeeId] || statusMap[cleanId] || statusMap[upperId];
       let paymentStatus = cachedStatus || summary.paymentStatus || "Pending";
 
@@ -11963,9 +11961,13 @@ if (activeIncrements.length > 0) {
         summary.statusUpdatedAt || summary.updatedAt ||
         statusTimeMap[emp.employeeId] || statusTimeMap[cleanId] || statusTimeMap[upperId] || null;
 
+      // ✅ FIX: LOP Days bhi 9 halfDays ke hisaab se sahi calculate hoga
       const lopDays = Math.max(0, daysInMonth - (payablePresentDays + usedWeekOffs + totalCompOffDays + holidayCount));
       const lopAmount = Math.round(lopDays * dailyRate);
+      
+      // ✅ FIX: Half Day Deduction ab (9 * 0.5) = 4.5 days ka hoga
       const halfDayDeduction = Math.round(halfDays * 0.5 * dailyRate);
+      
       const gmcAmount = emp.gmc || emp.gmcAmount || 0;
       const profTax = emp.ptax || emp.profTax || 0;
       const otherDeductions = emp.otherDeductions || 0;
@@ -11983,8 +11985,8 @@ if (activeIncrements.length > 0) {
         month,
 
         presentDays,
-        halfDayWorking: halfDays,
-        workingDays: totalWorkingDays,
+        halfDayWorking: halfDays,       // ✅ Ab yahan 9 aayega (pehle 4.5 aata tha)
+        workingDays: totalWorkingDays,  // ✅ Salary ke liye 0.5 count hoga (total days me)
         totalWorkingDays,
         fullDayNotWorking: summary.fullDayNotWorking ?? 0,
         overTimeHours: totalOTHours,
@@ -12228,7 +12230,6 @@ if (activeIncrements.length > 0) {
             isHidden: emp.isHidden,
             hidden: emp.hidden,
             salaryIncrements: emp.salaryIncrements || [],
-            // ✅ FIX: Yahan bhi default "Pending" kar diya
             paymentStatus: summary.paymentStatus || "Pending",
             invoiceUrl: `${req.protocol}://${req.get('host')}/api/attendancesummary/download-invoice/${emp.employeeId}?month=${month}`,
           };
@@ -12250,7 +12251,6 @@ if (activeIncrements.length > 0) {
     res.status(500).json({ success: false, message: error.message });
   }
 };
-
 
 // ── Lightweight in-memory cache (no external dependency) ──
 const summaryCache = (() => {
@@ -12584,12 +12584,20 @@ exports.getSummaryPageData = async (req, res) => {
         else if (dayType === 'half') halfDays++;
         totalHours += maxHours;
 
+        // ✅ EXACT LATE LOGIC UPDATE: 10:05 tak allowed, 10:06 se late
         if (bestRec?.checkInTime) {
           const checkIn = new Date(bestRec.checkInTime);
           const shiftStart = new Date(checkIn);
           shiftStart.setHours(dayTimings.startHour, dayTimings.startMinute, 0, 0);
-          if ((checkIn - shiftStart) / 60000 > 15) lateDays++;
+          
+          const graceTime = new Date(shiftStart.getTime() + 5 * 60000); 
+          
+          if (checkIn > graceTime) {
+            lateDays++;
+          }
         }
+        // ✅ UPDATE END
+
         if (bestRec && (bestRec.reason === 'Onsite' || bestRec.onsite)) onsiteDays++;
         if (bestRec?.reason === 'Work From Home') remoteDays++;
         const ot = maxHours - dayShiftHrs;
@@ -12672,6 +12680,21 @@ exports.getSummaryPageData = async (req, res) => {
       };
     });
 
+    // ✅ NAYA CODE: STATS CARDS KI VALUES CALCULATE KARNE KE LIYE ──
+    const totalOnsite = enrichedEmployees.reduce((acc, curr) => acc + curr.onsiteDays, 0);
+    const totalLateDays = enrichedEmployees.reduce((acc, curr) => acc + curr.lateDays, 0);
+    const totalOvertimeHours = enrichedEmployees.reduce((acc, curr) => acc + curr.overTimeHours, 0);
+    
+    // Average work days = Total working days / Total employees
+    const totalWorkingDaysSum = enrichedEmployees.reduce((acc, curr) => acc + curr.workingDays, 0);
+    const avgWorkDays = enrichedEmployees.length > 0 ? (totalWorkingDaysSum / enrichedEmployees.length).toFixed(1) : 0;
+
+    // Overtime ko "37h 7m" format mein badalna
+    const otHours = Math.floor(totalOvertimeHours);
+    const otMins = Math.round((totalOvertimeHours % 1) * 60);
+    const totalOvertimeFormatted = `${otHours}h ${otMins}m`;
+    // ✅ NAYA CODE END ──
+
     // ── ✅ Performers sirf tab jab maanga ho (heavy section) ──
     let topPerformers = [], allPerformers = [];
     if (includePerformers === 'true') {
@@ -12702,7 +12725,7 @@ exports.getSummaryPageData = async (req, res) => {
       success: true,
       month: targetMonth,
       meta: {
-        totalEmployees,                         // ✅ total count
+        totalEmployees,
         page: pageNum,
         limit: pageSize,
         totalPages: Math.ceil(totalEmployees / pageSize),
@@ -12712,6 +12735,15 @@ exports.getSummaryPageData = async (req, res) => {
         holidays: holidaysInMonth.length,
         departments: [...new Set(employees.map(e => e.department).filter(Boolean))].sort(),
         designations: [...new Set(employees.map(e => e.role || e.designation).filter(Boolean))].sort(),
+        
+        // ✅ STATS CARD OBJECT YAHAN ADD KIYA GAYA HAI
+        stats: {
+          totalEmployees: totalEmployees,
+          avgWorkDays: avgWorkDays,
+          totalOnsite: totalOnsite,
+          totalLateDays: totalLateDays,
+          totalOvertime: totalOvertimeFormatted,
+        }
       },
       employees: enrichedEmployees,
       topPerformers,
@@ -14194,9 +14226,9 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
           presentDates.push(dateKey);
           totalWorkingDays += 1;
         } else if (hoursWorked >= dayShiftHours * 0.4) {
-          halfDays += 0.5;
+          halfDays++; // ✅ Direct 1 badha rahe hain (0.5 nahi)
           halfDayDates.push(dateKey);
-          totalWorkingDays += 0.5;
+          totalWorkingDays += 0.5; // ✅ Working days me 0.5 hi count hoga
         }
       }
     }
@@ -14396,9 +14428,9 @@ exports.getSingleEmployeePayrollData = async (req, res) => {
 
       presentDays,
       halfDays,
-      halfDayWorking: halfDays,
+      halfDayWorking: halfDays,      // ✅ Ab yahan 9 aayega
       totalWorkingDays,
-      workingDays: totalWorkingDays,
+      workingDays: totalWorkingDays, // ✅ Salary ke liye 0.5 count hoga
       fullDayNotWorking: 0,
       overTimeHours: totalOTHours,
       overTimeHoursFormatted: formattedOTHours,
@@ -14581,7 +14613,6 @@ exports.downloadInvoicePDF = async (req, res) => {
     res.status(500).json({ success: false, message: error.message });
   }
 };
-
 
 
 exports.getPayrollDashboardStats = async (req, res) => {
@@ -14987,7 +15018,7 @@ exports.getPayrollDashboardStats = async (req, res) => {
       month === currentMonthIST ? todayKey : `${month}-01`;
 
     const timingCache = {};
-const getShiftTimings = (employeeId, empDoc, dateKey = null) => {
+    const getShiftTimings = (employeeId, empDoc, dateKey = null) => {
       const effectiveDateKey =
         typeof dateKey === "string" && dateKey.length >= 10
           ? dateKey.slice(0, 10)
