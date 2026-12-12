@@ -7469,9 +7469,20 @@ const computeSalaryForMonth = async (employee, month, allLeaves, allHolidays, al
 // ✅ SINGLE EXPORTED API
 // ============================================
 
-
 const getEmployeeSalarySummary = async (req, res) => {
   try {
+    // ✅ YEH FUNCTION MISSING THA, ISLIYE ERROR AA RAHA THA
+    const calculateShiftDayType = (hours, shiftHours) => {
+      if (hours <= 0) return "absent";
+      const fullDayMin = shiftHours >= 9 ? (shiftHours - 0.5) * 60 : shiftHours * 60 * 0.90;
+      const halfDayMin = shiftHours * 60 * 0.50;
+      const totalMin = Math.round(hours * 60);
+      
+      if (totalMin >= fullDayMin) return "full";
+      if (totalMin >= halfDayMin) return "half";
+      return "absent";
+    };
+
     const { id } = req.params;
     const { month } = req.query;
 
@@ -7490,7 +7501,7 @@ const getEmployeeSalarySummary = async (req, res) => {
     
     const empIdStr = String(employee.employeeId);
 
-    // ---------- 2. Models & Imports (Same as Single API) ----------
+    // ---------- 2. Models & Imports ----------
     const Attendance = require("../models/Attendance");
     const Leave = require("../models/Leave");
     const Holiday = require("../models/Holiday");
@@ -7498,7 +7509,6 @@ const getEmployeeSalarySummary = async (req, res) => {
     const ClaimedOT = require("../models/ClaimedOT");
     const Shift = require("../models/Shift");
 
-    // Parallel fetch ALL necessary data (same as single API)
     const [
       allShifts,
       allLeaves,
@@ -7527,7 +7537,7 @@ const getEmployeeSalarySummary = async (req, res) => {
       })()
     ]);
 
-    // ✅✅ DEPARTMENT-WISE HOLIDAY FILTER
+    // ✅ DEPARTMENT-WISE HOLIDAY FILTER
     const empDept = (employee.department || "").trim().toLowerCase();
     const myHolidays = allHolidays.filter((h) => {
       let depts = [];
@@ -7545,7 +7555,7 @@ const getEmployeeSalarySummary = async (req, res) => {
       return depts.some((d) => d.toLowerCase().trim() === empDept);
     });
 
-    // Setup months array (same as before)
+    // Setup months array
     let months = [];
     if (requestedMonth) {
       months = [requestedMonth];
@@ -7818,7 +7828,6 @@ const getEmployeeSalarySummary = async (req, res) => {
       const endDate = new Date(year, monthNum, 0, 23, 59, 59, 999);
       const daysInMonth = new Date(year, monthNum, 0).getDate();
 
-      // Fetch month specific data
       const [attendanceRecords, approvedOTClaims] = await Promise.all([
         Attendance.find({ employeeId: empIdStr, checkInTime: { $gte: startDate, $lte: endDate } }).lean(),
         (async () => {
@@ -7838,8 +7847,59 @@ const getEmployeeSalarySummary = async (req, res) => {
 
       const weekOffPerMonth = employee.weekOffPerMonth || 4;
       const weekOffDateSet = new Set(weekOffDates);
+      const monthPrefix = `${year}-${String(monthNum).padStart(2, "0")}`;
 
-      // Attendance Map
+      // ✅ EXACT BULK: Group attendance by date (Array of records)
+      const attendanceByDate = {};
+      attendanceRecords.forEach((rec) => {
+        if (!rec.checkInTime) return;
+        const dk = formatDateLocal(rec.checkInTime);
+        (attendanceByDate[dk] ??= []).push(rec);
+      });
+
+      let presentDays = 0, halfDays = 0, totalWorkingDays = 0, lateDays = 0;
+      let totalOT = 0;
+
+      for (const dateKey in attendanceByDate) {
+        if (!dateKey.startsWith(monthPrefix)) continue;
+        
+        const recs = attendanceByDate[dateKey];
+        const dayTimings = getShiftTimings(empIdStr, dateKey, m);
+        const dayShiftHrs = getShiftHours(empIdStr, dateKey, m);
+
+        let maxHours = 0, bestRec = recs[0];
+        for (const r of recs) {
+          const h = r.totalHours || r.hours || 0;
+          if (h >= maxHours) { maxHours = h; bestRec = r; }
+        }
+
+        const type = calculateShiftDayType(maxHours, dayShiftHrs);
+
+        if (type === "full") { 
+          presentDays++; 
+          totalWorkingDays += 1; 
+        } else if (type === "half") { 
+          halfDays++; 
+          totalWorkingDays += 0.5; 
+        }
+
+        // Late Logic
+        if (bestRec?.checkInTime) {
+          const checkIn = new Date(bestRec.checkInTime);
+          const shiftStart = new Date(checkIn);
+          shiftStart.setHours(dayTimings.startHour, dayTimings.startMinute, 0, 0);
+          
+          const graceTime = new Date(shiftStart.getTime() + 5 * 60000); 
+          if (checkIn > graceTime) {
+            lateDays++;
+          }
+        }
+
+        const ot = maxHours - dayShiftHrs;
+        if (ot > 0.5) totalOT += ot;
+      }
+
+      // attendance map (for weekoff/holiday logic)
       const attendanceMap = new Map();
       attendanceRecords.forEach((rec) => {
         if (!rec.date && !rec.checkInTime) return;
@@ -7847,7 +7907,9 @@ const getEmployeeSalarySummary = async (req, res) => {
         let hours = 0;
         if (rec.totalHours && parseFloat(rec.totalHours) > 0) hours = parseFloat(rec.totalHours);
         else if (rec.workingHours && parseFloat(rec.workingHours) > 0) hours = parseFloat(rec.workingHours);
-        else if (rec.checkInTime && rec.checkOutTime) hours = (new Date(rec.checkOutTime) - new Date(rec.checkInTime)) / (1000 * 60 * 60);
+        else if (rec.checkInTime && rec.checkOutTime) {
+          hours = (new Date(rec.checkOutTime) - new Date(rec.checkInTime)) / (1000 * 60 * 60);
+        }
         if (hours > 0) attendanceMap.set(dateKey, (attendanceMap.get(dateKey) || 0) + hours);
       });
 
@@ -7860,7 +7922,7 @@ const getEmployeeSalarySummary = async (req, res) => {
           leaveDateSet.add(formatDateLocal(d));
         }
       });
-      const isLeaveDay = (date) => leaveDateSet.has(formatDateLocal(date));
+      const isLeaveDay = (dateKey) => leaveDateSet.has(dateKey);
 
       // Holidays Map
       const holidayDateSet = new Set();
@@ -7874,8 +7936,11 @@ const getEmployeeSalarySummary = async (req, res) => {
         }
       });
 
-      // Week Off Split
-      const allWeekOffDates = [];
+      // Week Off Split (EXACT BULK LOGIC)
+      let rawUsedWeekOffs = 0;
+      let workedOnWeekOff = 0;
+      
+      const allWeekOffDates = []; // ✅ Yahan define kar diya gaya hai jo missing tha
       const firstDay = new Date(year, monthNum - 1, 1);
       const lastDay = new Date(year, monthNum, 0);
       for (let d = new Date(firstDay); d <= lastDay; d.setDate(d.getDate() + 1)) {
@@ -7883,93 +7948,44 @@ const getEmployeeSalarySummary = async (req, res) => {
         if (weekOffDateSet.has(dateKey)) allWeekOffDates.push(dateKey);
       }
 
-      const usedWeekOffDates = [];
-      const workedOnWeekOffDates = [];
-      allWeekOffDates.forEach((dateKey) => {
-        const hoursWorked = attendanceMap.get(dateKey);
-        if (isLeaveDay(new Date(dateKey + "T00:00:00"))) usedWeekOffDates.push(dateKey);
-        else if (hoursWorked !== undefined && hoursWorked > 0) workedOnWeekOffDates.push(dateKey);
-        else usedWeekOffDates.push(dateKey);
+      Array.from(weekOffDateSet).forEach((dk) => {
+        if (!dk.startsWith(monthPrefix)) return;
+        const dayRecs = attendanceByDate[dk] || [];
+        const hrs = dayRecs.reduce((s, r) => s + (r.totalHours || r.hours || 0), 0);
+
+        if (isLeaveDay(dk)) rawUsedWeekOffs++;
+        else if (hrs > 0) workedOnWeekOff++;
+        else rawUsedWeekOffs++;
       });
 
-      // Daily Loop
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
-      let presentDays = 0, halfDays = 0, leavesCount = 0, totalWorkingDays = 0;
-      const presentDates = [], halfDayDates = [], leaveDatesArr = [];
-
-      for (let d = new Date(firstDay); d <= lastDay; d.setDate(d.getDate() + 1)) {
-        const dateKey = formatDateLocal(d);
-        const checkDate = new Date(d);
-        checkDate.setHours(0, 0, 0, 0);
-        if (checkDate > today) continue;
-
-        if (isLeaveDay(d)) {
-          leavesCount++;
-          leaveDatesArr.push(dateKey);
-          continue;
-        }
-        const hoursWorked = attendanceMap.get(dateKey);
-        if (hoursWorked !== undefined && hoursWorked > 0) {
-          const dayShiftHours = getShiftHours(empIdStr, dateKey, m);
-          if (hoursWorked >= dayShiftHours * 0.8) {
-            presentDays++;
-            presentDates.push(dateKey);
-            totalWorkingDays += 1;
-          } else if (hoursWorked >= dayShiftHours * 0.4) {
-            halfDays++; // ✅ Direct 1 (9 half days = 9)
-            halfDayDates.push(dateKey);
-            totalWorkingDays += 0.5; // ✅ Working days me 0.5
-          }
-        }
-      }
-
-      const weekOffDatesInMonth = allWeekOffDates.length;
+      const weekOffDatesInMonth = Array.from(weekOffDateSet).filter((dk) => dk.startsWith(monthPrefix)).length;
       const weekOffCap = weekOffDatesInMonth > 0 ? weekOffDatesInMonth : (weekOffPerMonth || 4);
       const weekOffDivisor = weekOffCap === 5 ? 4 : 5;
+      
       let earnedWeekOffs = Math.floor(totalWorkingDays / weekOffDivisor);
       earnedWeekOffs = Math.min(earnedWeekOffs, weekOffCap);
 
-      const rawUsedWeekOffs = usedWeekOffDates.length;
       const usedWeekOffs = Math.min(rawUsedWeekOffs, earnedWeekOffs);
       const unearnedAbsentDays = Math.max(0, rawUsedWeekOffs - earnedWeekOffs);
-      const workedOnWeekOff = workedOnWeekOffDates.length;
-      const carryForwardWeekOffs = workedOnWeekOff;
 
-      // Weekly Breakdown
-      const weeklyBreakdown = [];
-      let currentWeekStart = new Date(firstDay);
-      while (currentWeekStart.getDay() !== 1) currentWeekStart.setDate(currentWeekStart.getDate() - 1);
-      let weekNumber = 1;
-      while (currentWeekStart <= lastDay) {
-        const weekEnd = new Date(currentWeekStart);
-        weekEnd.setDate(weekEnd.getDate() + 6);
-        let weekPresent = 0, weekHalf = 0, weekLeaves = 0, weekOffsUsed = 0, weekOffsWorked = 0, daysInMonthInThisWeek = 0;
-        for (let d = new Date(currentWeekStart); d <= weekEnd; d.setDate(d.getDate() + 1)) {
-          if (d < firstDay || d > lastDay) continue;
-          daysInMonthInThisWeek++;
-          const dateKey = formatDateLocal(d);
-          if (weekOffDateSet.has(dateKey)) {
-            if (workedOnWeekOffDates.includes(dateKey)) weekOffsWorked++;
-            else weekOffsUsed++;
-            continue;
-          }
-          if (isLeaveDay(d)) { weekLeaves++; continue; }
-          const hoursWorked = attendanceMap.get(dateKey);
-          if (hoursWorked !== undefined && hoursWorked > 0) {
-            const dayShiftHours = getShiftHours(empIdStr, dateKey, m);
-            if (hoursWorked >= dayShiftHours * 0.8) weekPresent++;
-            else if (hoursWorked >= dayShiftHours * 0.4) weekHalf += 0.5;
-          }
-        }
-        weeklyBreakdown.push({
-          weekNumber, daysInMonth: daysInMonthInThisWeek, presentDays: weekPresent, halfDays: weekHalf, leaves: weekLeaves, weekOffDays: weekOffsUsed, effectiveWorkingDays: Math.round((weekPresent + weekHalf + weekLeaves) * 10) / 10, isEligibleForWeekoff: (weekPresent + weekHalf) > 0,
-        });
-        currentWeekStart.setDate(currentWeekStart.getDate() + 7);
-        weekNumber++;
-      }
+      // Holiday count
+      let holidayCount = 0;
+      holidayDateSet.forEach((dateKey) => {
+        if (attendanceMap.has(dateKey) && attendanceMap.get(dateKey) > 0) return;
+        if (weekOffDateSet.has(dateKey)) return;
+        if (leaveDateSet.has(dateKey)) return;
+        const checkDate = new Date(dateKey + "T00:00:00");
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+        if (checkDate > today) return;
+        holidayCount++;
+      });
 
-      // Salary Calc
+      const compOffDays = allCompOffs.reduce((s, c) => s + (c.count || 1), 0);
+      const compOffAmount = compOffDays * (employee.salaryPerMonth / daysInMonth);
+
+      const payablePresentDays = presentDays + halfDays * 0.5;
+      
       let salaryForMonth = employee.salaryPerMonth || 0;
       const activeIncrements = (employee.salaryIncrements || []).filter((inc) => inc.isActive !== false);
       if (activeIncrements.length > 0) {
@@ -7985,40 +8001,17 @@ const getEmployeeSalarySummary = async (req, res) => {
       const dailyRate = salaryForMonth > 0 ? salaryForMonth / daysInMonth : 0;
       const originalSalary = activeIncrements.length > 0 ? [...activeIncrements].sort((a, b) => new Date(a.effectiveFrom) - new Date(b.effectiveFrom))[0].oldSalaryPerMonth ?? 0 : employee.salaryPerMonth || 0;
 
-      // Holiday count
-      let holidayCount = 0;
-      holidayDateSet.forEach((dateKey) => {
-        if (attendanceMap.has(dateKey) && attendanceMap.get(dateKey) > 0) return;
-        if (weekOffDateSet.has(dateKey)) return;
-        if (leaveDateSet.has(dateKey)) return;
-        const checkDate = new Date(dateKey + "T00:00:00");
-        if (checkDate > today) return;
-        holidayCount++;
-      });
-
-      const compOffDays = allCompOffs.reduce((s, c) => s + (c.count || 1), 0);
-      const compOffAmount = compOffDays * dailyRate;
-
-      const payablePresentDays = presentDays + halfDays * 0.5;
-      const effectivePaidDays = Math.min(payablePresentDays + usedWeekOffs + compOffDays + holidayCount, daysInMonth);
-      
       let baseCalculatedSalary = 0;
       if (salaryForMonth > 0 && daysInMonth > 0) {
-        if (presentDays === 0 && halfDays === 0 && usedWeekOffs === 0 && compOffDays === 0 && holidayCount === 0) baseCalculatedSalary = 0;
-        else baseCalculatedSalary = Math.round(effectivePaidDays * dailyRate);
+        if (presentDays === 0 && halfDays === 0 && usedWeekOffs === 0 && compOffDays === 0 && holidayCount === 0) {
+          baseCalculatedSalary = 0;
+        } else {
+          const effectivePaidDaysRaw = payablePresentDays + usedWeekOffs + compOffDays + holidayCount;
+          baseCalculatedSalary = Math.round(Math.min(effectivePaidDaysRaw, daysInMonth) * dailyRate);
+        }
       }
 
-      // OT Calc
-      let totalOTHours = 0;
-      attendanceRecords.forEach((rec) => {
-        let hoursWorked = 0;
-        if (rec.hours) hoursWorked = parseFloat(rec.hours);
-        else if (rec.totalHours) hoursWorked = parseFloat(rec.totalHours);
-        else if (rec.checkInTime && rec.checkOutTime) hoursWorked = (new Date(rec.checkOutTime) - new Date(rec.checkInTime)) / (1000 * 60 * 60);
-        const recDateKey = formatDateLocal(rec.date || rec.checkInTime);
-        const otShiftHours = getShiftHours(empIdStr, recDateKey, m);
-        if (hoursWorked > otShiftHours) totalOTHours += hoursWorked - otShiftHours;
-      });
+      let totalOTHours = totalOT;
       totalOTHours = Number(totalOTHours.toFixed(2));
       const formattedOTHours = `${Math.floor(totalOTHours)}h ${Math.round((totalOTHours - Math.floor(totalOTHours)) * 60)}m`;
 
@@ -8037,7 +8030,6 @@ const getEmployeeSalarySummary = async (req, res) => {
       // Leaves Breakdown
       const leavesBreakdown = { CL: 0, SL: 0, EL: 0, COFF: 0, LOP: 0, Other: 0, leaveDetails: [] };
       allLeaves.filter(l => String(l.employeeId) === empIdStr).forEach((l) => {
-        // ... (leaves breakdown logic same as single)
         const lType = (l.leaveType || "Other").toLowerCase();
         const s = new Date(l.startDate);
         const e = new Date(l.endDate);
@@ -8048,7 +8040,10 @@ const getEmployeeSalarySummary = async (req, res) => {
         leavesBreakdown.leaveDetails.push({ type: l.leaveType || "Other", startDate: l.startDate, endDate: l.endDate, days, reason: l.reason || "", status: l.status || "pending" });
       });
 
+      const leavesCount = leavesBreakdown.CL + leavesBreakdown.SL + leavesBreakdown.EL + leavesBreakdown.COFF + leavesBreakdown.LOP + leavesBreakdown.Other;
+
       // Month Flags
+      const today = new Date();
       const todayMonth = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}`;
       const isHistoricalMonth = m < todayMonth;
       const isCurrentMonth = m === todayMonth;
@@ -8063,6 +8058,10 @@ const getEmployeeSalarySummary = async (req, res) => {
       const defaultTimings = getShiftTimings(empIdStr, null, m);
       const resolvedDefault = resolveAssignmentForDateGlobal(shiftMap[empIdStr], `${m}-01`);
 
+      const lopDays = Math.max(0, daysInMonth - (payablePresentDays + usedWeekOffs + compOffDays + holidayCount));
+      const lopAmount = Math.round(lopDays * dailyRate);
+      const halfDayDeduction = Math.round(halfDays * 0.5 * dailyRate);
+
       records.push({
         month: m,
         monthFormatted,
@@ -8076,6 +8075,7 @@ const getEmployeeSalarySummary = async (req, res) => {
         fullDayNotWorking: 0,
         overTimeHours: totalOTHours,
         overTimeHoursFormatted: formattedOTHours,
+        lateDays,
 
         weekOffs: usedWeekOffs,
         earnedWeekOffs,
@@ -8085,7 +8085,6 @@ const getEmployeeSalarySummary = async (req, res) => {
         totalWeekOffDays: allWeekOffDates.length,
         weekOffDates,
         weekOffDay: employee.weekOffDay || "Sunday",
-        weeklyBreakdown,
 
         salaryPerMonth: salaryForMonth,
         originalSalary,
@@ -8110,12 +8109,14 @@ const getEmployeeSalarySummary = async (req, res) => {
         compOffUsed: 0,
         compOffBalance: compOffDays,
         totalLeaves: leavesCount,
-        lopDays: unearnedAbsentDays,
+        lopDays,
+        lopAmount,
+        halfDayDeduction,
         leavesBreakdown,
 
         expectedWorkingDays: totalWorkingDays,
         payablePresentDays,
-        carryForwardDays: carryForwardWeekOffs,
+        carryForwardDays: workedOnWeekOff,
 
         includeWeekOffInSalary,
         isHistoricalMonth,
