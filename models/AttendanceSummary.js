@@ -85,6 +85,10 @@ const AttendanceSummarySchema = new mongoose.Schema({
 
   overTimeHours: { type: Number, default: 0 }, // 👈 OT
   paymentStatus: { type: String, default: "Pending" },
+  isProceeded: {
+  type: Boolean,
+  default: false
+},
 
   fromDate: { type: Date },
   toDate: { type: Date },
