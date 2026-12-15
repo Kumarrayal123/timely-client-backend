@@ -6785,7 +6785,6 @@ router.get("/consultation-validity", async (req, res) => {
     return res.status(500).json({ success: false, free: false, message: error.message });
   }
 });
-
 router.post("/book", async (req, res) => {
   try {
     const {
@@ -6868,8 +6867,23 @@ router.post("/book", async (req, res) => {
       // ===== ✅ OFFER APPLIED =====
       offerApplied,
       validity, // ✅ NEW: doctor ki validity (e.g. "3 days")
-      addedBy // ✅ NEW FIELD ADD KIYA
+      addedBy, // ✅ NEW FIELD ADD KIYA
+
+      // ===== ✅ REGISTRATION DATE/TIME (backdate registration) =====
+      createdAt: reqCreatedAt,
+      bookedAt: reqBookedAt,
+      registrationDate: reqRegistrationDate,
     } = req.body;
+
+    // ✅ Frontend ne registration date bheji ho to wahi use hogi (galat / future date ignore => abhi ka time)
+    const regDate = (() => {
+      const raw = reqCreatedAt || reqBookedAt || reqRegistrationDate;
+      if (!raw) return null;
+      const d = new Date(raw);
+      if (isNaN(d.getTime())) return null;
+      if (d.getTime() > Date.now() + 5 * 60 * 1000) return null;
+      return d;
+    })();
 
     console.log("📥 Booking request received (NO VALIDATION MODE)");
     console.log("🔍 Frontend financials:", {
@@ -7324,7 +7338,8 @@ router.post("/book", async (req, res) => {
       notes: notes || "",
       addedBy: addedBy || { name: "N/A", empId: "" },
       status: "confirmed",
-      bookedAt: new Date(),
+      bookedAt: regDate || new Date(),               // ✅ registration date
+      ...(regDate ? { createdAt: regDate } : {}),     // ✅ createdAt bhi wahi
       isOP: isOP || false,
       partnerPaymentStatus: "Due",
     };
@@ -8706,6 +8721,82 @@ const itemNetAmount = (price, discount, discountType) => {
 
 
 
+// ===== ✅ PAYMENT HISTORY (har payment ka alag record: 50 Online + 50 Cash) =====
+// DB ke purane item se history leta hai, aur sirf naya extra amount naye mode me jodta hai.
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+const cleanMode = (m) => {
+  const v = String(m || "").trim();
+  return v.toLowerCase() === "n/a" ? "" : v;
+};
+const paidOf = (item) => {
+  const paid = Number(item?.paidAmount) || 0;
+  if (paid > 0 || item?.paymentStatus !== "Paid") return round2(paid);
+  const price = Number(item.price) || 0;
+  const d = Number(item.discount) || 0;
+  return round2(Math.max(0, price - (item.discountType === "%" ? (price * d) / 100 : d)));
+};
+
+const attachPaymentHistory = (newItems, oldItems) => {
+  const olds = (Array.isArray(oldItems) ? oldItems : []).map((o) => (o?.toObject ? o.toObject() : o));
+  const used = new Set();
+  const matches = new Array(newItems.length);
+  const tests = [
+    (o, n, i, j) => i === j && o.name === n.name,
+    (o, n) => o.name === n.name && Number(o.price) === Number(n.price),
+    (o, n) => o.name === n.name,
+  ];
+  tests.forEach((test) => {
+    newItems.forEach((n, i) => {
+      if (matches[i]) return;
+      const j = olds.findIndex((o, idx) => !used.has(idx) && test(o, n, i, idx));
+      if (j >= 0) { used.add(j); matches[i] = olds[j]; }
+    });
+  });
+
+  newItems.forEach((item, i) => {
+    const old = matches[i];
+    let history = [];
+    if (old?.payments?.length) {
+      history = old.payments.map((p) => ({
+        amount: round2(p.amount), mode: p.mode || "", transactionId: p.transactionId || "", paidAt: p.paidAt,
+      }));
+    } else if (old && paidOf(old) > 0) {
+      // purana data (history nahi thi): jo paid tha wo apne purane mode me ek record
+      history = [{
+        amount: paidOf(old), mode: cleanMode(old.paymentMode),
+        transactionId: old.transactionId || "", paidAt: old.addedAt || null,
+      }];
+    }
+
+    const mode = cleanMode(item.paymentMode);
+    const paid = paidOf(item);
+    const total = round2(history.reduce((s, p) => s + p.amount, 0));
+
+    if (paid > total) {
+      history.push({ amount: round2(paid - total), mode, transactionId: item.transactionId || "", paidAt: new Date() });
+    } else if (paid < total) {
+      let extra = round2(total - paid);
+      while (extra > 0 && history.length) {
+        const last = history[history.length - 1];
+        const cut = Math.min(last.amount, extra);
+        last.amount = round2(last.amount - cut);
+        extra = round2(extra - cut);
+        if (last.amount <= 0) history.pop();
+      }
+    } else if (history.length === 1 && mode) {
+      // sirf ek hi payment hai aur mode badla = galti sudhari gayi
+      history[0].mode = mode;
+      history[0].transactionId = /cash/i.test(mode) ? "" : (item.transactionId || history[0].transactionId);
+    }
+
+    item.payments = history;
+    const last = history[history.length - 1];
+    if (last?.mode) {
+      item.paymentMode = last.mode;
+      item.transactionId = last.transactionId;
+    }
+  });
+};
 
 router.put("/updateop/:bookingId", async (req, res) => {
   try {
@@ -8860,6 +8951,11 @@ router.put("/updateop/:bookingId", async (req, res) => {
         };
       })
       : [];
+    // ===== ✅ PAYMENT HISTORY ATTACH =====
+    attachPaymentHistory(normalizedServices, existing.serviceItems?.length ? existing.serviceItems : existing.services);
+    attachPaymentHistory(normalizedLabItems, existing.labItems);
+    attachPaymentHistory(normalizedMedicineItems, existing.medicineItems);
+
     // ===== COMPUTE FINANCIALS =====
     // Note: Total = Price - Discount
     const servicesTotal = normalizedServices.reduce((sum, s) => sum + svcNet(s), 0);
@@ -9045,7 +9141,6 @@ router.put("/updateop/:bookingId", async (req, res) => {
     return res.status(500).json({ success: false, message: error.message });
   }
 });
-
 
 
 

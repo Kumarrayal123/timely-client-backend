@@ -1,5 +1,11 @@
 const mongoose = require("mongoose");
 
+// ✅ NEW: har payment ka alag record (jaise ₹50 Online + ₹50 Cash)
+const paymentEntrySchema = new mongoose.Schema(
+  { amount: Number, mode: String, transactionId: String, paidAt: Date },
+  { _id: false }
+);
+
 const appointmentSchema = new mongoose.Schema(
   {
     // =============================================
@@ -200,7 +206,7 @@ const appointmentSchema = new mongoose.Schema(
     // =============================================
     paymentType: {
       type: String,
-      enum: ["cash", "online", "insurance", "card", ""],
+      enum: ["cash", "online", "insurance", "card", "due", ""],
     },
     paymentStatus: {
       type: String,
@@ -267,6 +273,7 @@ const appointmentSchema = new mongoose.Schema(
       category: { type: String },
       paymentMode: { type: String },
       paymentStatus: { type: String },
+      payments: [paymentEntrySchema],   // ✅ NEW
     }],
 
     medicineItems: [{
@@ -283,6 +290,7 @@ const appointmentSchema = new mongoose.Schema(
       paymentMode: String,
       paymentStatus: String,
       clearedDueAt: { type: Date, default: null },   // ✅ NAYA
+      payments: [paymentEntrySchema],   // ✅ NEW
     }],
 
     addedBy: {
@@ -342,6 +350,7 @@ const appointmentSchema = new mongoose.Schema(
         },
         addedAt: { type: Date, default: Date.now },
         clearedDueAt: { type: Date, default: null },   // ✅ NAYA
+        payments: [paymentEntrySchema],   // ✅ NEW
       }],
       default: []
     },
