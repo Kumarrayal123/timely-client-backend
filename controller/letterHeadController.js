@@ -17,14 +17,16 @@ const addLetterHead = async (req, res) => {
     
     const { name, isDefault } = req.body;
 
+    const defaultScope = req.clientId ? { clientId: req.clientId } : {};
     if (isDefault === 'true' || isDefault === true) {
-      await LetterHead.updateMany({}, { isDefault: false });
+      await LetterHead.updateMany(defaultScope, { isDefault: false });
     }
 
     const letterHead = await LetterHead.create({
       name: name || 'Letterhead',
       letterheadUrl,
-      isDefault: isDefault === 'true' || isDefault === true
+      isDefault: isDefault === 'true' || isDefault === true,
+      clientId: req.clientId || "SUPER_ADMIN"
     });
 
     res.status(201).json({
@@ -48,7 +50,9 @@ const addLetterHead = async (req, res) => {
 // 2. GET ALL LETTERHEADS
 const getAllLetterHeads = async (req, res) => {
   try {
-    const letterHeads = await LetterHead.find()
+    const filter = {};
+    if (req.clientId) filter.clientId = req.clientId;
+    const letterHeads = await LetterHead.find(filter)
       .sort({ isDefault: -1, createdAt: -1 });
 
     res.status(200).json({
@@ -81,8 +85,10 @@ const updateLetterHead = async (req, res) => {
     if (name) letterHead.name = name;
 
     if (isDefault === 'true' || isDefault === true) {
+      const defaultFilter = { _id: { $ne: req.params.id } };
+      if (req.clientId) defaultFilter.clientId = req.clientId;
       await LetterHead.updateMany(
-        { _id: { $ne: req.params.id } },
+        defaultFilter,
         { isDefault: false }
       );
       letterHead.isDefault = true;

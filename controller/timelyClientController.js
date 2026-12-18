@@ -5,6 +5,7 @@ const mongoose = require("mongoose");
 const TimelyClient = require("../models/TimelyClient");
 const TimelyBooking = require("../models/TimelyBooking");
 const TimelyPlan = require("../models/TimelyPlan");
+const { autoOnboardPaidClient } = require("./clientController");
 
 /* ══════════════════════════════════════════════
    1️⃣ ADD CLIENT
@@ -563,7 +564,25 @@ exports.bookPlan = async (req, res) => {
     booking.client = client._id;
     await booking.save();
 
-    /* 2.12 Response */
+    /* 2.12 Auto-onboard into Client schema with auto-generated password when PAID */
+    let onboardedClientResult = null;
+    if (String(booking.paymentStatus || "").toUpperCase() === "PAID") {
+      try {
+        onboardedClientResult = await autoOnboardPaidClient({
+          clientId: generatedClientId,
+          name: fullName,
+          mobile: mobileNumber,
+          companyName: organizationName || fullName,
+          city: address || "N/A",
+          email: workEmail,
+          paymentStatus: booking.paymentStatus,
+        });
+      } catch (onboardErr) {
+        console.error("autoOnboardPaidClient error:", onboardErr.message);
+      }
+    }
+
+    /* 2.13 Response */
     return res.status(200).json({
       success: true,
       step: "booking_completed",
@@ -573,6 +592,9 @@ exports.bookPlan = async (req, res) => {
         referralCode: booking.generatedReferralCode,
         name: booking.fullName,
         email: booking.workEmail,
+        ...(onboardedClientResult?.generatedPassword
+          ? { password: onboardedClientResult.generatedPassword }
+          : {}),
       },
       booking: {
         _id: booking._id,

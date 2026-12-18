@@ -11,6 +11,11 @@ const letterHeadSchema = new mongoose.Schema({
   isDefault: {
     type: Boolean,
     default: false
+  },
+  clientId: {
+    type: String,
+    default: "SUPER_ADMIN",
+    index: true
   }
 }, {
   timestamps: true

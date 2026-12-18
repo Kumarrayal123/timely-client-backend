@@ -950,6 +950,7 @@ const gbMatchesRevenueCategory = (b, revenueCategory) => {
 // narrow=true  -> table rows (search sirf Name/Phone/PID, + active / addedBy / referredBy)
 const gbBuildQuery = (q, narrow) => {
   const m = { isActive: { $ne: false } };
+  if (q.clientId) m.clientId = String(q.clientId).trim().toUpperCase();
   const {
     apptFrom, apptTo, regFrom, regTo, month, doctor, paymentType, paymentStatus,
     bookingType, search, timeFilter, phone,
@@ -1585,7 +1586,9 @@ router.get("/getallbookings", async (req, res) => {
 
     // ───────────── 1) DROPDOWN OPTIONS (light) ─────────────
     if (q.options === "true") {
-      const rows = await Appointment.find({ isActive: { $ne: false } })
+      const optFilter = { isActive: { $ne: false } };
+      if (req.clientId) optFilter.clientId = req.clientId;
+      const rows = await Appointment.find(optFilter)
         .select("slotDetails.doctorName slotDetails.doctorSpecialization doctorName doctorSpecialization referredByCustomer referredByDoctor addedBy.name addedBy.empId")
         .lean();
 
@@ -2560,6 +2563,7 @@ router.get("/getonlinebookings", async (req, res) => {
     // ───────────── 1) DROPDOWN OPTIONS (light) ─────────────
     if (q.options === "true") {
       const optionsFilter = { isActive: { $ne: false } };
+      if (req.clientId) optionsFilter.clientId = req.clientId;
       if (q.onlineOnly === "1") optionsFilter.isOP = { $ne: true };
       const rows = await Appointment.find(optionsFilter)
         .select("slotDetails.doctorName slotDetails.doctorSpecialization doctorName doctorSpecialization referredByCustomer referredByDoctor addedBy.name addedBy.empId")
@@ -2731,6 +2735,7 @@ router.get("/op-dashboard-stats", async (req, res) => {
 
     // ─── BUILD MONGO QUERY ───
     const mongoQuery = { isActive: { $ne: false } };
+    if (req.clientId) mongoQuery.clientId = req.clientId;
 
     // ... (Existing date filters code remains same) ...
     if (timeFilter && timeFilter !== "All" && !apptFrom && !apptTo && !month) {
@@ -4342,9 +4347,9 @@ router.post("/save-bank-credit", async (req, res) => {
 router.get("/getallinactivebookings", async (req, res) => {
   try {
     // ✅ Sirf INACTIVE bookings — latest created first
-    const bookings = await Appointment.find({
-      isActive: false, // ✅ sirf false wali
-    }).sort({ createdAt: -1 });
+    const inactiveFilter = { isActive: false };
+    if (req.clientId) inactiveFilter.clientId = req.clientId;
+    const bookings = await Appointment.find(inactiveFilter).sort({ createdAt: -1 });
 
     // ✅ Transform each booking — merge review total into finalPayable
     const transformedBookings = bookings.map((booking) => {
@@ -4593,9 +4598,9 @@ router.post("/save-bank-credit", async (req, res) => {
 router.get("/getallinactivebookings", async (req, res) => {
   try {
     // ✅ Sirf INACTIVE bookings — latest created first
-    const bookings = await Appointment.find({
-      isActive: false, // ✅ sirf false wali
-    }).sort({ createdAt: -1 });
+    const inactiveFilter = { isActive: false };
+    if (req.clientId) inactiveFilter.clientId = req.clientId;
+    const bookings = await Appointment.find(inactiveFilter).sort({ createdAt: -1 });
 
     // ✅ Transform each booking — merge review total into finalPayable
     const transformedBookings = bookings.map((booking) => {
@@ -4777,6 +4782,7 @@ router.post("/", async (req, res) => {
         endTime,
         ...(date ? { date } : { dayOfWeek: finalDayOfWeek })
       };
+      if (req.clientId) duplicateQuery.clientId = req.clientId;
 
       const existing = await AppointmentSlot.findOne(duplicateQuery);
       if (existing) {
@@ -4834,7 +4840,8 @@ router.post("/", async (req, res) => {
         purpose: purpose || "",
         notes: notes || "",
         paymentStatus: paymentStatus || "Pending",
-        isActive: true
+        isActive: true,
+        clientId: req.clientId || "SUPER_ADMIN"
       });
 
       await newSlot.save();
@@ -4915,6 +4922,7 @@ router.post("/", async (req, res) => {
         endTime,
         ...(date ? { date } : { dayOfWeek: finalDayOfWeek })
       };
+      if (req.clientId) duplicateQuery.clientId = req.clientId;
       const existing = await AppointmentSlot.findOne(duplicateQuery).select(
         "_id slotId"
       );
@@ -4946,6 +4954,7 @@ router.post("/", async (req, res) => {
 
       toInsert.push({
         slotId,
+        clientId: req.clientId || "SUPER_ADMIN",
         doctorId: doctorKey,
         doctorName: doctorName || "General OP Doctor",
         doctorSpecialization: doctorSpecialization || "",
@@ -4970,7 +4979,8 @@ router.post("/", async (req, res) => {
         purpose: purpose || "",
         notes: notes || "",
         paymentStatus: paymentStatus || "Pending",
-        isActive: true
+        isActive: true,
+        clientId: req.clientId || "SUPER_ADMIN"
       });
     }
 
@@ -7342,6 +7352,7 @@ router.post("/book", async (req, res) => {
       ...(regDate ? { createdAt: regDate } : {}),     // ✅ createdAt bhi wahi
       isOP: isOP || false,
       partnerPaymentStatus: "Due",
+      clientId: req.clientId || "SUPER_ADMIN",
     };
 
     const bookedAppointment = new Appointment(appointmentData);
@@ -8153,6 +8164,7 @@ router.post("/book-online", onlineUploadFields, async (req, res) => {
       status: "confirmed",
       bookedAt: new Date(),
       partnerPaymentStatus: "Due",
+      clientId: req.clientId || "SUPER_ADMIN",
     };
 
     const bookedAppointment = new Appointment(appointmentData);

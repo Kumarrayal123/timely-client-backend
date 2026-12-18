@@ -20,6 +20,7 @@ const revenueTargetSchema = new mongoose.Schema(
     },
     diff: { type: Number, default: 0 },
     savedAt: { type: Date, default: Date.now },
+    clientId: { type: String, default: "SUPER_ADMIN", index: true },
   },
   { timestamps: true }
 );

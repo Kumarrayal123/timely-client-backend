@@ -27,7 +27,9 @@ exports.getRevenueTarget = async (req, res) => {
 
     // ✅ Agar month/year dono nahi hain → SAARE targets return karo
     if (!month && !year) {
-      const targets = await RevenueTarget.find({}).sort({ year: -1, month: -1 });
+      const filter = {};
+      if (req.clientId) filter.clientId = req.clientId;
+      const targets = await RevenueTarget.find(filter).sort({ year: -1, month: -1 });
       return res.status(200).json({
         success: true,
         targets,
@@ -53,10 +55,12 @@ exports.getRevenueTarget = async (req, res) => {
       });
     }
 
-    const targets = await RevenueTarget.find({
+    const targetFilter = {
       month: monthNum,
       year: yearNum,
-    });
+    };
+    if (req.clientId) targetFilter.clientId = req.clientId;
+    const targets = await RevenueTarget.find(targetFilter);
 
     if (!targets || targets.length === 0) {
       return res.status(200).json({
@@ -112,12 +116,14 @@ exports.saveRevenueTarget = async (req, res) => {
     const VALID_CATEGORIES = ["clinic", "lab", "clinicPharmacy", "wPharmacy", "retailPharmacy"];
     const categoryKey = category && VALID_CATEGORIES.includes(category) ? category : "clinic";
 
+    const clientScope = req.clientId || "SUPER_ADMIN";
     const target = await RevenueTarget.findOneAndUpdate(
-      { month: monthNum, year: yearNum, category: categoryKey },
+      { month: monthNum, year: yearNum, category: categoryKey, clientId: clientScope },
       {
         month: monthNum,
         year: yearNum,
         category: categoryKey,
+        clientId: clientScope,
         amount: amountNum,
         footFall: footFallNum,
         savedAt: new Date(),
