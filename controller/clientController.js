@@ -352,7 +352,9 @@
 const crypto = require("crypto");
 const Client = require("../models/Client");
 const Counter = require("../models/Counter");
-
+const PricingPlan = require("../models/PricingPlan");
+const PricingCoupon = require("../models/PricingCoupon");
+const PricingOrder = require("../models/PricingOrder");
 /** Generate a random alphanumeric password of the given length. */
 const generateRandomPassword = (length = 8) => {
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
@@ -724,6 +726,9 @@ const autoOnboardPaidClient = async ({
 // @desc    Client login (email OR clientId) — treats client as admin
 // @route   POST /api/client-auth/login
 // @access  Public
+
+
+
 const loginClient = async (req, res) => {
   try {
     const { email, clientId, password } = req.body;
@@ -802,6 +807,319 @@ const loginClient = async (req, res) => {
   }
 };
 
+
+
+
+const getMyPlan = async (req, res) => {
+  try {
+    const rawClientId =
+      req.params.clientId ||
+      req.query.clientId ||
+      req.body?.clientId ||
+      "";
+
+    const clientId = String(rawClientId).trim().toUpperCase();
+
+    if (!clientId) {
+      return res.status(400).json({
+        success: false,
+        message: "clientId is required",
+      });
+    }
+
+    // 1. Client fetch
+    const client = await Client.findOne({ clientId })
+      .select("-password")
+      .lean();
+
+    if (!client) {
+      return res.status(404).json({
+        success: false,
+        message: `Client not found for clientId: ${clientId}`,
+      });
+    }
+
+    // 2. Client ke saare orders fetch (latest first)
+    const orders = await PricingOrder.find({ clientId })
+      .sort({ createdAt: -1 })
+      .lean();
+
+    if (!orders || orders.length === 0) {
+      return res.status(200).json({
+        success: true,
+        message: "No plan purchased yet for this client",
+        data: {
+          client: {
+            _id: client._id,
+            clientId: client.clientId,
+            name: client.name,
+            email: client.email,
+            mobile: client.mobile,
+            companyName: client.companyName,
+            city: client.city,
+            isOnboarded: client.isOnboarded,
+            status: client.status,
+            paymentStatus: client.paymentStatus,
+            createdAt: client.createdAt,
+            lastLogin: client.lastLogin,
+          },
+          activePlan: null,
+          allPlans: [],
+          totalOrders: 0,
+        },
+      });
+    }
+
+    // 3. Saare planIds nikaal ke ek hi query me plans fetch
+    const planIds = [...new Set(orders.map((o) => o.planId).filter(Boolean))];
+
+    const plans = await PricingPlan.find({
+      planId: { $in: planIds },
+    }).lean();
+
+    const planMap = {};
+    plans.forEach((p) => {
+      planMap[p.planId] = p;
+    });
+
+    // 4. Coupons fetch (agar order me couponCode/ couponId saved hai)
+    const couponCodes = [
+      ...new Set(
+        orders
+          .map(
+            (o) =>
+              o.couponCode ||
+              o.pricing?.couponCode ||
+              o.pricing?.coupon?.code ||
+              null
+          )
+          .filter(Boolean)
+      ),
+    ];
+
+    let couponMap = {};
+    if (couponCodes.length > 0) {
+      const coupons = await PricingCoupon.find({
+        code: { $in: couponCodes },
+      }).lean();
+      coupons.forEach((c) => {
+        couponMap[c.code] = c;
+      });
+    }
+
+    // 5. Har order ko enrich karo
+    const enrichedOrders = orders.map((o) => {
+      const plan = planMap[o.planId] || null;
+      const couponCode =
+        o.couponCode ||
+        o.pricing?.couponCode ||
+        o.pricing?.coupon?.code ||
+        null;
+      const coupon = couponCode ? couponMap[couponCode] || null : null;
+
+      // Plan validity / end date calculate (agar stored nahi hai)
+      const startDate = o.createdAt || o.paidAt || null;
+      const periodMonths = Number(o.periodMonths) || 0;
+      let endDate = null;
+
+      if (o.expiresAt) {
+        endDate = o.expiresAt;
+      } else if (startDate && periodMonths > 0) {
+        const d = new Date(startDate);
+        d.setMonth(d.getMonth() + periodMonths);
+        endDate = d;
+      }
+
+      return {
+        orderId: o._id,
+        orderNumber: o.orderNumber,
+        clientId: o.clientId,
+
+        // Plan snapshot
+        planId: o.planId,
+        planName: o.planName,
+        plan: plan
+          ? {
+              _id: plan._id,
+              planId: plan.planId,
+              name: plan.name,
+              description: plan.description,
+              features: plan.features || [],
+              price: plan.price,
+              isActive: plan.isActive,
+            }
+          : null,
+
+        // Subscription details
+        periodMonths,
+        startDate,
+        endDate,
+        isExpired: endDate ? new Date(endDate) < new Date() : false,
+
+        // Customer snapshot
+        customerName: o.customerName,
+        mobile: o.mobile,
+        email: o.email,
+        clinicName: o.clinicName,
+        city: o.city,
+
+        // Pricing
+        pricing: o.pricing || {},
+
+        // Coupon
+        coupon: coupon
+          ? {
+              code: coupon.code,
+              description: coupon.description,
+              discountType: coupon.discountType,
+              discountValue: coupon.discountValue,
+            }
+          : couponCode
+          ? { code: couponCode }
+          : null,
+
+        // Payment / status
+        paymentMethod: o.paymentMethod,
+        paymentStatus: o.paymentStatus,
+        status: o.status,
+        razorpayOrderId: o.razorpayOrderId || null,
+        razorpayPaymentId: o.razorpayPaymentId || null,
+        paidAt: o.paidAt || null,
+
+        createdAt: o.createdAt,
+        updatedAt: o.updatedAt,
+      };
+    });
+
+    // 6. Active plan determine karo:
+    //    - paymentStatus === "paid" (case-insensitive)
+    //    - status === "active"/"completed"
+    //    - endDate future me ho
+    //    - sabse latest paid order
+    const now = new Date();
+
+    const paidOrders = enrichedOrders.filter(
+      (o) =>
+        String(o.paymentStatus || "").toLowerCase() === "paid" &&
+        ["active", "completed", "success"].includes(
+          String(o.status || "").toLowerCase()
+        ) &&
+        (!o.endDate || new Date(o.endDate) >= now)
+    );
+
+    const activePlan =
+      paidOrders.length > 0
+        ? paidOrders[0] // already latest first
+        : enrichedOrders.find(
+            (o) =>
+              String(o.paymentStatus || "").toLowerCase() === "paid" &&
+              (!o.endDate || new Date(o.endDate) >= now)
+          ) || null;
+
+    // 7. Response
+    return res.status(200).json({
+      success: true,
+      message: activePlan
+        ? "Client plan fetched successfully"
+        : "Client found, but no active paid plan",
+
+      data: {
+        client: {
+          _id: client._id,
+          clientId: client.clientId,
+          name: client.name,
+          email: client.email,
+          mobile: client.mobile,
+          companyName: client.companyName,
+          city: client.city,
+          isOnboarded: client.isOnboarded,
+          status: client.status,
+          paymentStatus: client.paymentStatus,
+          createdAt: client.createdAt,
+          lastLogin: client.lastLogin,
+        },
+
+        activePlan,
+
+        allPlans: enrichedOrders,
+
+        totalOrders: enrichedOrders.length,
+        paidOrdersCount: paidOrders.length,
+      },
+    });
+  } catch (error) {
+    console.error("getMyPlan error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Server error while fetching plan details",
+      error: error.message,
+    });
+  }
+};
+
+
+
+const getMyProfile = async (req, res) => {
+  try {
+    const rawClientId =
+      req.params.clientId ||
+      req.query.clientId ||
+      req.body?.clientId ||
+      req.headers["x-client-id"] ||
+      "";
+
+    const clientId = String(rawClientId).trim().toUpperCase();
+
+    if (!clientId) {
+      return res.status(400).json({
+        success: false,
+        message: "clientId is required",
+      });
+    }
+
+    const client = await Client.findOne({ clientId })
+      .select("-password")
+      .lean();
+
+    if (!client) {
+      return res.status(404).json({
+        success: false,
+        message: `Client not found for clientId: ${clientId}`,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Client profile fetched successfully",
+      data: {
+        _id: client._id,
+        clientId: client.clientId,
+        name: client.name,
+        email: client.email,
+        mobile: client.mobile,
+        companyName: client.companyName,
+        city: client.city,
+        isOnboarded: client.isOnboarded,
+        status: client.status,
+        paymentStatus: client.paymentStatus,
+        createdAt: client.createdAt,
+        updatedAt: client.updatedAt,
+        lastLogin: client.lastLogin,
+      },
+    });
+  } catch (error) {
+    console.error("getMyProfile error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Server error while fetching profile",
+      error: error.message,
+    });
+  }
+};
+
+
+
+
 module.exports = {
   registerClient,
   getClients,
@@ -811,4 +1129,6 @@ module.exports = {
   onboardClient,
   autoOnboardPaidClient,
   loginClient,
+  getMyPlan,
+  getMyProfile
 };

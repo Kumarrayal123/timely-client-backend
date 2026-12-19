@@ -39,6 +39,8 @@ const {
   updateClientStatus,
   onboardClient,
   loginClient,
+  getMyPlan,
+  getMyProfile,
 } = require("../controller/clientController");
 
 // Public
@@ -51,5 +53,9 @@ router.put("/clients/:id/onboard", onboardClient);
 router.patch("/clients/:id/status", updateClientStatus);
 router.get("/clients/by-client-id/:clientId", getClientByClientId);
 router.get("/clients/:id", getClientById);
+
+router.get("/clients/myplan/:clientId", getMyPlan);
+router.get("/clients/myprofile/:clientId", getMyProfile);
+
 
 module.exports = router;
