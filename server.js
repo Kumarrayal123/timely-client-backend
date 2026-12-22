@@ -445,6 +445,8 @@ const employeeTaskRoutes = require("./routes/employeeTask.routes");
 const { startMissedCheckInCron } = require("./services/missedCheckInCron");
 const { startCheckoutReminderCron } = require("./cron/checkoutReminderCron");
 const { startCheckinReminderCron } = require("./cron/checkinReminderCron");
+const customDocumentRoutes = require("./routes/customDocumentRoutes");
+const pricingRoutes = require("./routes/pricing.routes");
 
 const axios = require("axios");
 
@@ -574,6 +576,8 @@ app.use("/api", require("./routes/compOff.routes"));         // ✅ Direct /api/
 app.use("/api/teams", require("./routes/team.routes"));
 app.use("/api/partners", require("./routes/partner.routes"));
 app.use("/api/patients", patientRoutes);
+app.use("/api/pricing", pricingRoutes);
+
 
 
 
@@ -710,6 +714,8 @@ app.use("/api/password-reset", require("./routes/passwordReset.routes"));
 
 app.use("/api/timely-plans", timelyPlanRoutes);
 app.use("/api/timely-clients", timelyClientRoutes);
+
+app.use("/api/customdoc", customDocumentRoutes);   // jo prefix tumhare clients routes me hai wahi rakho
 
 
 
