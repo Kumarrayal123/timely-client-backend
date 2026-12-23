@@ -12,7 +12,7 @@ const {
 router.post("/custom-prescriptions/:clientId", uploadPrescriptionPdf, prescription.create);
 router.get("/custom-prescriptions/:clientId", prescription.list);
 router.get("/custom-prescriptions/:clientId/:docId", prescription.getOne);
-router.put("/custom-prescriptions/:clientId/:docId", uploadPrescriptionPdf, prescription.update);
+router.put("/update-prescriptions/:docId", uploadPrescriptionPdf, prescription.update);
 router.delete("/custom-prescriptions/:clientId/:docId", prescription.remove);
 
 /* ---------- CUSTOM BILL  (PDF -> /uploads/custombill) ---------- */

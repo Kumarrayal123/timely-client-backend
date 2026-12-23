@@ -1586,9 +1586,7 @@ router.get("/getallbookings", async (req, res) => {
 
     // ───────────── 1) DROPDOWN OPTIONS (light) ─────────────
     if (q.options === "true") {
-      const optFilter = { isActive: { $ne: false } };
-      if (req.clientId) optFilter.clientId = req.clientId;
-      const rows = await Appointment.find(optFilter)
+      const rows = await Appointment.find({ isActive: { $ne: false } })
         .select("slotDetails.doctorName slotDetails.doctorSpecialization doctorName doctorSpecialization referredByCustomer referredByDoctor addedBy.name addedBy.empId")
         .lean();
 
@@ -3659,29 +3657,29 @@ router.get("/revenue-analytics", async (req, res) => {
       return "clinic";
     };
 
-   const addToBucket = (bucket, mode, amount) => {
-  if (!amount || amount <= 0) return;
-  let m = String(mode || "").trim().toLowerCase();
+    const addToBucket = (bucket, mode, amount) => {
+      if (!amount || amount <= 0) return;
+      let m = String(mode || "").trim().toLowerCase();
 
-  // ✅ Wallet → online
-  if (m === "wallet") m = "online";
+      // ✅ Wallet → online
+      if (m === "wallet") m = "online";
 
-  // ✅ Card ke saare variants → online
-  if (
-    m === "card" ||
-    m === "credit card" ||      // 👈 YEH ADD KARO (aapka exact case)
-    m === "debit card" ||
-    m === "creditcard" ||
-    m === "debitcard" ||
-    m.includes("card")
-  ) {
-    m = "online";
-  }
+      // ✅ Card ke saare variants → online
+      if (
+        m === "card" ||
+        m === "credit card" ||      // 👈 YEH ADD KARO (aapka exact case)
+        m === "debit card" ||
+        m === "creditcard" ||
+        m === "debitcard" ||
+        m.includes("card")
+      ) {
+        m = "online";
+      }
 
-  if (m === "cash") bucket.cash += amount;
-  else if (m === "online") bucket.online += amount;
-  else if (m === "insurance") bucket.insurance += amount;
-};
+      if (m === "cash") bucket.cash += amount;
+      else if (m === "online") bucket.online += amount;
+      else if (m === "insurance") bucket.insurance += amount;
+    };
 
     // per-service discount ke baad ka net price (₹ ya %)
     const svcNet = (s) => {
@@ -3941,71 +3939,71 @@ router.get("/revenue-analytics", async (req, res) => {
     // ═══════════════════════════════════════════════════════════
     // 5.5️⃣ 🔥 ATTACH BANK CREDIT + CASH RECEIVED (Day-wise & Month-wise)
     // ═══════════════════════════════════════════════════════════
-const mapCreditDoc = (bc) => ({
-  bankCredit: Number(bc.bankCredit) || 0,
-  cashReceived: Number(bc.cashReceived) || 0,
-  grandTotal: Number(bc.grandTotal) || 0,
-  creditedDiff: Number(bc.creditedDiff) || 0,
-  diffStatus: bc.diffStatus || "—",
-  cashDiff: Number(bc.cashDiff) || 0,
-  cashStatus: bc.cashStatus || "—",
-  cashDenominations: Array.isArray(bc.cashDenominations)
-    ? bc.cashDenominations.map((d) => ({
-        denomination: Number(d.denomination) || 0,
-        qty: Number(d.qty) || 0,
-        amount: Number(d.amount) || 0,
-      }))
-    : [],
-  // ✅ NEW: Admin-entered denominations
-  rcvdCashDenominations: Array.isArray(bc.rcvdCashDenominations)
-    ? bc.rcvdCashDenominations.map((d) => ({
-        denomination: Number(d.denomination) || 0,
-        qty: Number(d.qty) || 0,
-        amount: Number(d.amount) || 0,
-      }))
-    : [],
-  // ✅ NEW: Clinic / Lab cash denominations
-  clinicCashDenominations: Array.isArray(bc.clinicCashDenominations)
-    ? bc.clinicCashDenominations.map((d) => ({
-        denomination: Number(d.denomination) || 0,
-        qty: Number(d.qty) || 0,
-        amount: Number(d.amount) || 0,
-      }))
-    : [],
-  labCashDenominations: Array.isArray(bc.labCashDenominations)
-    ? bc.labCashDenominations.map((d) => ({
-        denomination: Number(d.denomination) || 0,
-        qty: Number(d.qty) || 0,
-        amount: Number(d.amount) || 0,
-      }))
-    : [],
-  clinicRcvdCashDenominations: Array.isArray(bc.clinicRcvdCashDenominations)
-    ? bc.clinicRcvdCashDenominations.map((d) => ({
-        denomination: Number(d.denomination) || 0,
-        qty: Number(d.qty) || 0,
-        amount: Number(d.amount) || 0,
-      }))
-    : [],
-  labRcvdCashDenominations: Array.isArray(bc.labRcvdCashDenominations)
-    ? bc.labRcvdCashDenominations.map((d) => ({
-        denomination: Number(d.denomination) || 0,
-        qty: Number(d.qty) || 0,
-        amount: Number(d.amount) || 0,
-      }))
-    : [],
-  clinicRcvdCashReceived: Number(bc.clinicRcvdCashReceived) || 0,
-  labRcvdCashReceived: Number(bc.labRcvdCashReceived) || 0,
-  clinicCashReceived: Number(bc.clinicCashReceived) || 0,
-  labCashReceived: Number(bc.labCashReceived) || 0,
-  retailPharmacy: bc.retailPharmacy || {},
-  savedBy: bc.savedBy || "Admin",
-  savedAt: bc.savedAt || null,
-  reconciledBy: bc.reconciledBy || "",
-  reconciledAt: bc.reconciledAt || null,
-  adminCashRcvd: !!bc.adminCashRcvd,
-  adminCashRcvdAt: bc.adminCashRcvdAt || null,
-  adminCashRcvdBy: bc.adminCashRcvdBy || "",
-});
+    const mapCreditDoc = (bc) => ({
+      bankCredit: Number(bc.bankCredit) || 0,
+      cashReceived: Number(bc.cashReceived) || 0,
+      grandTotal: Number(bc.grandTotal) || 0,
+      creditedDiff: Number(bc.creditedDiff) || 0,
+      diffStatus: bc.diffStatus || "—",
+      cashDiff: Number(bc.cashDiff) || 0,
+      cashStatus: bc.cashStatus || "—",
+      cashDenominations: Array.isArray(bc.cashDenominations)
+        ? bc.cashDenominations.map((d) => ({
+          denomination: Number(d.denomination) || 0,
+          qty: Number(d.qty) || 0,
+          amount: Number(d.amount) || 0,
+        }))
+        : [],
+      // ✅ NEW: Admin-entered denominations
+      rcvdCashDenominations: Array.isArray(bc.rcvdCashDenominations)
+        ? bc.rcvdCashDenominations.map((d) => ({
+          denomination: Number(d.denomination) || 0,
+          qty: Number(d.qty) || 0,
+          amount: Number(d.amount) || 0,
+        }))
+        : [],
+      // ✅ NEW: Clinic / Lab cash denominations
+      clinicCashDenominations: Array.isArray(bc.clinicCashDenominations)
+        ? bc.clinicCashDenominations.map((d) => ({
+          denomination: Number(d.denomination) || 0,
+          qty: Number(d.qty) || 0,
+          amount: Number(d.amount) || 0,
+        }))
+        : [],
+      labCashDenominations: Array.isArray(bc.labCashDenominations)
+        ? bc.labCashDenominations.map((d) => ({
+          denomination: Number(d.denomination) || 0,
+          qty: Number(d.qty) || 0,
+          amount: Number(d.amount) || 0,
+        }))
+        : [],
+      clinicRcvdCashDenominations: Array.isArray(bc.clinicRcvdCashDenominations)
+        ? bc.clinicRcvdCashDenominations.map((d) => ({
+          denomination: Number(d.denomination) || 0,
+          qty: Number(d.qty) || 0,
+          amount: Number(d.amount) || 0,
+        }))
+        : [],
+      labRcvdCashDenominations: Array.isArray(bc.labRcvdCashDenominations)
+        ? bc.labRcvdCashDenominations.map((d) => ({
+          denomination: Number(d.denomination) || 0,
+          qty: Number(d.qty) || 0,
+          amount: Number(d.amount) || 0,
+        }))
+        : [],
+      clinicRcvdCashReceived: Number(bc.clinicRcvdCashReceived) || 0,
+      labRcvdCashReceived: Number(bc.labRcvdCashReceived) || 0,
+      clinicCashReceived: Number(bc.clinicCashReceived) || 0,
+      labCashReceived: Number(bc.labCashReceived) || 0,
+      retailPharmacy: bc.retailPharmacy || {},
+      savedBy: bc.savedBy || "Admin",
+      savedAt: bc.savedAt || null,
+      reconciledBy: bc.reconciledBy || "",
+      reconciledAt: bc.reconciledAt || null,
+      adminCashRcvd: !!bc.adminCashRcvd,
+      adminCashRcvdAt: bc.adminCashRcvdAt || null,
+      adminCashRcvdBy: bc.adminCashRcvdBy || "",
+    });
     if (rows.length > 0) {
       try {
         if (isMonthlyView) {
@@ -4213,15 +4211,15 @@ router.post("/save-bank-credit", async (req, res) => {
     const sanitizeDenoms = (arr) =>
       Array.isArray(arr)
         ? arr
-            .map((d) => {
-              const denomination = Number(d?.denomination);
-              const qty = Number(d?.qty) || 0;
-              if (!VALID_DENOMS.includes(denomination)) return null;
-              if (qty <= 0) return null;
-              return { denomination, qty, amount: denomination * qty };
-            })
-            .filter(Boolean)
-            .sort((a, b) => b.denomination - a.denomination)
+          .map((d) => {
+            const denomination = Number(d?.denomination);
+            const qty = Number(d?.qty) || 0;
+            if (!VALID_DENOMS.includes(denomination)) return null;
+            if (qty <= 0) return null;
+            return { denomination, qty, amount: denomination * qty };
+          })
+          .filter(Boolean)
+          .sort((a, b) => b.denomination - a.denomination)
         : [];
 
     const gt = Number(grandTotal) || 0;
@@ -6795,6 +6793,8 @@ router.get("/consultation-validity", async (req, res) => {
     return res.status(500).json({ success: false, free: false, message: error.message });
   }
 });
+
+
 router.post("/book", async (req, res) => {
   try {
     const {
@@ -7670,6 +7670,7 @@ router.delete("/delete-booking/:id", async (req, res) => {
 // ============================================================
 // POST /appointment-slots/book-online — Online Booking + Razorpay + WhatsApp
 // ============================================================
+
 router.post("/book-online", onlineUploadFields, async (req, res) => {
   try {
     // ============ PARSE FORM-DATA ============
@@ -7748,6 +7749,7 @@ router.post("/book-online", onlineUploadFields, async (req, res) => {
       patientMedications,
       notes,
       isOP,
+      clientId,
     } = req.body;
 
     // ---------- Parse JSON string fields safely ----------
@@ -8067,6 +8069,38 @@ router.post("/book-online", onlineUploadFields, async (req, res) => {
       finalPaymentStatus,
     });
 
+    // ═══════════════════════════════════════════════════════════
+    // ✅ GENERATE CUSTOM PID + BOOKING TYPE (same as /book)
+    // ═══════════════════════════════════════════════════════════
+    const now = new Date();
+    const yy = String(now.getFullYear()).slice(-2);
+    const mm = String(now.getMonth() + 1).padStart(2, "0");
+    const pidPrefix = `TH${yy}${mm}`;
+
+    const lastPIDDoc = await Appointment.findOne(
+      { customPID: { $regex: `^${pidPrefix}\\d{2}$` } },
+      { customPID: 1 }
+    ).sort({ customPID: -1 });
+
+    let nextSeq = 1;
+    if (lastPIDDoc?.customPID) {
+      const match = lastPIDDoc.customPID.match(
+        new RegExp(`^${pidPrefix}(\\d{2})$`)
+      );
+      if (match) nextSeq = parseInt(match[1], 10) + 1;
+    }
+    const seqStr = String(nextSeq).padStart(2, "0");
+    const customPID = `${pidPrefix}${seqStr}`;
+
+    const bookingType = "";
+
+    console.log(
+      "🆔 Generated Custom PID:",
+      customPID,
+      "| bookingType:",
+      bookingType || "(online)"
+    );
+
     // ============ BOOK SLOT ============
     slot.status = "booked";
     if (finalDate) slot.date = finalDate;
@@ -8074,6 +8108,8 @@ router.post("/book-online", onlineUploadFields, async (req, res) => {
 
     // ============ CREATE APPOINTMENT ============
     const appointmentData = {
+      customPID: customPID,
+      bookingType: bookingType,
       slotId: slot._id,
       appointmentDate: finalDate,
       slotDetails: {
@@ -8121,7 +8157,7 @@ router.post("/book-online", onlineUploadFields, async (req, res) => {
       priority: priority || "Normal",
 
       isOP: false,
-      bookingType: "Online",
+      bookingType: bookingType || "Online",
       isOnline: true,
       clinicId: clinicId || "",
       clinicName: clinicName || "",
@@ -8144,9 +8180,11 @@ router.post("/book-online", onlineUploadFields, async (req, res) => {
         price: Number(s.price) || 0,
         quantity: Number(s.quantity) || 1,
         description: s.description || "",
-        paymentStatus: s.paymentStatus || "Pending",
+        paymentStatus: finalPaymentStatus || "Pending",
+        paidAmount: finalAmountPaid || 0,
+        paymentMode: isOnlinePayment ? "online" : (paymentType || ""),
+        transactionId: transactionId || "",
       })),
-
       servicesTotal,
       subtotal,
       commissionAmount,
@@ -8161,10 +8199,17 @@ router.post("/book-online", onlineUploadFields, async (req, res) => {
       insuranceProvider: insuranceProvider || "",
       insurancePolicyNumber: insurancePolicyNumber || "",
       notes: notes || "",
+
+      // ✅ ADDED BY — customer (patient) ka naam
+      addedBy: {
+        name: patientName || "N/A",
+        empId: "",
+      },
+
       status: "confirmed",
       bookedAt: new Date(),
       partnerPaymentStatus: "Due",
-      clientId: req.clientId || "SUPER_ADMIN",
+      clientId: req.clientId || clientId || "SUPER_ADMIN",
     };
 
     const bookedAppointment = new Appointment(appointmentData);
@@ -8175,6 +8220,7 @@ router.post("/book-online", onlineUploadFields, async (req, res) => {
       { _id: bookedAppointment._id },
       {
         $set: {
+          customPID: customPID,
           servicesTotal,
           subtotal,
           commissionAmount,
@@ -8193,13 +8239,23 @@ router.post("/book-online", onlineUploadFields, async (req, res) => {
           razorpayOrderId: razorpayOrderId || "",
           razorpayPaymentId: transactionId || "",
           isOP: false,
-          bookingType: "Online",
+          bookingType: bookingType || "Online",
           isOnline: true,
+          // ✅ ADDED BY override
+          addedBy: {
+            name: patientName || "N/A",
+            empId: "",
+          },
         },
       }
     );
 
-    console.log("✅ Appointment saved");
+    console.log(
+      "✅ Appointment saved | PID:",
+      customPID,
+      "| bookingType:",
+      bookingType || "Online"
+    );
 
     const populatedAppointment = await Appointment.findById(bookedAppointment._id)
       .populate("referralContactId")
@@ -8207,11 +8263,13 @@ router.post("/book-online", onlineUploadFields, async (req, res) => {
       .populate("referralDoctorId");
 
     console.log("🎯 Final:", {
+      customPID: populatedAppointment.customPID,
       finalPayable: populatedAppointment.finalPayable,
       paymentStatus: populatedAppointment.paymentStatus,
       transactionId: populatedAppointment.paymentTransactionId || "N/A",
       reports: populatedAppointment.reports?.length || 0,
       prescriptions: populatedAppointment.prescriptions?.length || 0,
+      addedBy: populatedAppointment.addedBy,
     });
 
     // ============================================================
@@ -8296,7 +8354,6 @@ router.post("/book-online", onlineUploadFields, async (req, res) => {
         try {
           const loginTemplateName = "patient_login_url";
 
-          // 🔧 CHANGE THIS to your actual patient login URL
           const patientLoginUrl = "https://www.timelyhealth.in/patientlogin";
 
           const loginPayload = {
@@ -8359,6 +8416,8 @@ router.post("/book-online", onlineUploadFields, async (req, res) => {
       message: `✅ Online appointment booked successfully for ${patientName}!`,
       appointment: populatedAppointment,
       slot: slot,
+      customPID: customPID,
+      bookingType: bookingType,
       payment: {
         method: isOnlinePayment ? "razorpay" : paymentType || "cash",
         status: finalPaymentStatus,
@@ -8380,7 +8439,6 @@ router.post("/book-online", onlineUploadFields, async (req, res) => {
     });
   }
 });
-
 
 
 
@@ -10268,6 +10326,71 @@ router.post(
     }
   }
 );
+
+
+
+router.put("/booking-status/:bookingId", async (req, res) => {
+  try {
+    const { bookingId } = req.params;
+    const status = String(req.body?.status || "").trim().toLowerCase();
+
+    const ALLOWED = ["walkin", "waiting", "show", "noshow", "postponed", "rescheduled", "cancelled"];
+    if (!ALLOWED.includes(status)) {
+      return res.status(400).json({ success: false, message: `Invalid status. Allowed: ${ALLOWED.join(", ")}` });
+    }
+
+    const appt = await Appointment.findById(bookingId);
+    if (!appt) {
+      return res.status(404).json({ success: false, message: "Booking not found" });
+    }
+
+    const $set = { status, updatedAt: new Date() };
+
+    // cancelled flag status ke saath sync rahe
+    if (status === "cancelled") $set.cancelled = true;
+    else if (appt.cancelled) $set.cancelled = false;
+
+    // Walkin / Show => OP me aa jaye
+    if (status === "walkin" || status === "show") {
+      $set.isOP = true;
+
+      // bookingType pehle se N-Walkin / R-Walkin hai to wahi rehne do, warna patient (phone) ke hisaab se
+      if (appt.bookingType !== "N-Walkin" && appt.bookingType !== "R-Walkin") {
+        let cameBefore = null;
+        const phone = String(appt.patientPhone || "").trim();
+        if (phone) {
+          cameBefore = await Appointment.findOne({
+            patientPhone: phone,
+            _id: { $ne: appt._id },
+            createdAt: { $lt: appt.createdAt || new Date() },
+          }).select("_id").lean();
+        }
+        $set.bookingType = cameBefore ? "R-Walkin" : "N-Walkin";
+      }
+    }
+
+    const updated = await Appointment.findByIdAndUpdate(
+      bookingId,
+      { $set },
+      { new: true, runValidators: true }
+    );
+
+    return res.json({
+      success: true,
+      message: "Booking status updated",
+      data: {
+        _id: updated._id,
+        status: updated.status,
+        isOP: updated.isOP,
+        bookingType: updated.bookingType,
+        cancelled: updated.cancelled,
+      },
+    });
+  } catch (err) {
+    console.error("❌ booking-status error:", err);
+    return res.status(500).json({ success: false, message: err.message || "Failed to update status" });
+  }
+});
 
 
 module.exports = router;

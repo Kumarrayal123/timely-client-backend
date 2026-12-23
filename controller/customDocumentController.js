@@ -194,58 +194,57 @@ const makeController = (type) => {
     }
   };
 
-  // PUT /clients/:clientId/custom-<type>s/:docId   (pdf optional — bheja to purani replace hogi)
-  const update = async (req, res) => {
-    try {
-      const { clientId, docId } = req.params;
-      if (!mongoose.isValidObjectId(clientId) || !mongoose.isValidObjectId(docId)) {
-        if (req.file) removeFile(type, req.file.filename);
-        return res.status(400).json({ success: false, message: "Invalid id." });
-      }
-      const doc = await CustomDocument.findOne({ _id: docId, clientId, type });
-      if (!doc) {
-        if (req.file) removeFile(type, req.file.filename);
-        return res
-          .status(404)
-          .json({ success: false, message: `${cfg.label} not found.` });
-      }
-
-      if (req.body.title !== undefined) doc.title = String(req.body.title).trim();
-      if (req.body.design !== undefined) doc.design = String(req.body.design).trim();
-      const newConfig = parseConfig(req.body.config);
-      if (newConfig !== undefined) {
-        doc.config = newConfig;
-        doc.markModified("config");
-      }
-
-      if (req.file) {
-        const oldFile = doc.fileName;
-        doc.pdfPath = `${cfg.urlBase}/${req.file.filename}`;
-        doc.fileName = req.file.filename;
-        doc.originalName = req.file.originalname;
-        doc.mimeType = req.file.mimetype;
-        doc.size = req.file.size;
-        await doc.save();
-        removeFile(type, oldFile);
-      } else {
-        await doc.save();
-      }
-
-      return res.status(200).json({
-        success: true,
-        message: `${cfg.label} update ho gaya.`,
-        data: doc,
-      });
-    } catch (error) {
+  // PUT /custom-<type>s/:docId   (pdf optional — bheja to purani replace hogi)
+const update = async (req, res) => {
+  try {
+    const { docId } = req.params;
+    if (!mongoose.isValidObjectId(docId)) {
       if (req.file) removeFile(type, req.file.filename);
-      console.error(`update custom ${type} error:`, error);
-      return res
-        .status(500)
-        .json({ success: false, message: `Failed to update ${cfg.label.toLowerCase()}.` });
+      return res.status(400).json({ success: false, message: "Invalid id." });
     }
-  };
+    const doc = await CustomDocument.findOne({ _id: docId, type });
+    if (!doc) {
+      if (req.file) removeFile(type, req.file.filename);
+      return res
+        .status(404)
+        .json({ success: false, message: `${cfg.label} not found.` });
+    }
 
-  const remove = async (req, res) => {
+    if (req.body.title !== undefined) doc.title = String(req.body.title).trim();
+    if (req.body.design !== undefined) doc.design = String(req.body.design).trim();
+    const newConfig = parseConfig(req.body.config);
+    if (newConfig !== undefined) {
+      doc.config = newConfig;
+      doc.markModified("config");
+    }
+
+    if (req.file) {
+      const oldFile = doc.fileName;
+      doc.pdfPath = `${cfg.urlBase}/${req.file.filename}`;
+      doc.fileName = req.file.filename;
+      doc.originalName = req.file.originalname;
+      doc.mimeType = req.file.mimetype;
+      doc.size = req.file.size;
+      await doc.save();
+      removeFile(type, oldFile);
+    } else {
+      await doc.save();
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `${cfg.label} updated successfully.`,
+      data: doc,
+    });
+  } catch (error) {
+    if (req.file) removeFile(type, req.file.filename);
+    console.error(`update custom ${type} error:`, error);
+    return res
+      .status(500)
+      .json({ success: false, message: `Failed to update ${cfg.label.toLowerCase()}.` });
+  }
+};
+ const remove = async (req, res) => {
   try {
     const { docId } = req.params;
     if (!mongoose.isValidObjectId(docId)) {
@@ -260,7 +259,7 @@ const makeController = (type) => {
     removeFile(type, doc.fileName);
     return res
       .status(200)
-      .json({ success: true, message: `${cfg.label} delete ho gaya.` });
+      .json({ success: true, message: `${cfg.label} deleted successfully.` });
   } catch (error) {
     console.error(`delete custom ${type} error:`, error);
     return res
