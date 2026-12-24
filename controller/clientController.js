@@ -567,6 +567,9 @@ const getClientByClientId = async (req, res) => {
 
 // @desc    Onboard client — set email + password, approve account
 // @route   PUT /api/clients/:id/onboard
+
+
+
 const onboardClient = async (req, res) => {
   try {
     const { email, password, paymentStatus } = req.body;
@@ -597,18 +600,6 @@ const onboardClient = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: "Password must be at least 6 characters.",
-      });
-    }
-
-    const emailExists = await Client.findOne({
-      email: email.trim().toLowerCase(),
-      _id: { $ne: req.params.id },
-    });
-
-    if (emailExists) {
-      return res.status(409).json({
-        success: false,
-        message: "This email is already used by another client.",
       });
     }
 
@@ -809,7 +800,6 @@ const loginClient = async (req, res) => {
 
 
 
-
 const getMyPlan = async (req, res) => {
   try {
     const rawClientId =
@@ -882,7 +872,7 @@ const getMyPlan = async (req, res) => {
       planMap[p.planId] = p;
     });
 
-    // 4. Coupons fetch (agar order me couponCode/ couponId saved hai)
+    // 4. Coupons fetch
     const couponCodes = [
       ...new Set(
         orders
@@ -917,7 +907,7 @@ const getMyPlan = async (req, res) => {
         null;
       const coupon = couponCode ? couponMap[couponCode] || null : null;
 
-      // Plan validity / end date calculate (agar stored nahi hai)
+      // Plan validity / end date calculate
       const startDate = o.createdAt || o.paidAt || null;
       const periodMonths = Number(o.periodMonths) || 0;
       let endDate = null;
@@ -928,6 +918,29 @@ const getMyPlan = async (req, res) => {
         const d = new Date(startDate);
         d.setMonth(d.getMonth() + periodMonths);
         endDate = d;
+      }
+
+      // ─────────────────────────────────────────────
+      // Products: stored products[] priority,
+      // fallback: plan.groups se derive
+      // ─────────────────────────────────────────────
+      let products = Array.isArray(o.products) ? o.products : [];
+
+      if (products.length === 0 && plan && Array.isArray(plan.groups)) {
+        products = [];
+        plan.groups.forEach((group) => {
+          if (Array.isArray(group.items)) {
+            group.items.forEach((item) => {
+              products.push({
+                groupTitle: group.title || "",
+                label: item.label || "",
+                subItems: Array.isArray(item.subItems)
+                  ? item.subItems
+                  : [],
+              });
+            });
+          }
+        });
       }
 
       return {
@@ -966,6 +979,9 @@ const getMyPlan = async (req, res) => {
         // Pricing
         pricing: o.pricing || {},
 
+        // Products (membership items)
+        products, // 👈 ye add hua
+
         // Coupon
         coupon: coupon
           ? {
@@ -991,11 +1007,7 @@ const getMyPlan = async (req, res) => {
       };
     });
 
-    // 6. Active plan determine karo:
-    //    - paymentStatus === "paid" (case-insensitive)
-    //    - status === "active"/"completed"
-    //    - endDate future me ho
-    //    - sabse latest paid order
+    // 6. Active plan determine karo
     const now = new Date();
 
     const paidOrders = enrichedOrders.filter(
@@ -1009,7 +1021,7 @@ const getMyPlan = async (req, res) => {
 
     const activePlan =
       paidOrders.length > 0
-        ? paidOrders[0] // already latest first
+        ? paidOrders[0]
         : enrichedOrders.find(
             (o) =>
               String(o.paymentStatus || "").toLowerCase() === "paid" &&
@@ -1039,9 +1051,9 @@ const getMyPlan = async (req, res) => {
           lastLogin: client.lastLogin,
         },
 
-        activePlan,
+        activePlan, // 👈 isme bhi products aa jayega
 
-        allPlans: enrichedOrders,
+        allPlans: enrichedOrders, // 👈 har plan me products
 
         totalOrders: enrichedOrders.length,
         paidOrdersCount: paidOrders.length,

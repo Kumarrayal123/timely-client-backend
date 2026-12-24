@@ -537,8 +537,28 @@ exports.createOrder = async (req, res) => {
     const normalizedClinic = String(clinicName || "").trim();
     const normalizedCity = String(city || "").trim();
 
+    // ─────────────────────────────────────────────
+    // Flatten plan.groups -> products[]
+    // ─────────────────────────────────────────────
+    const products = [];
+
+    if (Array.isArray(plan.groups)) {
+      plan.groups.forEach((group) => {
+        if (Array.isArray(group.items)) {
+          group.items.forEach((item) => {
+            products.push({
+              groupTitle: group.title || "",
+              label: item.label || "",
+              subItems: Array.isArray(item.subItems)
+                ? item.subItems
+                : [],
+            });
+          });
+        }
+      });
+    }
+
     // Generate unique Client ID inside controller
-    // Read the latest existing Client ID
     const lastClient = await Client.findOne({
       clientId: { $regex: /^THCLI\d+$/ },
     })
@@ -591,7 +611,7 @@ exports.createOrder = async (req, res) => {
       paymentStatus: "pending",
     });
 
-    // Create PricingOrder with SAME Client ID
+    // Create PricingOrder with SAME Client ID + products[]
     const order = await PricingOrder.create({
       clientId: clientId,
       orderNumber,
@@ -604,6 +624,7 @@ exports.createOrder = async (req, res) => {
       clinicName: normalizedClinic,
       city: normalizedCity,
       pricing,
+      products, // 👈 products[] saved here
       paymentMethod: "razorpay",
       paymentStatus: "pending",
       razorpayOrderId: razorpayOrder.id,
@@ -639,6 +660,7 @@ exports.createOrder = async (req, res) => {
         success: true,
         message: "Pricing order successfully created",
         details: order,
+        products, // 👈 response me bhi products
       },
 
       razorpayOrder: {

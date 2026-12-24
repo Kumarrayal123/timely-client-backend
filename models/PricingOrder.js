@@ -5,40 +5,25 @@ const pricingOrderSchema = new mongoose.Schema(
   {
     orderNumber: {
       type: String,
-      required: true,
-      unique: true,
-      trim: true,
     },
     planId: {
       type: String,
-      required: true,
-      trim: true,
     },
     planName: {
       type: String,
-      required: true,
-      trim: true,
     },
     periodMonths: {
       type: Number,
-      required: true,
       enum: [1, 6, 12, 48],
     },
     customerName: {
       type: String,
-      required: true,
-      trim: true,
     },
     mobile: {
       type: String,
-      required: true,
-      trim: true,
-      index: true,
     },
     email: {
       type: String,
-      trim: true,
-      lowercase: true,
       default: "",
     },
     clinicName: {
@@ -52,21 +37,21 @@ const pricingOrderSchema = new mongoose.Schema(
       default: "",
     },
     pricing: {
-      dailyRateOld: { type: Number, required: true },
-      dailyRateNow: { type: Number, required: true },
-      monthlyPrice: { type: Number, required: true },
-      oldMonthlyPrice: { type: Number, required: true },
-      oldBasePrice: { type: Number, required: true },
-      planDiscount: { type: Number, required: true },
-      basePrice: { type: Number, required: true },
+      dailyRateOld: { type: Number, },
+      dailyRateNow: { type: Number, },
+      monthlyPrice: { type: Number, },
+      oldMonthlyPrice: { type: Number, },
+      oldBasePrice: { type: Number, },
+      planDiscount: { type: Number,},
+      basePrice: { type: Number,},
       couponCode: { type: String, default: null },
       couponDiscount: { type: Number, default: 0 },
-      priceAfterCoupon: { type: Number, required: true },
+      priceAfterCoupon: { type: Number,},
       gstRate: { type: Number, default: 0.18 },
-      gstAmount: { type: Number, required: true },
-      totalAmount: { type: Number, required: true },
-      oldTotalAmount: { type: Number, required: true },
-      totalSaved: { type: Number, required: true },
+      gstAmount: { type: Number,  },
+      totalAmount: { type: Number,  },
+      oldTotalAmount: { type: Number,},
+      totalSaved: { type: Number, },
       timelyCredits: { type: Number, default: 0 },
     },
     paymentMethod: {
@@ -107,6 +92,17 @@ const pricingOrderSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+
+    products: {
+  type: [
+    {
+      groupTitle: { type: String, default: "", trim: true },
+      label: { type: String, trim: true },
+      subItems: [{ type: String, trim: true }],
+    },
+  ],
+  default: [],
+},
 
     clientId: {
       type: String,
