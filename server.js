@@ -466,7 +466,7 @@ app.use(express.urlencoded({ limit: "50mb", extended: true }));
 
 // ✅ Middleware setup
 const allowedOrigins = ["http://localhost:5173", "http://localhost:3000", "http://localhost:3001", 'https://attendancefrontend.vercel.app', "https://bm-frontend-lyart.vercel.app", "https://www.timelyhealth.in",
-  "https://timelyhealth.in", "http://62.72.29.27:3045", "https://taskmanagement.iryax.com", "https://ingrainhire.ingrainsystems.com", "https://digital.timelyhealth.in", "http://192.168.1.18:3000"];
+  "https://timelyhealth.in", "http://62.72.29.27:3045", "https://taskmanagement.iryax.com", "https://ingrainhire.ingrainsystems.com", "https://digital.timelyhealth.in", "http://192.168.1.18:3000", "http://62.72.29.27:6099"];
 
 app.use(
   cors({
@@ -522,10 +522,8 @@ mongoose
     console.error("❌ MongoDB Connection Error:", err);
   });
 // ✅ ROUTES
-const applicationRoutes = require("./routes/jobApplication.routes");
-app.use("/api/applications", applicationRoutes);
 
-app.use("/api/jobs", require("./routes/jobPost.routes")); // Move to top
+
 app.use("/api/auth", require("./routes/auth.routes"));
 app.use("/api/employees", require("./routes/employee.routes"));
 app.use("/api/leaves", require("./routes/leave.routes"));

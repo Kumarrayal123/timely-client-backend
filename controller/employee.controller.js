@@ -4388,7 +4388,6 @@ const getAddressFromCoords = async (lat, lng) => {
 const mongoose = require("mongoose");
 const Location = require("../models/Location");
 const JobApplication = require("../models/JobApplication");
-const JobPost = require("../models/jobPost");
 const Candidate = require("../models/Candidate");
 const CandidateExperience = require("../models/CandidateExperience");
 const CandidateDocuments = require("../models/CandidateDocuments");
