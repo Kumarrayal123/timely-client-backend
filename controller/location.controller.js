@@ -43,40 +43,58 @@
 
 const Location = require("../models/Location");
 
-// ✅ Add New Location
+// Add New Location
 exports.addLocation = async (req, res) => {
   try {
+    const rawClientId =
+      req.params.clientId ||
+      req.query.clientId ||
+      req.body?.clientId ||
+      "";
+
+    const clientId = String(rawClientId).trim().toUpperCase();
+
     const { name, latitude, longitude, fullAddress } = req.body;
 
-    // ✅ Validation
-    if (!name || !latitude || !longitude || !fullAddress) {
-      return res.status(400).json({ message: "All fields are required (name, latitude, longitude, fullAddress)" });
+    if (!clientId) {
+      return res.status(400).json({
+        success: false,
+        message: "clientId is required",
+      });
     }
 
-    // ✅ Create new location entry
+    if (!name || !latitude || !longitude || !fullAddress) {
+      return res.status(400).json({
+        success: false,
+        message: "All fields are required (name, latitude, longitude, fullAddress)",
+      });
+    }
+
     const location = await Location.create({
+      clientId,
       name,
       latitude,
       longitude,
       fullAddress,
-      isActive: true, // optional: you can use this later to deactivate a location
+      isActive: true,
     });
 
-    res.status(200).json({
+    return res.status(201).json({
       success: true,
       message: "Location added successfully",
       location,
     });
+
   } catch (err) {
     console.error("Add Location Error:", err);
-    res.status(500).json({
+
+    return res.status(500).json({
       success: false,
       message: "Failed to add location",
       error: err.message,
     });
   }
 };
-
 
 // ✅ Get All Locations
 // exports.getAllLocations = async (req, res) => {
@@ -90,29 +108,51 @@ exports.addLocation = async (req, res) => {
 //     res.status(500).json({ message: "Failed to fetch locations", error: err.message });
 //   }
 // };
-
 exports.getAllLocations = async (req, res) => {
   try {
-    const locations = await Location.find({
-      clientId: { $exists: false } // Sirf wahi locations jismein clientId field nahi hai
-    });
-    
-    if (!locations.length)
-      return res.status(404).json({ message: "No locations found without clientId" });
+    const rawClientId =
+      req.params.clientId ||
+      req.query.clientId ||
+      req.body?.clientId ||
+      "";
 
-    res.status(200).json({ 
-      message: "Locations without clientId fetched successfully", 
+    const clientId = String(rawClientId).trim().toUpperCase();
+
+    if (!clientId) {
+      return res.status(400).json({
+        success: false,
+        message: "clientId is required",
+      });
+    }
+
+    const locations = await Location.find({ clientId });
+
+    if (!locations.length) {
+      return res.status(404).json({
+        success: false,
+        message: "No locations found for this client",
+        clientId,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Client locations fetched successfully",
+      clientId,
       count: locations.length,
-      locations 
+      locations,
     });
+
   } catch (err) {
-    res.status(500).json({ 
-      message: "Failed to fetch locations", 
-      error: err.message 
+    console.error("Get All Locations Error:", err);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch locations",
+      error: err.message,
     });
   }
 };
-
 // ✅ Update Location (optional, for admin edits)
 exports.updateLocation = async (req, res) => {
   try {

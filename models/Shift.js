@@ -296,6 +296,8 @@ const shiftSchema = new mongoose.Schema(
       default: true
     },
 
+    clientId: { type: String, },
+
     isActive: {
       type: Boolean,
       default: true

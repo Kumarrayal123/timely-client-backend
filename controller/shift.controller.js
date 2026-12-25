@@ -1378,95 +1378,127 @@ const getWorkedWeekOffCombOffOptions = async (employeeId, month) => {
   };
 };
 
-// ✅ 1. CREATE MASTER SHIFT WITH SINGLE TIME SLOT
+// CREATE MASTER SHIFT WITH CLIENT ID
 exports.createMasterShift = async (req, res) => {
   try {
     console.log("📝 CREATE MASTER SHIFT REQUEST:", req.body);
-    
+
+    const rawClientId =
+      req.params.clientId ||
+      req.query.clientId ||
+      req.body?.clientId ||
+      "";
+
+    const clientId = String(rawClientId).trim().toUpperCase();
+
     const { shiftType, shiftName, shiftCategory, timeSlots, isBrakeShift } = req.body;
 
-    if (!shiftType || !shiftName) {
-      return res.status(400).json({ 
+    if (!clientId) {
+      return res.status(400).json({
         success: false,
-        message: "Shift Type and Name are required" 
+        message: "clientId is required",
       });
     }
 
-    const existingShift = await Shift.findOne({ 
+    if (!shiftType || !shiftName) {
+      return res.status(400).json({
+        success: false,
+        message: "Shift Type and Name are required",
+      });
+    }
+
+    const existingShift = await Shift.findOne({
+      clientId,
       shiftType: shiftType.toUpperCase(),
-      isMasterShift: true
+      isMasterShift: true,
     });
 
     if (existingShift) {
-      return res.status(400).json({ 
+      return res.status(400).json({
         success: false,
-        message: `Shift ${shiftType} already exists.` 
+        message: `Shift ${shiftType} already exists.`,
       });
     }
 
     const formatAmPm = (time24) => {
-      if (!time24) return '';
-      let [hours, minutes] = time24.split(':').map(Number);
-      const ampm = hours >= 12 ? 'PM' : 'AM';
+      if (!time24) return "";
+
+      let [hours, minutes] = time24.split(":").map(Number);
+
+      const ampm = hours >= 12 ? "PM" : "AM";
+
       hours = hours % 12 || 12;
-      return `${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')} ${ampm}`;
+
+      return `${hours.toString().padStart(2, "0")}:${minutes
+        .toString()
+        .padStart(2, "0")} ${ampm}`;
     };
 
     let finalTimeSlots = [];
-    
+
     if (isBrakeShift) {
       finalTimeSlots = timeSlots.map((slot, idx) => ({
         slotId: `${shiftType.toUpperCase()}${idx + 1}`,
         startTime: slot.startTime,
         endTime: slot.endTime,
         timeRange: `${formatAmPm(slot.startTime)} - ${formatAmPm(slot.endTime)}`,
-        description: slot.description || (idx === 0 ? "Morning Slot" : "Evening Slot")
+        description:
+          slot.description ||
+          (idx === 0 ? "Morning Slot" : "Evening Slot"),
       }));
     } else if (timeSlots && timeSlots.length > 0) {
       const firstSlot = timeSlots[0];
-      finalTimeSlots = [{
-        slotId: `${shiftType.toUpperCase()}1`,
-        startTime: firstSlot.startTime,
-        endTime: firstSlot.endTime,
-        timeRange: `${formatAmPm(firstSlot.startTime)} - ${formatAmPm(firstSlot.endTime)}`,
-        description: firstSlot.description
-      }];
+
+      finalTimeSlots = [
+        {
+          slotId: `${shiftType.toUpperCase()}1`,
+          startTime: firstSlot.startTime,
+          endTime: firstSlot.endTime,
+          timeRange: `${formatAmPm(firstSlot.startTime)} - ${formatAmPm(firstSlot.endTime)}`,
+          description: firstSlot.description,
+        },
+      ];
     } else {
-      finalTimeSlots = [{
-        slotId: `${shiftType.toUpperCase()}1`,
-        startTime: "09:00",
-        endTime: "18:00",
-        timeRange: "09:00 AM - 06:00 PM",
-        description: `${shiftName} timing`
-      }];
+      finalTimeSlots = [
+        {
+          slotId: `${shiftType.toUpperCase()}1`,
+          startTime: "09:00",
+          endTime: "18:00",
+          timeRange: "09:00 AM - 06:00 PM",
+          description: `${shiftName} timing`,
+        },
+      ];
     }
 
     const newShift = new Shift({
+      clientId,
       shiftType: shiftType.toUpperCase(),
       shiftName,
-      shiftCategory: shiftCategory || 'Regular',
+      shiftCategory: shiftCategory || "Regular",
       timeSlots: finalTimeSlots,
       isBrakeShift: isBrakeShift || false,
       isMasterShift: true,
-      isActive: true
+      isActive: true,
     });
 
     await newShift.save();
+
     clearWorkspaceCache();
-    
+
     console.log("✅ MASTER SHIFT CREATED:", newShift);
-    
-    res.status(201).json({ 
+
+    return res.status(201).json({
       success: true,
-      message: "Shift created successfully", 
-      data: newShift 
+      message: "Shift created successfully",
+      data: newShift,
     });
   } catch (error) {
     console.error("❌ CREATE SHIFT ERROR:", error);
-    res.status(500).json({ 
+
+    return res.status(500).json({
       success: false,
       message: "Server error",
-      error: error.message 
+      error: error.message,
     });
   }
 };
@@ -1632,100 +1664,148 @@ exports.updateMasterShift = async (req, res) => {
   }
 };
 
-// ✅ 4. GET ALL EMPLOYEE ASSIGNMENTS
+// GET ALL EMPLOYEE ASSIGNMENTS
 exports.getEmployeeAssignments = async (req, res) => {
   try {
+    const rawClientId =
+      req.params.clientId ||
+      req.query.clientId ||
+      req.body?.clientId ||
+      "";
+
+    const clientId = String(rawClientId).trim().toUpperCase();
+
+    if (!clientId) {
+      return res.status(400).json({
+        success: false,
+        message: "clientId is required",
+      });
+    }
+
+    console.log("📥 GET EMPLOYEE ASSIGNMENTS:", clientId);
+
     // 1. Fetch New Assignments
-    const newAssignments = await Shift.find({ 
+    const newAssignments = await Shift.find({
+      clientId,
       isMasterShift: false,
       isActive: true,
-      "employeeAssignment.employeeId": { $exists: true }
+      "employeeAssignment.employeeId": { $exists: true },
     });
-    
+
     for (const assignment of newAssignments) {
       await applyScheduledChangeIfDue(assignment);
     }
-    
-    const refreshedAssignments = await Shift.find({ 
+
+    // 2. Fetch Refreshed Assignments
+    const refreshedAssignments = await Shift.find({
+      clientId,
       isMasterShift: false,
       isActive: true,
-      "employeeAssignment.employeeId": { $exists: true }
+      "employeeAssignment.employeeId": { $exists: true },
     });
-    
-    // 2. Fetch Legacy Assignments
-    const legacyAssignments = await Shift.find({ 
+
+    // 3. Fetch Legacy Assignments
+    const legacyAssignments = await Shift.find({
+      clientId,
       employeeId: { $exists: true, $ne: null },
-      isMasterShift: { $exists: false }
+      isMasterShift: { $exists: false },
     });
-    
-    const convertedLegacy = legacyAssignments.map(legacy => {
+
+    const convertedLegacy = legacyAssignments.map((legacy) => {
       return {
         ...legacy.toObject(),
         isMasterShift: false,
         employeeAssignment: {
           employeeId: legacy.employeeId,
           employeeName: legacy.employeeName,
-          selectedTimeRange: legacy.startTime && legacy.endTime ? `${legacy.startTime} - ${legacy.endTime}` : "Not specified",
+          selectedTimeRange:
+            legacy.startTime && legacy.endTime
+              ? `${legacy.startTime} - ${legacy.endTime}`
+              : "Not specified",
           selectedDescription: `Legacy shift ${legacy.shiftType}`,
           startTime: legacy.startTime,
           endTime: legacy.endTime,
-          assignedDate: legacy.createdAt
-        }
+          assignedDate: legacy.createdAt,
+        },
       };
     });
-    
-    const allAssignments = [...refreshedAssignments, ...convertedLegacy];
 
-    // 3. Filter Active Employees
-    const activeAssignments = await Promise.all(allAssignments.map(async (assignment) => {
-        const empId = assignment.employeeAssignment?.employeeId || assignment.employeeId;
+    const allAssignments = [
+      ...refreshedAssignments,
+      ...convertedLegacy,
+    ];
+
+    // 4. Filter Active Employees (Same Client)
+    const activeAssignments = await Promise.all(
+      allAssignments.map(async (assignment) => {
+        const empId =
+          assignment.employeeAssignment?.employeeId ||
+          assignment.employeeId;
+
         if (!empId) return null;
-        const emp = await Employee.findOne({ employeeId: empId });
-        return emp && emp.status !== 'inactive' ? assignment : null;
-    }));
-    
-    const validAssignments = activeAssignments.filter(a => a !== null);
 
-    // ✅ 4. Calculate Stats for KPI Cards (Active Employees Only)
-    
-    // 👇 Yahan change kiya gaya hai (Sirf active employees count honge)
-    const totalEmployees = await Employee.countDocuments({ status: { $ne: 'inactive' } });
-    
-    const activeShifts = await Shift.countDocuments({ isMasterShift: true });
-    
+        const emp = await Employee.findOne({
+          clientId,
+          employeeId: empId,
+        });
+
+        return emp && emp.status !== "inactive" ? assignment : null;
+      })
+    );
+
+    const validAssignments = activeAssignments.filter(
+      (a) => a !== null
+    );
+
+    // 5. Calculate Stats (Same Client)
+
+    const totalEmployees = await Employee.countDocuments({
+      clientId,
+      status: { $ne: "inactive" },
+    });
+
+    const activeShifts = await Shift.countDocuments({
+      clientId,
+      isMasterShift: true,
+    });
+
     const today = new Date();
     today.setHours(0, 0, 0, 0);
+
     const tomorrow = new Date(today);
     tomorrow.setDate(tomorrow.getDate() + 1);
 
     const onShiftToday = await Shift.countDocuments({
-        isActive: true,
-        isMasterShift: false,
-        "employeeAssignment.effectiveFrom": { $lt: tomorrow }
+      clientId,
+      isActive: true,
+      isMasterShift: false,
+      "employeeAssignment.effectiveFrom": { $lt: tomorrow },
     });
 
     const stats = {
-        totalEmployees: totalEmployees, // Ab ye sirf active employees dikhayega
-        activeShifts: activeShifts,
-        assignedShifts: validAssignments.length, 
-        onShiftToday: onShiftToday
+      totalEmployees,
+      activeShifts,
+      assignedShifts: validAssignments.length,
+      onShiftToday,
     };
 
-    // 5. Send Response with Stats
-    res.status(200).json({ 
+    // 6. Send Response
+    return res.status(200).json({
       success: true,
+      clientId,
       data: validAssignments,
-      stats: stats 
+      stats,
     });
   } catch (error) {
     console.error("❌ GET ASSIGNMENTS ERROR:", error);
-    res.status(500).json({ 
+
+    return res.status(500).json({
       success: false,
-      message: "Server error"
+      message: "Server error",
+      error: error.message,
     });
   }
 };
-
 // ✅ 5. ASSIGN OR UPDATE SHIFT FOR EMPLOYEE
 exports.assignShiftToEmployee = async (req, res) => {
   try {

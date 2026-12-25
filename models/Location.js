@@ -24,11 +24,13 @@
 // );
 
 // module.exports = mongoose.model("Location", locationSchema);
-
 const mongoose = require("mongoose");
 
 const locationSchema = new mongoose.Schema(
   {
+    clientId: {
+      type: String,
+    },
     name: {
       type: String,
     },
@@ -46,7 +48,7 @@ const locationSchema = new mongoose.Schema(
       type: Boolean,
       default: true,
     },
-     fullAddress: {
+    fullAddress: {
       type: String,
     },
     assignedEmployees: [
