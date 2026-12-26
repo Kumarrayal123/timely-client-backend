@@ -7,6 +7,9 @@ const expenseCategorySchema = new mongoose.Schema({
     color: {
         type: String,
         default: "#3b82f6" // Default Blue color
+    },
+     clientId: {
+        type: String,
     }
 }, { timestamps: true });
 

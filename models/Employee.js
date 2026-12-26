@@ -424,6 +424,8 @@ const employeeSchema = new mongoose.Schema({
   bankAccountNo: { type: String, default: "" },
   ifscCode: { type: String, default: "" },
 
+      clientId: { type: String, },
+
   // ✅ PAN Card Number
   panNumber: { type: String, default: "" },
   // ✅ PAN Document (PDF / Image upload)

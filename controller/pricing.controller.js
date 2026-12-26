@@ -263,6 +263,173 @@ exports.getPlans = async (req, res) => {
   }
 };
 
+
+
+const ALLOWED_INCREMENTS = [5, 10, 15, 20, 25, 30];
+const BASE_CHARGE = 500; // ₹500 per 5 employees
+
+// ─────────────────────────────────────────────
+// POST /api/pricing/create-razorpay-order
+// Body: { pricingOrderId, increment }
+// ─────────────────────────────────────────────
+exports.createRazorpayOrder = async (req, res) => {
+  try {
+    const { pricingOrderId, increment } = req.body;
+
+    if (!pricingOrderId) {
+      return res.status(400).json({
+        success: false,
+        message: "pricingOrderId required",
+      });
+    }
+
+    const inc = Number(increment);
+    if (!ALLOWED_INCREMENTS.includes(inc)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid increment. Allowed: 5, 10, 15, 20, 25, 30",
+      });
+    }
+
+    const pricingOrder = await PricingOrder.findById(pricingOrderId);
+    if (!pricingOrder) {
+      return res.status(404).json({
+        success: false,
+        message: "Pricing order not found",
+      });
+    }
+
+    // ₹500 per 5 employees → paise me
+    const amount = (inc / 5) * BASE_CHARGE * 100;
+
+    const cfg = getRazorpayConfig();
+    const razorpay = new Razorpay({
+      key_id: cfg.key_id,
+      key_secret: cfg.key_secret,
+    });
+
+    const rzpOrder = await razorpay.orders.create({
+      amount,
+      currency: "INR",
+      receipt: `emp_${pricingOrderId}_${Date.now()}`,
+      notes: {
+        pricingOrderId: String(pricingOrderId),
+        increment: String(inc),
+      },
+    });
+
+    // save pending order id
+    pricingOrder.razorpayOrderId = rzpOrder.id;
+    pricingOrder.paymentStatus = "pending";
+    await pricingOrder.save();
+
+    return res.json({
+      success: true,
+      order: rzpOrder,
+      key_id: cfg.key_id,
+      amount,
+      pricingOrderId,
+      increment: inc,
+    });
+  } catch (err) {
+    console.error("createRazorpayOrder error:", err);
+    return res.status(500).json({
+      success: false,
+      message: err.message || "Failed to create Razorpay order",
+    });
+  }
+};
+
+// ─────────────────────────────────────────────
+// POST /api/pricing/increase-employee-limit
+// Body: { pricingOrderId, increment, razorpay_order_id, razorpay_payment_id, razorpay_signature }
+// ─────────────────────────────────────────────
+exports.verifyAndIncreaseEmployeeLimit = async (req, res) => {
+  try {
+    const {
+      pricingOrderId,
+      increment,
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
+    } = req.body;
+
+    if (
+      !pricingOrderId ||
+      !increment ||
+      !razorpay_order_id ||
+      !razorpay_payment_id ||
+      !razorpay_signature
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Missing required fields",
+      });
+    }
+
+    const inc = Number(increment);
+    if (!ALLOWED_INCREMENTS.includes(inc)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid increment",
+      });
+    }
+
+    // ✅ Verify Razorpay signature
+    const cfg = getRazorpayConfig();
+    const expectedSignature = crypto
+      .createHmac("sha256", cfg.key_secret)
+      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+      .digest("hex");
+
+    if (expectedSignature !== razorpay_signature) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid payment signature",
+      });
+    }
+
+    const pricingOrder = await PricingOrder.findById(pricingOrderId);
+    if (!pricingOrder) {
+      return res.status(404).json({
+        success: false,
+        message: "Pricing order not found",
+      });
+    }
+
+    // ✅ Increment employee limit
+    pricingOrder.employeeLimit = (pricingOrder.employeeLimit || 5) + inc;
+    pricingOrder.razorpayOrderId = razorpay_order_id;
+    pricingOrder.razorpayPaymentId = razorpay_payment_id;
+    pricingOrder.paymentStatus = "paid";
+    pricingOrder.lastPaymentDate = new Date();
+    pricingOrder.paymentHistory = pricingOrder.paymentHistory || [];
+    pricingOrder.paymentHistory.push({
+      razorpayOrderId: razorpay_order_id,
+      razorpayPaymentId: razorpay_payment_id,
+      amount: (inc / 5) * BASE_CHARGE * 100,
+      increment: inc,
+      paidAt: new Date(),
+    });
+
+    await pricingOrder.save();
+
+    return res.json({
+      success: true,
+      message: "Employee limit updated successfully",
+      employeeLimit: pricingOrder.employeeLimit,
+      pricingOrder,
+    });
+  } catch (err) {
+    console.error("verifyAndIncreaseEmployeeLimit error:", err);
+    return res.status(500).json({
+      success: false,
+      message: err.message || "Failed to update employee limit",
+    });
+  }
+};
+
+
 // POST /api/pricing/plans
 exports.upsertPlan = async (req, res) => {
   try {

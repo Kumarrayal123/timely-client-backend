@@ -4342,6 +4342,7 @@ const fs = require("fs");
 const NodeGeocoder = require("node-geocoder");
 const nodemailer = require('nodemailer');
 const Admin = require("../models/Admin");
+const PricingOrder = require("../models/PricingOrder");
 const jwt = require("jsonwebtoken");
 
 
@@ -4424,7 +4425,10 @@ const getEmployeeByPhone = async (req, res) => {
 };
 
 // ==================== ADD EMPLOYEE ====================
-// ==================== ADD EMPLOYEE ====================
+
+
+// Update model path if your PricingOrder model is located elsewhere.
+
 const addEmployee = async (req, res) => {
   try {
     const {
@@ -4436,14 +4440,14 @@ const addEmployee = async (req, res) => {
       permissions, maxCL, maxSL, maxEL, maxCompOff,
       ctc, basicPay, hra, conveyanceAllowance, medicalAllowance,
       performanceAllowance, specialAllowance, ptax, gmc, gmcAmount, otherDeductions,
-      
+
       gender,
       reportingManager,
       employmentType,
       salaryEffectiveDate,
       weekOffDay,
       address,
-      
+
       // Bank & Document fields
       bankName,
       bankAccountNo,
@@ -4454,7 +4458,7 @@ const addEmployee = async (req, res) => {
       pfNumber,
       esicNumber,
 
-      // ✅ Document URLs & metadata
+      // Document URLs & metadata
       panDocumentUrl,
       panDocumentFileName,
       panDocumentFileType,
@@ -4462,39 +4466,168 @@ const addEmployee = async (req, res) => {
       aadharDocumentUrl,
       aadharDocumentFileName,
       aadharDocumentFileType,
-      aadharDocumentFileSize
+      aadharDocumentFileSize,
+
+      clientId
     } = req.body;
 
-    // ✅ FIX: name = firstName + lastName (trim only — case preserve)
-    const name = `${firstName || ''} ${lastName || ''}`.trim();
-    
-    const existingEmployee = await Employee.findOne({ $or: [{ email }, { employeeId }, { phone }] });
+    // Validate clientId
+    if (!clientId) {
+      return res.status(400).json({
+        success: false,
+        message: "Client ID is required."
+      });
+    }
+
+    // ==========================================
+    // 1. CHECK ACTIVE PRICING ORDER
+    // ==========================================
+
+    const activeOrder = await PricingOrder.findOne({
+      clientId,
+      paymentStatus: "paid",
+      status: "active",
+      endDate: { $gt: new Date() }
+    }).sort({ createdAt: -1 });
+
+    if (!activeOrder) {
+      return res.status(403).json({
+        success: false,
+        message: "You do not have an active subscription. Please purchase or renew your plan to create employees."
+      });
+    }
+
+    // ==========================================
+    // 2. GET EMPLOYEE LIMIT FROM HRMS PRODUCT
+    // ==========================================
+
+    const hrmsProduct = activeOrder.products?.find(product =>
+      /HRMS management/i.test(product.label || "")
+    );
+
+    if (!hrmsProduct) {
+      return res.status(403).json({
+        success: false,
+        message: "Your current subscription does not include HRMS employee management. Please upgrade your plan to access this feature."
+      });
+    }
+
+    // Example: HRMS management (up to 5 employees)
+    const limitMatch = hrmsProduct.label.match(/up to\s+(\d+)\s+employees/i);
+
+    if (!limitMatch) {
+      return res.status(403).json({
+        success: false,
+        message: "Unable to determine the employee limit for your current plan. Please contact support or upgrade your subscription."
+      });
+    }
+
+    const employeeLimit = Number(limitMatch[1]);
+
+    // ==========================================
+    // 3. COUNT EXISTING EMPLOYEES FOR CLIENT
+    // ==========================================
+
+    const existingEmployeeCount = await Employee.countDocuments({
+      clientId
+    });
+
+    console.log("Employee Plan Validation:", {
+      clientId,
+      planName: activeOrder.planName,
+      employeeLimit,
+      existingEmployeeCount
+    });
+
+    // ==========================================
+    // 4. CHECK EMPLOYEE CREATION LIMIT
+    // ==========================================
+
+    if (existingEmployeeCount >= employeeLimit) {
+      return res.status(403).json({
+        success: false,
+        limitReached: true,
+        employeeLimit,
+        existingEmployeeCount,
+        message: `You have reached the maximum employee limit of ${employeeLimit} allowed under your current ${activeOrder.planName} plan. Please upgrade your subscription to add more employees.`
+      });
+    }
+
+    // ==========================================
+    // 5. CHECK DUPLICATE EMPLOYEE
+    // ==========================================
+
+    const existingEmployee = await Employee.findOne({
+      $or: [
+        ...(email ? [{ email }] : []),
+        ...(employeeId ? [{ employeeId }] : []),
+        ...(phone ? [{ phone }] : [])
+      ]
+    });
 
     if (existingEmployee) {
-      return res.status(400).json({ success: false, message: "Employee with this email, ID or phone already exists" });
+      return res.status(400).json({
+        success: false,
+        message: "An employee with this email, employee ID, or phone number already exists."
+      });
     }
+
+    // ==========================================
+    // 6. EMPLOYEE DETAILS
+    // ==========================================
+
+    const name = `${firstName || ""} ${lastName || ""}`.trim();
 
     const defaultMonthDays = 30;
     const weekOffPerMonthValue = Number(weekOffPerMonth) || 0;
     const assignedWorkingDays = defaultMonthDays - weekOffPerMonthValue;
 
     const newEmployee = new Employee({
-      name, firstName, lastName, email, password, department, role,
+      clientId,
+      name,
+      firstName,
+      lastName,
+      email,
+      password,
+      department,
+      role,
+
       dob: dob ? new Date(dob) : null,
-      addressLine1, addressLine2, city, state, pinCode, country: country || "India",
-      weekOffType, weekOffCount: weekOffCount || 0,
-      shiftType: shiftType || "A", shiftHours: shiftHours || 8,
-      joinDate: joinDate ? new Date(joinDate) : null, phone, employeeId, location: locationId,
-      parentsName, alternateNumber,
-      
-      gender: gender || '',
-      reportingManager: reportingManager || '',
-      employmentType: employmentType || 'fulltime',
-      salaryEffectiveDate: salaryEffectiveDate ? new Date(salaryEffectiveDate) : null,
-      weekOffDay: weekOffDay || 'Sunday',
-      address: address || '',
-      
-      // Bank & Document fields
+
+      addressLine1,
+      addressLine2,
+      city,
+      state,
+      pinCode,
+      country: country || "India",
+
+      weekOffType,
+      weekOffCount: weekOffCount || 0,
+
+      shiftType: shiftType || "A",
+      shiftHours: shiftHours || 8,
+
+      joinDate: joinDate ? new Date(joinDate) : null,
+
+      phone,
+      employeeId,
+      location: locationId,
+
+      parentsName,
+      alternateNumber,
+
+      gender: gender || "",
+      reportingManager: reportingManager || "",
+      employmentType: employmentType || "fulltime",
+
+      salaryEffectiveDate: salaryEffectiveDate
+        ? new Date(salaryEffectiveDate)
+        : null,
+
+      weekOffDay: weekOffDay || "Sunday",
+      address: address || "",
+
+      // Bank Details
       bankName: bankName || "",
       bankAccountNo: bankAccountNo || "",
       ifscCode: ifscCode || "",
@@ -4504,62 +4637,130 @@ const addEmployee = async (req, res) => {
       pfNumber: pfNumber || "",
       esicNumber: esicNumber || "",
 
-      // Document data
+      // PAN Document
       panDocumentUrl: panDocumentUrl || "",
       panDocumentFileName: panDocumentFileName || "",
       panDocumentFileType: panDocumentFileType || "",
       panDocumentFileSize: Number(panDocumentFileSize) || 0,
+
+      // Aadhar Document
       aadharDocumentUrl: aadharDocumentUrl || "",
       aadharDocumentFileName: aadharDocumentFileName || "",
       aadharDocumentFileType: aadharDocumentFileType || "",
       aadharDocumentFileSize: Number(aadharDocumentFileSize) || 0,
-      
-      salaryPerMonth: Number(salaryPerMonth) || 0, ctc: Number(ctc) || 0,
-      basicPay: Number(basicPay) || 0, hra: Number(hra) || 0,
+
+      // Salary Details
+      salaryPerMonth: Number(salaryPerMonth) || 0,
+      ctc: Number(ctc) || 0,
+      basicPay: Number(basicPay) || 0,
+      hra: Number(hra) || 0,
       conveyanceAllowance: Number(conveyanceAllowance) || 0,
       medicalAllowance: Number(medicalAllowance) || 0,
       performanceAllowance: Number(performanceAllowance) || 0,
       specialAllowance: Number(specialAllowance) || 0,
-      ptax: Number(ptax) || 0, gmc: gmc || "", gmcAmount: Number(gmcAmount) || 0,
+      ptax: Number(ptax) || 0,
+      gmc: gmc || "",
+      gmcAmount: Number(gmcAmount) || 0,
       otherDeductions: Number(otherDeductions) || 0,
+
       weekOffPerMonth: weekOffPerMonthValue,
       permissions: permissions || [],
+
       maxCL: maxCL !== undefined ? Number(maxCL) : 0,
       maxSL: maxSL !== undefined ? Number(maxSL) : 0,
       maxEL: maxEL !== undefined ? Number(maxEL) : 0,
       maxCompOff: maxCompOff !== undefined ? Number(maxCompOff) : 0,
+
       salaryIncrements: [],
       futureIncrements: [],
-      assignedWorkingDays: assignedWorkingDays > 0 ? assignedWorkingDays : 26
+
+      assignedWorkingDays: assignedWorkingDays > 0
+        ? assignedWorkingDays
+        : 26
     });
+
+    // ==========================================
+    // 7. SAVE EMPLOYEE
+    // ==========================================
+
     await newEmployee.save();
+
+    console.log("Employee created successfully:", {
+      employeeId: newEmployee.employeeId,
+      clientId,
+      totalEmployees: existingEmployeeCount + 1,
+      employeeLimit
+    });
+
+    // ==========================================
+    // 8. SYNC EMPLOYEE SHIFT
+    // ==========================================
 
     if (shiftType) {
       try {
         const { syncEmployeeShift } = require("./shift.controller");
-        await syncEmployeeShift(newEmployee.employeeId, newEmployee.name, shiftType);
-        console.log(`✅ [ADD] Shift synced to ${shiftType} for ${newEmployee.employeeId}`);
+
+        await syncEmployeeShift(
+          newEmployee.employeeId,
+          newEmployee.name,
+          shiftType
+        );
+
+        console.log(
+          `Shift synced to ${shiftType} for ${newEmployee.employeeId}`
+        );
+
       } catch (shiftSyncErr) {
-        console.error("⚠️ Failed to sync shift on employee add:", shiftSyncErr.message);
+        console.error(
+          "Failed to sync shift on employee add:",
+          shiftSyncErr.message
+        );
       }
     }
-    
-    // ✅ FIX: Dono "data" aur "employee" keys bhejo
-    res.status(201).json({ 
-      success: true, 
-      message: "Employee added successfully", 
-      data: newEmployee,        // frontend "data" use karta hai
-      employee: newEmployee     // backward compat
+
+    // ==========================================
+    // 9. SUCCESS RESPONSE
+    // ==========================================
+
+    return res.status(201).json({
+      success: true,
+      message: "Employee added successfully.",
+      data: newEmployee,
+      employee: newEmployee,
+      employeeUsage: {
+        totalEmployees: existingEmployeeCount + 1,
+        employeeLimit,
+        remainingEmployees:
+          employeeLimit - (existingEmployeeCount + 1)
+      }
     });
+
   } catch (error) {
     console.error("Add employee error:", error);
-    res.status(500).json({ success: false, message: "Server error", error: error.message });
+
+    return res.status(500).json({
+      success: false,
+      message: "An error occurred while creating the employee.",
+      error: error.message
+    });
   }
 };
+
+
+
 // ==================== GET ALL EMPLOYEES ====================
 const getEmployees = async (req, res) => {
   try {
-    const employees = await Employee.find();
+    const clientId = String(req.query.clientId || "").trim().toUpperCase();
+
+    if (!clientId) {
+      return res.status(400).json({
+        success: false,
+        message: "clientId is required",
+      });
+    }
+
+    const employees = await Employee.find({ clientId });
     const currentMonth = new Date().toISOString().slice(0, 7); // "2026-12"
 
     const employeesWithSalary = await Promise.all(employees.map(async (emp) => {
@@ -4567,11 +4768,14 @@ const getEmployees = async (req, res) => {
         const salary = await emp.getSalaryForMonth(currentMonth);
         return {
           ...emp.toObject(),
-          salaryForCurrentMonth: salary.salaryPerMonth,   // ✅ current month ki salary
-          currentMonthSalary: salary,                      // ✅ poora breakdown (basic, hra, etc.)
+          salaryForCurrentMonth: salary.salaryPerMonth,
+          currentMonthSalary: salary,
         };
       } catch (e) {
-        return { ...emp.toObject(), salaryForCurrentMonth: emp.salaryPerMonth };
+        return {
+          ...emp.toObject(),
+          salaryForCurrentMonth: emp.salaryPerMonth
+        };
       }
     }));
 
@@ -4580,7 +4784,6 @@ const getEmployees = async (req, res) => {
     res.status(500).json({ message: "Server Error", error });
   }
 };
-
 
 
 // ==================== GET ALL EMPLOYEES ====================
@@ -5488,30 +5691,73 @@ const claimOT = async (req, res) => {
   }
 };
 
+
 const getAllOTClaimsWithDetails = async (req, res) => {
   try {
-    const { status, employeeId, fromDate, toDate, page = 1, limit = 10 } = req.query;
-    let filter = {};
+    const {
+      status,
+      employeeId,
+      fromDate,
+      toDate,
+      page = 1,
+      limit = 10
+    } = req.query;
+
+    const clientId = String(req.query.clientId || "").trim().toUpperCase();
+
+    if (!clientId) {
+      return res.status(400).json({
+        success: false,
+        message: "clientId is required"
+      });
+    }
+
+    let filter = { clientId };
+
     if (status) filter.status = status;
     if (employeeId) filter.employeeId = employeeId;
+
     if (fromDate || toDate) {
       filter.date = {};
       if (fromDate) filter.date.$gte = new Date(fromDate);
       if (toDate) filter.date.$lte = new Date(toDate);
     }
+
     const pageNum = parseInt(page);
     const limitNum = parseInt(limit);
     const skip = (pageNum - 1) * limitNum;
-    const claims = await ClaimedOT.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limitNum).lean();
+
+    const claims = await ClaimedOT.find(filter)
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limitNum)
+      .lean();
+
     const totalCount = await ClaimedOT.countDocuments(filter);
+
     const employeeIds = [...new Set(claims.map(c => c.employeeId))];
     const attendanceIds = claims.map(c => c.attendanceId);
-    const employees = await Employee.find({ employeeId: { $in: employeeIds } }, 'employeeId name email department designation profileImage salaryPerMonth').lean();
-    const attendances = await Attendance.find({ _id: { $in: attendanceIds } }, 'checkInTime checkOutTime totalHours').lean();
+
+    const employees = await Employee.find({
+      clientId,
+      employeeId: { $in: employeeIds }
+    }, 'employeeId name email department designation profileImage salaryPerMonth').lean();
+
+    const attendances = await Attendance.find({
+      clientId,
+      _id: { $in: attendanceIds }
+    }, 'checkInTime checkOutTime totalHours').lean();
+
     const employeeMap = {};
-    employees.forEach(emp => { employeeMap[emp.employeeId] = emp; });
+    employees.forEach(emp => {
+      employeeMap[emp.employeeId] = emp;
+    });
+
     const attendanceMap = {};
-    attendances.forEach(att => { attendanceMap[att._id.toString()] = att; });
+    attendances.forEach(att => {
+      attendanceMap[att._id.toString()] = att;
+    });
+
     const claimsWithDetails = claims.map(claim => ({
       ...claim,
       employeeDetails: employeeMap[claim.employeeId] || null,
@@ -5520,6 +5766,7 @@ const getAllOTClaimsWithDetails = async (req, res) => {
       formattedOTHours: `${claim.otHours}h`,
       statusBadge: claim.status === 'pending' ? '🟡 Pending' : claim.status === 'approved' ? '🟢 Approved' : '🔴 Rejected'
     }));
+
     const summary = {
       totalClaims: totalCount,
       totalOTHours: claimsWithDetails.reduce((s, c) => s + (c.otHours || 0), 0),
@@ -5527,14 +5774,23 @@ const getAllOTClaimsWithDetails = async (req, res) => {
       approvedCount: claimsWithDetails.filter(c => c.status === 'approved').length,
       rejectedCount: claimsWithDetails.filter(c => c.status === 'rejected').length,
       totalPages: Math.ceil(totalCount / limitNum),
-      currentPage: pageNum, perPage: limitNum
+      currentPage: pageNum,
+      perPage: limitNum
     };
-    res.status(200).json({ success: true, summary, claims: claimsWithDetails });
+
+    res.status(200).json({
+      success: true,
+      summary,
+      claims: claimsWithDetails
+    });
+
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
   }
 };
-
 const updateOTClaimStatus = async (req, res) => {
   try {
     const { id } = req.params;
@@ -5766,31 +6022,60 @@ const getLocation = async (req, res) => {
     res.status(500).json({ success: false, message: error.message });
   }
 };
-
 const getAllEmployeeLocations = async (req, res) => {
   try {
-    const employees = await Employee.find({ latitude: { $exists: true, $ne: null }, longitude: { $exists: true, $ne: null } });
+    const clientId = String(req.query.clientId || "").trim().toUpperCase();
+
+    if (!clientId) {
+      return res.status(400).json({
+        success: false,
+        message: "clientId is required",
+      });
+    }
+
+    const employees = await Employee.find({
+      clientId,
+      latitude: { $exists: true, $ne: null },
+      longitude: { $exists: true, $ne: null }
+    });
+
     const employeeData = employees.map(emp => ({
-      _id: emp._id, name: emp.name, email: emp.email, phone: emp.phone,
-      employeeId: emp.employeeId, department: emp.department, role: emp.role,
-      latitude: emp.latitude, longitude: emp.longitude, address: emp.address || null,
+      _id: emp._id,
+      name: emp.name,
+      email: emp.email,
+      phone: emp.phone,
+      employeeId: emp.employeeId,
+      department: emp.department,
+      role: emp.role,
+      latitude: emp.latitude,
+      longitude: emp.longitude,
+      address: emp.address || null,
       lastLocationUpdate: emp.lastLocationUpdate,
       lastLoginLocation: emp.lastLoginLocation,
       lastCheckInLocation: emp.lastCheckInLocation,
       lastCheckOutLocation: emp.lastCheckOutLocation,
       locationHistory: emp.locationHistory || [],
-      status: emp.status, profileImage: emp.profileImage
+      status: emp.status,
+      profileImage: emp.profileImage
     }));
+
     res.status(200).json({
-      success: true, count: employeeData.length,
-      stats: { total: employeeData.length, withAddress: employeeData.filter(e => e.address).length },
+      success: true,
+      count: employeeData.length,
+      stats: {
+        total: employeeData.length,
+        withAddress: employeeData.filter(e => e.address).length
+      },
       employees: employeeData
     });
+
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
   }
 };
-
 const updateImageCaptureAttendance = async (req, res) => {
   try {
     const { employeeId, employeeIds, isAllowed } = req.body;

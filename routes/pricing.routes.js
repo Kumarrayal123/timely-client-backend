@@ -13,6 +13,8 @@ const {
   getOrderById,
   getCoupons,
   upsertCoupon,
+  createRazorpayOrder,
+  verifyAndIncreaseEmployeeLimit
 } = require("../controller/pricing.controller");
 
 // Plans
@@ -32,5 +34,9 @@ router.post("/payment-failed", markPaymentFailed);
 router.post("/callback-request", createCallbackRequest);
 router.get("/orders", getOrders);
 router.get("/orders/:id", getOrderById);
+
+router.post("/create-razorpay-order", createRazorpayOrder);
+
+router.post("/increase-employee-limit", verifyAndIncreaseEmployeeLimit);
 
 module.exports = router;

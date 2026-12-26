@@ -364,11 +364,23 @@ const getCompanyEvents = async (req, res) => {
 // ==========================================
 const getCompanyEventsByEmployee = async (req, res) => {
   try {
-    const { month, type, search, employeeId } = req.query;
+    const { month, type, search, employeeId, clientId } = req.query;
 
-    // 1. Saare active employees fetch karo
-    // (Aapke schema me status: 'active' | 'inactive')
-    const employees = await Employee.find({ status: 'active' });
+    // ✅ clientId required check
+    if (!clientId || String(clientId).trim() === "") {
+      return res.status(400).json({
+        success: false,
+        message: "clientId is required",
+      });
+    }
+
+    const normalizedClientId = String(clientId).trim().toUpperCase();
+
+    // 1. Sirf is client ke active employees fetch karo
+    const employees = await Employee.find({
+      status: 'active',
+      clientId: normalizedClientId,
+    });
 
     // 2. Agar specific employee chahiye
     let targetEmployees = employees;
@@ -395,16 +407,14 @@ const getCompanyEventsByEmployee = async (req, res) => {
       if (emp.dob) {
         const dob = new Date(emp.dob);
         if (!isNaN(dob.getTime())) {
-          // Is saal ka birthday
           let bdayThisYear = new Date(today.getFullYear(), dob.getMonth(), dob.getDate());
-          
-          // Agar nikal gaya toh agle saal ka
+
           if (bdayThisYear < today) {
             bdayThisYear = new Date(today.getFullYear() + 1, dob.getMonth(), dob.getDate());
           }
-          
+
           const diffDays = Math.ceil((bdayThisYear - today) / (1000 * 60 * 60 * 24));
-          
+
           upcomingEvents.push({
             id: `bday-${primaryId}`,
             employeeId: primaryId,
@@ -424,21 +434,16 @@ const getCompanyEventsByEmployee = async (req, res) => {
       // ── 🏆 WORK ANNIVERSARY (joinDate ke according) ──
       if (emp.joinDate) {
         const joinDate = new Date(emp.joinDate);
-        // Sirf tab jab joining date is saal se pehle ki ho
         if (!isNaN(joinDate.getTime()) && joinDate.getFullYear() < today.getFullYear()) {
-          // Is saal ka anniversary
           let anniversaryThisYear = new Date(today.getFullYear(), joinDate.getMonth(), joinDate.getDate());
-          
-          // Agar nikal gaya toh agle saal ka
+
           if (anniversaryThisYear < today) {
             anniversaryThisYear = new Date(today.getFullYear() + 1, joinDate.getMonth(), joinDate.getDate());
           }
-          
+
           const diffDays = Math.ceil((anniversaryThisYear - today) / (1000 * 60 * 60 * 24));
-          
-          // Kitne saal complete ho rahe hain
           const years = anniversaryThisYear.getFullYear() - joinDate.getFullYear();
-          
+
           upcomingEvents.push({
             id: `anniv-${primaryId}`,
             employeeId: primaryId,
@@ -496,6 +501,7 @@ const getCompanyEventsByEmployee = async (req, res) => {
     // 7. Response
     res.status(200).json({
       success: true,
+      clientId: normalizedClientId,
       stats,
       events: filteredEvents,
       totalFiltered: filteredEvents.length,
@@ -510,7 +516,6 @@ const getCompanyEventsByEmployee = async (req, res) => {
     });
   }
 };
-
 // ==========================================
 // GET SINGLE EVENT
 // ==========================================

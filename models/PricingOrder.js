@@ -70,6 +70,22 @@ const pricingOrderSchema = new mongoose.Schema(
       default: "",
       index: true,
     },
+      employeeLimit: { type: Number, default: 5 },
+        paymentStatus: {
+    type: String,
+    enum: ["pending", "paid", "failed"],
+    default: "pending",
+  },
+  lastPaymentDate: { type: Date },
+  paymentHistory: [
+    {
+      razorpayOrderId: String,
+      razorpayPaymentId: String,
+      amount: Number,          // paise me
+      increment: Number,       // kitne employees badhe
+      paidAt: { type: Date, default: Date.now },
+    },
+  ],
     razorpayPaymentId: {
       type: String,
       default: "",

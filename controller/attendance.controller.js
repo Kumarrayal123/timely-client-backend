@@ -3467,6 +3467,9 @@ exports.getAllAttendance = async (req, res) => {
     });
   }
 };
+
+
+
 // ---------------- Today's Attendance (Optimized + Stats) ----------------
 exports.getTodayAttendance = async (req, res) => {
   const startTime = process.hrtime.bigint();
@@ -4742,6 +4745,8 @@ function setAttListCached(key, data) {
 // ═══════════════════════════════════════════════════════════════
 //  Controller
 // ═══════════════════════════════════════════════════════════════
+
+
 exports.getAttendanceListPageData = async (req, res) => {
   const reqStart = process.hrtime.bigint();
   try {
@@ -4756,12 +4761,21 @@ exports.getAttendanceListPageData = async (req, res) => {
       designation,
     } = req.query;
 
+    const clientId = String(req.query.clientId || "").trim().toUpperCase();
+
+    if (!clientId) {
+      return res.status(400).json({
+        success: false,
+        message: "clientId is required",
+      });
+    }
+
     const pageNum = Math.max(1, parseInt(page) || 1);
     const limitNum = Math.min(100, Math.max(1, parseInt(limit) || 10));
     const skip = (pageNum - 1) * limitNum;
 
     // ── CACHE CHECK ──
-    const cacheKey = `attList:${month || ''}:${fromDate || ''}:${toDate || ''}:${pageNum}:${limitNum}:${search || ''}:${department || ''}:${designation || ''}`;
+    const cacheKey = `attList:${clientId}:${month || ''}:${fromDate || ''}:${toDate || ''}:${pageNum}:${limitNum}:${search || ''}:${department || ''}:${designation || ''}`;
     const cached = getAttListCached(cacheKey);
     if (cached) {
       const elapsed = Number(process.hrtime.bigint() - reqStart) / 1e6;
@@ -4774,6 +4788,7 @@ exports.getAttendanceListPageData = async (req, res) => {
     const INACTIVE_IDS = ['EMP002', 'EMP003', 'EMP004', 'EMP008', 'EMP010', 'EMP018', 'EMP019'];
 
     const employees = await Employee.find({
+      clientId,
       status: { $ne: 'inactive' },
       employeeId: { $nin: INACTIVE_IDS },
     })
@@ -4830,7 +4845,10 @@ exports.getAttendanceListPageData = async (req, res) => {
       );
     }
 
-    const filter = { employeeId: { $in: allowedIds } };
+    const filter = {
+      clientId,
+      employeeId: { $in: allowedIds }
+    };
 
     // ── 4. Date filter ──
     if (fromDate && toDate) {
@@ -4849,7 +4867,7 @@ exports.getAttendanceListPageData = async (req, res) => {
       };
     }
 
-    // ── 5. ✅ Ek hi aggregation: page records + 3 counts (facet) ──
+    // ── 5. Ek hi aggregation: page records + 3 counts (facet) ──
     const [agg] = await Attendance.aggregate([
       { $match: filter },
       {

@@ -35,8 +35,8 @@ exports.addExpense = async (req, res) => {
             finalUpsellValue = stops.reduce((sum, stop) => sum + (Number(stop.upsellValue) || 0), 0);
             const stopsTotalKm = stops.reduce((sum, stop) => sum + (Number(stop.km) || 0), 0);
             if (stopsTotalKm > 0) {
-               finalKm = stopsTotalKm;
-               totalAmount = (finalKm * rateApplied).toFixed(2);
+                finalKm = stopsTotalKm;
+                totalAmount = (finalKm * rateApplied).toFixed(2);
             }
         }
 
@@ -58,7 +58,7 @@ exports.addExpense = async (req, res) => {
 
         // ✅ Manually fetch employee details
         const employee = await Employee.findOne({ employeeId });
-        
+
         const expenseWithDetails = {
             ...newExpense.toObject(),
             employeeDetails: employee || null
@@ -207,45 +207,90 @@ exports.getMyExpenses = async (req, res) => {
 };
 
 
-
-// 📊 Get all expenses (Admin view) - WITHOUT POPULATE
+// 📊 Get all expenses (Admin view) - clientId filter via Employee lookup
 exports.getAllExpenses = async (req, res) => {
     try {
-        const { month } = req.query; // Format expected: "YYYY-MM" (e.g., "2024-05")
+        const { month, clientId } = req.query;
 
-        let query = {};
+        // ✅ clientId required
+        if (!clientId || String(clientId).trim() === "") {
+            return res.status(400).json({
+                success: false,
+                message: "clientId is required"
+            });
+        }
 
-        // ✅ Agar frontend se month aaya hai toh date range set karo
+        const normalizedClientId = String(clientId).trim().toUpperCase();
+
+        // 1️⃣ Us client ke saare employees nikaalo
+        const clientEmployees = await Employee.find({
+            clientId: normalizedClientId
+        }).select("employeeId").lean();
+
+        const employeeIds = clientEmployees
+            .map(e => e.employeeId)
+            .filter(Boolean);
+
+        // Agar us client me koi employee hi nahi hai → empty response
+        if (employeeIds.length === 0) {
+            return res.status(200).json({
+                success: true,
+                clientId: normalizedClientId,
+                data: [],
+                stats: {
+                    totalEmployees: 0,
+                    totalVisits: 0,
+                    totalDistance: 0,
+                    totalReimbursement: 0,
+                    todayTotal: 0
+                }
+            });
+        }
+
+        // 2️⃣ Expense query banao — sirf un employees ke expenses
+        let query = {
+            employeeId: { $in: employeeIds }
+        };
+
         if (month) {
             const [year, monthNum] = month.split('-');
             const startDate = new Date(year, monthNum - 1, 1);
-            const endDate = new Date(year, monthNum, 0, 23, 59, 59, 999); // Last day of month
-            
+            const endDate = new Date(year, monthNum, 0, 23, 59, 59, 999);
+
             query.date = {
                 $gte: startDate,
                 $lte: endDate
             };
         }
 
-        // 1️⃣ Fetch filtered expenses
         const expenses = await Expense.find(query).sort({ date: -1 }).lean();
-        
-        // 2️⃣ Fetch employee details manually for each expense
-        const expensesWithDetails = await Promise.all(
-            expenses.map(async (expense) => {
-                const employee = await Employee.findOne({ employeeId: expense.employeeId }).lean();
-                return {
-                    ...expense,
-                    employeeDetails: employee || null
-                };
-            })
-        );
 
-        // 3️⃣ Calculate Stats (Based on filtered data)
+        // 3️⃣ Employee details attach karo (sirf us client ke employees se)
+        const empMap = {};
+        clientEmployees.forEach(e => {
+            empMap[e.employeeId] = e;
+        });
+
+        // Full employee details fetch karo (optional — agar employeeDetails chahiye)
+        const fullEmployees = await Employee.find({
+            clientId: normalizedClientId
+        }).lean();
+
+        const fullEmpMap = {};
+        fullEmployees.forEach(e => {
+            fullEmpMap[e.employeeId] = e;
+        });
+
+        const expensesWithDetails = expenses.map(expense => ({
+            ...expense,
+            employeeDetails: fullEmpMap[expense.employeeId] || null
+        }));
+
+        // 4️⃣ Stats calculate karo
         const uniqueEmployees = new Set(expenses.map(e => e.employeeId));
-        
+
         const today = new Date();
-        today.setHours(0, 0, 0, 0); 
+        today.setHours(0, 0, 0, 0);
 
         let totalVisits = 0;
         let totalDistance = 0;
@@ -274,9 +319,11 @@ exports.getAllExpenses = async (req, res) => {
 
         res.status(200).json({
             success: true,
+            clientId: normalizedClientId,
             data: expensesWithDetails,
             stats: stats
         });
+
     } catch (error) {
         console.error("Get all expenses error:", error);
         res.status(500).json({
@@ -399,9 +446,9 @@ exports.updateExpense = async (req, res) => {
         const updatedExpense = await Expense.findByIdAndUpdate(
             id,
             updateData,
-            { 
+            {
                 new: true,           // ✅ Returns updated document
-                runValidators: true 
+                runValidators: true
             }
         );
 
@@ -447,9 +494,9 @@ exports.deleteExpense = async (req, res) => {
         const deletedExpense = await Expense.findByIdAndDelete(id);
 
         if (!deletedExpense) {
-            return res.status(404).json({ 
-                success: false, 
-                message: "Expense not found" 
+            return res.status(404).json({
+                success: false,
+                message: "Expense not found"
             });
         }
 
@@ -460,17 +507,17 @@ exports.deleteExpense = async (req, res) => {
             employeeDetails: employee || null
         };
 
-        res.status(200).json({ 
-            success: true, 
+        res.status(200).json({
+            success: true,
             message: "Expense deleted successfully",
             expense: expenseWithDetails
         });
     } catch (error) {
         console.error("Delete expense error:", error);
-        res.status(500).json({ 
-            success: false, 
-            message: "Server error", 
-            error: error.message 
+        res.status(500).json({
+            success: false,
+            message: "Server error",
+            error: error.message
         });
     }
 };
@@ -522,25 +569,39 @@ exports.updateBulkPaymentStatus = async (req, res) => {
 
 
 
-
 // ➕ Add a new category
 exports.addCategory = async (req, res) => {
     try {
-        const { name, color } = req.body;
+        const { name, color, clientId } = req.body; // ✅ body se lo
+
+        // ✅ clientId required
+        if (!clientId || String(clientId).trim() === "") {
+            return res.status(400).json({
+                success: false,
+                message: "clientId is required"
+            });
+        }
+
+        const normalizedClientId = String(clientId).trim().toUpperCase();
 
         if (!name) {
             return res.status(400).json({ success: false, message: "Category name is required" });
         }
 
-        // Check if category already exists (case-insensitive)
-        const existingCategory = await ExpenseCategory.findOne({ name: { $regex: new RegExp(`^${name}$`, "i") } });
+        // ✅ Check if category already exists for THIS client (case-insensitive)
+        const existingCategory = await ExpenseCategory.findOne({
+            clientId: normalizedClientId,
+            name: { $regex: new RegExp(`^${name}$`, "i") }
+        });
+
         if (existingCategory) {
             return res.status(400).json({ success: false, message: "Category already exists" });
         }
 
         const newCategory = new ExpenseCategory({
             name: name.trim(),
-            color: color || "#3b82f6"
+            color: color || "#3b82f6",
+            clientId: normalizedClientId   // ✅ clientId save karo
         });
 
         await newCategory.save();
@@ -559,9 +620,25 @@ exports.addCategory = async (req, res) => {
 // 📊 Get all categories
 exports.getAllCategories = async (req, res) => {
     try {
-        const categories = await ExpenseCategory.find().sort({ createdAt: -1 });
+        const { clientId } = req.query;
+
+        // ✅ clientId required
+        if (!clientId || String(clientId).trim() === "") {
+            return res.status(400).json({
+                success: false,
+                message: "clientId is required"
+            });
+        }
+
+        const normalizedClientId = String(clientId).trim().toUpperCase();
+
+        const categories = await ExpenseCategory.find({
+            clientId: normalizedClientId
+        }).sort({ createdAt: -1 });
+
         res.status(200).json({
             success: true,
+            clientId: normalizedClientId,
             data: categories
         });
     } catch (error) {
@@ -569,7 +646,6 @@ exports.getAllCategories = async (req, res) => {
         res.status(500).json({ success: false, message: "Server error", error: error.message });
     }
 };
-
 // ✏️ Update a category
 exports.updateCategory = async (req, res) => {
     try {
@@ -631,7 +707,7 @@ exports.deleteCategory = async (req, res) => {
 exports.addOtherExpense = async (req, res) => {
     try {
         const { employeeId, category, expenseName, amount, reason, paymentMode, date } = req.body;
-        
+
         const employee = await Employee.findOne({ employeeId });
 
         const newExpense = new OtherExpense({
@@ -662,32 +738,73 @@ exports.getMyOtherExpenses = async (req, res) => {
         res.status(500).json({ success: false, message: error.message });
     }
 };
-
 // Get All Expenses (Admin Side)
 exports.getAllOtherExpenses = async (req, res) => {
     try {
+        const { clientId } = req.query;
+
+        // ✅ clientId required
+        if (!clientId || String(clientId).trim() === "") {
+            return res.status(400).json({
+                success: false,
+                message: "clientId is required"
+            });
+        }
+
+        const normalizedClientId = String(clientId).trim().toUpperCase();
+
         const page = parseInt(req.query.page) || 1;
         const limit = parseInt(req.query.limit) || 10;
         const skip = (page - 1) * limit;
 
-        const total = await OtherExpense.countDocuments();
-        const expenses = await OtherExpense.find()
+        // 1️⃣ Us client ke saare employees nikaalo
+        const clientEmployees = await Employee.find({
+            clientId: normalizedClientId
+        }).select("employeeId name role").lean();
+
+        const employeeIds = clientEmployees
+            .map(e => e.employeeId)
+            .filter(Boolean);
+
+        // Agar us client me koi employee hi nahi hai → empty response
+        if (employeeIds.length === 0) {
+            return res.status(200).json({
+                success: true,
+                clientId: normalizedClientId,
+                data: [],
+                pagination: {
+                    totalRecords: 0,
+                    currentPage: page,
+                    totalPages: 0
+                }
+            });
+        }
+
+        // 2️⃣ Employee map bana lo (O(1) lookup ke liye)
+        const empMap = {};
+        clientEmployees.forEach(e => {
+            empMap[e.employeeId] = e;
+        });
+
+        // 3️⃣ Query — sirf un employees ke expenses
+        const query = { employeeId: { $in: employeeIds } };
+
+        const total = await OtherExpense.countDocuments(query);
+        const expenses = await OtherExpense.find(query)
             .sort({ createdAt: -1 })
             .skip(skip)
             .limit(limit)
             .lean();
 
-        const expensesWithDetails = await Promise.all(
-            expenses.map(async (expense) => {
-                const employee = await Employee.findOne({ employeeId: expense.employeeId })
-                    .select('name role employeeId')
-                    .lean();
-                return { ...expense, employeeDetails: employee || null };
-            })
-        );
+        // 4️⃣ Employee details attach karo (already fetched — no extra DB call)
+        const expensesWithDetails = expenses.map((expense) => ({
+            ...expense,
+            employeeDetails: empMap[expense.employeeId] || null
+        }));
 
         res.status(200).json({
             success: true,
+            clientId: normalizedClientId,
             data: expensesWithDetails,
             pagination: {
                 totalRecords: total,
@@ -695,11 +812,12 @@ exports.getAllOtherExpenses = async (req, res) => {
                 totalPages: Math.ceil(total / limit)
             }
         });
+
     } catch (error) {
+        console.error("Get all other expenses error:", error);
         res.status(500).json({ success: false, message: error.message });
     }
 };
-
 // Update Expense
 exports.updateOtherExpense = async (req, res) => {
     try {
@@ -727,7 +845,7 @@ exports.updateOtherExpenseStatus = async (req, res) => {
     try {
         const { id } = req.params;
         const { paymentStatus } = req.body;
-        
+
         const expense = await OtherExpense.findById(id);
         if (!expense) return res.status(404).json({ success: false, message: "Not found" });
 
