@@ -1503,23 +1503,46 @@ exports.createMasterShift = async (req, res) => {
   }
 };
 
-// ✅ 2. GET ALL MASTER SHIFTS
+// GET ALL MASTER SHIFTS
 exports.getMasterShifts = async (req, res) => {
   try {
-    const masterShifts = await Shift.find({ 
+    const rawClientId =
+      req.params.clientId ||
+      req.query.clientId ||
+      req.body?.clientId ||
+      "";
+
+    const clientId = String(rawClientId).trim().toUpperCase();
+
+    if (!clientId) {
+      return res.status(400).json({
+        success: false,
+        message: "clientId is required",
+      });
+    }
+
+    console.log("📥 GET MASTER SHIFTS:", clientId);
+
+    const masterShifts = await Shift.find({
+      clientId,
       isMasterShift: true,
-      isActive: true
+      isActive: true,
     }).sort({ shiftType: 1 });
 
-    res.status(200).json({ 
+    return res.status(200).json({
       success: true,
-      data: masterShifts
+      clientId,
+      count: masterShifts.length,
+      data: masterShifts,
     });
+
   } catch (error) {
     console.error("❌ GET MASTER SHIFTS ERROR:", error);
-    res.status(500).json({ 
+
+    return res.status(500).json({
       success: false,
-      message: "Server error"
+      message: "Server error",
+      error: error.message,
     });
   }
 };

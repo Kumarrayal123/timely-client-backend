@@ -721,32 +721,52 @@ exports.deleteWorkAssignment = async (req, res) => {
 // Returns: workTypes + weekOff + employeeAssignments + masterShifts + stats
 // ==========================================
 
+
 exports.getUnifiedWorkspaceData = async (req, res) => {
   const start = process.hrtime.bigint();
   const noCache = req.query.noCache === "true";
 
   try {
-    const cacheKey = "workspace:v1";
+    // 1. Get Client ID from Query
+    const clientId = String(req.query.clientId || "")
+      .trim()
+      .toUpperCase();
 
-    // ── Cache HIT → ~1-2 ms ──
+    if (!clientId) {
+      return res.status(400).json({
+        success: false,
+        message: "clientId is required",
+      });
+    }
+
+    console.log("📥 UNIFIED WORKSPACE REQUEST:", clientId);
+
+    // 2. Client-wise Cache Key
+    const cacheKey = `workspace:v2:${clientId}`;
+
+    // CACHE HIT
     if (!noCache) {
       const cached = cacheGet(cacheKey);
+
       if (cached) {
-        const elapsed = Number(process.hrtime.bigint() - start) / 1e6;
+        const elapsed =
+          Number(process.hrtime.bigint() - start) / 1e6;
+
         res.set("X-Cache", "HIT");
         res.set("X-Response-Time", `${elapsed.toFixed(2)}ms`);
+
         return res.json(cached);
       }
     }
 
-    // ═══════════════════════════════════════════
-    // 🟢 CACHE MISS → Parallel fetch
-    // ═══════════════════════════════════════════
+    // 3. Date Calculation
     const today = new Date();
     today.setHours(0, 0, 0, 0);
+
     const tomorrow = new Date(today);
     tomorrow.setDate(tomorrow.getDate() + 1);
 
+    // 4. Parallel Fetch - Client Wise
     const [
       workTypesRaw,
       weekOffRaw,
@@ -757,182 +777,280 @@ exports.getUnifiedWorkspaceData = async (req, res) => {
       totalActiveShifts,
       onShiftToday,
     ] = await Promise.all([
+
       // 1. WorkTypes
-      WorkType.find({}).select("-__v").lean(),
+      WorkType.find({ clientId })
+        .select("-__v")
+        .lean(),
 
-      // 2. WeekOff records
-      WeekOff.find().sort({ createdAt: -1 }).lean(),
+      // 2. WeekOff Records
+      WeekOff.find({ clientId })
+        .sort({ createdAt: -1 })
+        .lean(),
 
-      // 3. Modern shift assignments
+      // 3. Modern Shift Assignments
       Shift.find({
+        clientId,
         isMasterShift: false,
         isActive: true,
-        "employeeAssignment.employeeId": { $exists: true },
+        "employeeAssignment.employeeId": {
+          $exists: true,
+        },
       })
         .select("-__v")
         .lean(),
 
-      // 4. Legacy shift assignments
+      // 4. Legacy Shift Assignments
       Shift.find({
-        employeeId: { $exists: true, $ne: null },
-        isMasterShift: { $exists: false },
+        clientId,
+        employeeId: {
+          $exists: true,
+          $ne: null,
+        },
+        isMasterShift: {
+          $exists: false,
+        },
       })
         .select("-__v")
         .lean(),
 
-      // 5. Master shifts
-      Shift.find({ isMasterShift: true, isActive: true })
+      // 5. Master Shifts
+      Shift.find({
+        clientId,
+        isMasterShift: true,
+        isActive: true,
+      })
         .sort({ shiftType: 1 })
         .select("-__v")
         .lean(),
 
-      // 6. All employees (used for both KPI and WeekOff/Roster employee lists)
-      Employee.find({})
-        .select("employeeId _id name employeeName department designation role status weekOffDay profilePicture")
+      // 6. Employees
+      Employee.find({ clientId })
+        .select(
+          "employeeId _id name employeeName department designation role status weekOffDay profilePicture"
+        )
         .lean(),
 
-      // 7. KPI: active master shifts
-      Shift.countDocuments({ isMasterShift: true }),
-
-      // 8. KPI: on-shift today
+      // 7. Active Master Shifts Count
       Shift.countDocuments({
+        clientId,
+        isMasterShift: true,
+      }),
+
+      // 8. On Shift Today
+      Shift.countDocuments({
+        clientId,
         isActive: true,
         isMasterShift: false,
-        "employeeAssignment.effectiveFrom": { $lt: tomorrow },
+        "employeeAssignment.effectiveFrom": {
+          $lt: tomorrow,
+        },
       }),
     ]);
 
-    const totalEmployees = allEmployeesList.filter((e) => e.status !== "inactive").length;
+    // 5. Total Active Employees
+    const totalEmployees = allEmployeesList.filter(
+      (e) => e.status !== "inactive"
+    ).length;
 
-    // ── Apply scheduled changes (sirf pending) ──
+    // 6. Apply Scheduled Changes
     try {
       if (typeof applyScheduledChangeIfDue === "function") {
+
         const pending = newShiftAssignments.filter(
           (a) =>
             a.employeeAssignment?.scheduledChange &&
-            new Date(a.employeeAssignment.scheduledChange.effectiveFrom) <= today
+            new Date(
+              a.employeeAssignment.scheduledChange.effectiveFrom
+            ) <= today
         );
+
         if (pending.length > 0) {
           await Promise.all(
-            pending.map((a) => applyScheduledChangeIfDue(a).catch(() => null))
+            pending.map((a) =>
+              applyScheduledChangeIfDue(a).catch((err) => {
+                console.error(
+                  "Scheduled Change Error:",
+                  err.message
+                );
+                return null;
+              })
+            )
           );
+
+          // Refresh only same client's shifts
           const refreshed = await Shift.find({
-            _id: { $in: pending.map((p) => p._id) },
+            _id: {
+              $in: pending.map((p) => p._id),
+            },
+            clientId,
           })
             .select("-__v")
             .lean();
-          const rMap = new Map(refreshed.map((r) => [String(r._id), r]));
+
+          const rMap = new Map(
+            refreshed.map((r) => [
+              String(r._id),
+              r,
+            ])
+          );
+
           newShiftAssignments.forEach((a, i) => {
-            if (rMap.has(String(a._id))) newShiftAssignments[i] = rMap.get(String(a._id));
+            if (rMap.has(String(a._id))) {
+              newShiftAssignments[i] = rMap.get(
+                String(a._id)
+              );
+            }
           });
         }
       }
     } catch (e) {
-      console.warn("applyScheduledChangeIfDue skipped:", e.message);
+      console.warn(
+        "applyScheduledChangeIfDue skipped:",
+        e.message
+      );
     }
 
-    // ═══════════════════════════════════════════
-    // 🧩 Collect all employee IDs (ek hi baar)
-    // ═══════════════════════════════════════════
+    // 7. Collect All Employee IDs
     const empIdSet = new Set();
 
     weekOffRaw.forEach((r) => {
       if (!r.selectAllEmployees) {
         (r.selectedEmployees || []).forEach((e) => {
-          if (e.employeeId) empIdSet.add(String(e.employeeId));
+          if (e.employeeId) {
+            empIdSet.add(String(e.employeeId));
+          }
         });
       }
     });
+
     newShiftAssignments.forEach((a) => {
       const id = a.employeeAssignment?.employeeId;
-      if (id) empIdSet.add(String(id));
-    });
-    legacyShiftAssignments.forEach((a) => {
-      if (a.employeeId) empIdSet.add(String(a.employeeId));
+
+      if (id) {
+        empIdSet.add(String(id));
+      }
     });
 
+    legacyShiftAssignments.forEach((a) => {
+      if (a.employeeId) {
+        empIdSet.add(String(a.employeeId));
+      }
+    });
+
+    // 8. Work Assignment Object IDs
     const workAssignObjectIds = new Set();
+
     workTypesRaw.forEach((wt) => {
       (wt.assignments || []).forEach((asgn) => {
-        if (asgn.employeeId && mongoose.isValidObjectId(asgn.employeeId)) {
-          workAssignObjectIds.add(String(asgn.employeeId));
+        if (
+          asgn.employeeId &&
+          mongoose.isValidObjectId(asgn.employeeId)
+        ) {
+          workAssignObjectIds.add(
+            String(asgn.employeeId)
+          );
         }
       });
     });
 
+    // 9. Employee Mapping
     const employees = allEmployeesList;
 
     const empByEmpId = new Map();
     const empByObjectId = new Map();
+
     employees.forEach((e) => {
       empByEmpId.set(String(e.employeeId), e);
       empByObjectId.set(String(e._id), e);
     });
 
-    // ═══════════════════════════════════════════
-    // 🧩 Employee Assignments (shift)
-    // ═══════════════════════════════════════════
-    const convertedLegacy = legacyShiftAssignments.map((legacy) => ({
-      ...legacy,
-      isMasterShift: false,
-      employeeAssignment: {
-        employeeId: legacy.employeeId,
-        employeeName: legacy.employeeName,
-        selectedTimeRange:
-          legacy.startTime && legacy.endTime
-            ? `${legacy.startTime} - ${legacy.endTime}`
-            : "Not specified",
-        selectedDescription: `Legacy shift ${legacy.shiftType}`,
-        startTime: legacy.startTime,
-        endTime: legacy.endTime,
-        assignedDate: legacy.createdAt,
-      },
-    }));
+    // 10. Employee Assignments
+    const convertedLegacy = legacyShiftAssignments.map(
+      (legacy) => ({
+        ...legacy,
+        isMasterShift: false,
+        employeeAssignment: {
+          employeeId: legacy.employeeId,
+          employeeName: legacy.employeeName,
 
-    const allAssignments = [...newShiftAssignments, ...convertedLegacy];
+          selectedTimeRange:
+            legacy.startTime && legacy.endTime
+              ? `${legacy.startTime} - ${legacy.endTime}`
+              : "Not specified",
+
+          selectedDescription: `Legacy shift ${legacy.shiftType}`,
+
+          startTime: legacy.startTime,
+          endTime: legacy.endTime,
+          assignedDate: legacy.createdAt,
+        },
+      })
+    );
+
+    const allAssignments = [
+      ...newShiftAssignments,
+      ...convertedLegacy,
+    ];
 
     const validAssignments = allAssignments.filter((a) => {
-      const empId = a.employeeAssignment?.employeeId || a.employeeId;
+      const empId =
+        a.employeeAssignment?.employeeId ||
+        a.employeeId;
+
       if (!empId) return false;
+
       const emp = empByEmpId.get(String(empId));
+
       return emp && emp.status !== "inactive";
     });
 
-    // ═══════════════════════════════════════════
-    // 🧩 WeekOff records (enriched)
-    // ═══════════════════════════════════════════
+    // 11. WeekOff Records - Enriched
     const shiftLookup = new Map();
-    [...newShiftAssignments, ...legacyShiftAssignments].forEach((asgn) => {
+
+    [
+      ...newShiftAssignments,
+      ...legacyShiftAssignments,
+    ].forEach((asgn) => {
       const eId = String(
-        asgn.employeeAssignment?.employeeId || asgn.employeeId || ""
+        asgn.employeeAssignment?.employeeId ||
+        asgn.employeeId ||
+        ""
       );
+
       if (!eId || shiftLookup.has(eId)) return;
 
       const emp = empByEmpId.get(eId);
+
       let timeRange = "Not specified";
 
       if (asgn.employeeAssignment?.selectedTimeRange) {
-        timeRange = asgn.employeeAssignment.selectedTimeRange;
+        timeRange =
+          asgn.employeeAssignment.selectedTimeRange;
       } else if (asgn.startTime && asgn.endTime) {
         timeRange = `${asgn.startTime} - ${asgn.endTime}`;
       } else if (asgn.timeSlots?.length > 0) {
         timeRange =
-          asgn.isBrakeShift && asgn.timeSlots.length > 1
+          asgn.isBrakeShift &&
+          asgn.timeSlots.length > 1
             ? `${asgn.timeSlots[0].timeRange} - ${asgn.timeSlots[1].timeRange}`
             : asgn.timeSlots[0].timeRange;
       }
 
       shiftLookup.set(eId, {
         shiftType: asgn.shiftType,
-        shiftName: asgn.shiftName || `Shift ${asgn.shiftType}`,
+        shiftName:
+          asgn.shiftName || `Shift ${asgn.shiftType}`,
         timeRange,
         department: emp?.department || "-",
         designation: emp?.designation || "-",
       });
     });
 
+    // Employees without assigned shifts
     employees.forEach((emp) => {
       const eId = String(emp.employeeId);
+
       if (!shiftLookup.has(eId)) {
         shiftLookup.set(eId, {
           shiftType: null,
@@ -946,10 +1064,16 @@ exports.getUnifiedWorkspaceData = async (req, res) => {
 
     const enrichedWeekOff = weekOffRaw.map((record) => ({
       ...record,
-      selectedEmployees: (record.selectedEmployees || []).map((emp) => {
-        const info = shiftLookup.get(String(emp.employeeId)) || {};
+
+      selectedEmployees: (
+        record.selectedEmployees || []
+      ).map((emp) => {
+        const info =
+          shiftLookup.get(String(emp.employeeId)) || {};
+
         return {
           ...emp,
+
           shift: info.shiftName
             ? {
                 shiftType: info.shiftType,
@@ -957,19 +1081,23 @@ exports.getUnifiedWorkspaceData = async (req, res) => {
                 timeRange: info.timeRange,
               }
             : null,
+
           department: info.department || "-",
           designation: info.designation || "-",
         };
       }),
     }));
 
-    // ═══════════════════════════════════════════
-    // 🧩 WorkTypes with populated assignments (manual join)
-    // ═══════════════════════════════════════════
+    // 12. WorkTypes with Populated Assignments
     const shiftById = new Map();
-    [...newShiftAssignments, ...legacyShiftAssignments, ...masterShifts].forEach(
-      (s) => shiftById.set(String(s._id), s)
-    );
+
+    [
+      ...newShiftAssignments,
+      ...legacyShiftAssignments,
+      ...masterShifts,
+    ].forEach((s) => {
+      shiftById.set(String(s._id), s);
+    });
 
     const workTypes = workTypesRaw.map((wt) => ({
       _id: wt._id,
@@ -979,16 +1107,20 @@ exports.getUnifiedWorkspaceData = async (req, res) => {
       status: wt.status,
       createdAt: wt.createdAt,
       updatedAt: wt.updatedAt,
+
       assignments: (wt.assignments || []).map((asgn) => {
         const emp =
           empByObjectId.get(String(asgn.employeeId)) ||
           empByEmpId.get(String(asgn.employeeId)) ||
           null;
+
         const shift = asgn.shiftId
           ? shiftById.get(String(asgn.shiftId)) || null
           : null;
+
         return {
           ...asgn,
+
           employeeId: emp
             ? {
                 _id: emp._id,
@@ -998,6 +1130,7 @@ exports.getUnifiedWorkspaceData = async (req, res) => {
                 designation: emp.designation,
               }
             : asgn.employeeId,
+
           shiftId: shift
             ? {
                 _id: shift._id,
@@ -1011,9 +1144,7 @@ exports.getUnifiedWorkspaceData = async (req, res) => {
       }),
     }));
 
-    // ═══════════════════════════════════════════
-    // 🧩 Stats
-    // ═══════════════════════════════════════════
+    // 13. KPI Stats
     const stats = {
       totalEmployees,
       activeShifts: totalActiveShifts,
@@ -1021,58 +1152,76 @@ exports.getUnifiedWorkspaceData = async (req, res) => {
       onShiftToday,
     };
 
-    // ═══════════════════════════════════════════
-    // 📦 Response
-    // ═══════════════════════════════════════════
-    const elapsed = Number(process.hrtime.bigint() - start) / 1e6;
+    // 14. Final Response
+    const elapsed =
+      Number(process.hrtime.bigint() - start) / 1e6;
 
     const response = {
       success: true,
+      clientId,
+
       data: {
         workTypes: {
           count: workTypes.length,
           data: workTypes,
         },
+
         weekOffRecords: {
           count: enrichedWeekOff.length,
           data: enrichedWeekOff,
         },
+
         employeeAssignments: {
           data: validAssignments,
           stats,
         },
+
         masterShifts: {
           data: masterShifts,
         },
+
         employees: {
           count: allEmployeesList.length,
           data: allEmployeesList,
         },
       },
+
       meta: {
         responseTimeMs: +elapsed.toFixed(2),
         cached: false,
       },
     };
 
+    // 15. Client-wise Cache Save
     cacheSet(cacheKey, {
       ...response,
-      meta: { ...response.meta, cached: true },
+      meta: {
+        ...response.meta,
+        cached: true,
+      },
     });
 
     res.set("X-Cache", "MISS");
-    res.set("X-Response-Time", `${elapsed.toFixed(2)}ms`);
-    res.json(response);
+    res.set(
+      "X-Response-Time",
+      `${elapsed.toFixed(2)}ms`
+    );
 
-    console.log(`✅ Workspace API: ${elapsed.toFixed(2)} ms (MISS)`);
+    return res.json(response);
+
   } catch (error) {
-    console.error("❌ getUnifiedWorkspaceData error:", error);
-    res.status(500).json({
+    console.error(
+      "❌ getUnifiedWorkspaceData error:",
+      error
+    );
+
+    return res.status(500).json({
       success: false,
       message: error.message,
     });
   }
 };
+
 
 // ==========================================
 // 11. 🧹 MANUAL CACHE CLEAR (optional endpoint)
