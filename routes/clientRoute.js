@@ -41,6 +41,8 @@ const {
   loginClient,
   getMyPlan,
   getMyProfile,
+   getPaymentGateway,
+  savePaymentGateway,
 } = require("../controller/clientController");
 
 // Public
@@ -56,6 +58,10 @@ router.get("/clients/:id", getClientById);
 
 router.get("/clients/myplan/:clientId", getMyPlan);
 router.get("/clients/myprofile/:clientId", getMyProfile);
+
+// ✅ NEW payment gateway routes
+router.get("/clients/payment-gateway/:clientId", getPaymentGateway);
+router.post("/clients/payment-gateway", savePaymentGateway);
 
 
 module.exports = router;

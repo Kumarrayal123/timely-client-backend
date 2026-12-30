@@ -42,6 +42,21 @@ const clientSchema = new mongoose.Schema(
       enum: ["pending", "approved", "rejected"],
       default: "pending",
     },
+
+    paymentGateway: {
+  gateway: {
+    type: String,
+    enum: ["razorpay", "none"],
+    default: "none",
+  },
+  email: { type: String, default: "" },
+  password: { type: String, default: "" },
+  keyId: { type: String, default: "" },
+  keySecret: { type: String, default: "" },
+  connected: { type: Boolean, default: false },
+  connectedAt: { type: Date, default: null },
+  updatedAt: { type: Date, default: null },
+},
     paymentStatus: {
       type: String,
       enum: ["pending", "paid", "failed", "refunded"],

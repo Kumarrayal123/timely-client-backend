@@ -1131,6 +1131,130 @@ const getMyProfile = async (req, res) => {
 
 
 
+// ==================================================
+// GET PAYMENT GATEWAY DETAILS
+// GET /api/clients/payment-gateway/:clientId
+// ==================================================
+ const getPaymentGateway = async (req, res) => {
+  try {
+    const { clientId } = req.params;
+
+    if (!clientId) {
+      return res.status(400).json({
+        success: false,
+        message: "clientId is required.",
+      });
+    }
+
+    // clientId custom (THCLI005) ya Mongo _id dono support
+    const client =
+      (await Client.findOne({ clientId })) ||
+      (await Client.findById(clientId).catch(() => null));
+
+    if (!client) {
+      return res.status(404).json({
+        success: false,
+        message: "Client not found.",
+      });
+    }
+
+    const gw = client.paymentGateway || {};
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        gateway: gw.gateway || "none",
+        email: gw.email || "",
+        password: gw.password || "",
+        keyId: gw.keyId || "",
+        keySecret: gw.keySecret || "",
+        connected: !!gw.connected,
+        connectedAt: gw.connectedAt || null,
+        updatedAt: gw.updatedAt || null,
+      },
+    });
+  } catch (error) {
+    console.error("getPaymentGateway error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch payment gateway details.",
+    });
+  }
+};
+
+// ==================================================
+// SAVE / UPDATE PAYMENT GATEWAY DETAILS
+// POST /api/clients/payment-gateway
+// body: { clientId, gateway, email, password, keyId, keySecret }
+// ==================================================
+const savePaymentGateway = async (req, res) => {
+  try {
+    const { clientId, gateway, email, password, keyId, keySecret } = req.body;
+
+    if (!clientId) {
+      return res.status(400).json({
+        success: false,
+        message: "clientId is required.",
+      });
+    }
+
+    if (!email || !keyId || !keySecret) {
+      return res.status(400).json({
+        success: false,
+        message: "email, keyId and keySecret are required.",
+      });
+    }
+
+    // clientId custom (THCLI005) ya Mongo _id dono support
+    const client =
+      (await Client.findOne({ clientId })) ||
+      (await Client.findById(clientId).catch(() => null));
+
+    if (!client) {
+      return res.status(404).json({
+        success: false,
+        message: "Client not found.",
+      });
+    }
+
+    client.paymentGateway = {
+      gateway: gateway || "razorpay",
+      email: String(email).trim(),
+      password: password ? String(password) : "",
+      keyId: String(keyId).trim(),
+      keySecret: String(keySecret).trim(),
+      connected: true,
+      connectedAt: client.paymentGateway?.connectedAt || new Date(),
+      updatedAt: new Date(),
+    };
+
+    await client.save();
+
+    return res.status(200).json({
+      success: true,
+      message: "Payment gateway details saved successfully.",
+      data: {
+        gateway: client.paymentGateway.gateway,
+        email: client.paymentGateway.email,
+        password: client.paymentGateway.password,
+        keyId: client.paymentGateway.keyId,
+        keySecret: client.paymentGateway.keySecret,
+        connected: client.paymentGateway.connected,
+        connectedAt: client.paymentGateway.connectedAt,
+        updatedAt: client.paymentGateway.updatedAt,
+      },
+    });
+  } catch (error) {
+    console.error("savePaymentGateway error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to save payment gateway details.",
+    });
+  }
+};
+
+
+
 
 module.exports = {
   registerClient,
@@ -1142,5 +1266,7 @@ module.exports = {
   autoOnboardPaidClient,
   loginClient,
   getMyPlan,
-  getMyProfile
+  getMyProfile,
+  getPaymentGateway,
+  savePaymentGateway,
 };
