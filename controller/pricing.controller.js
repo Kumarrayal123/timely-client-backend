@@ -265,16 +265,49 @@ exports.getPlans = async (req, res) => {
 
 
 
-const ALLOWED_INCREMENTS = [5, 10, 15, 20, 25, 30];
-const BASE_CHARGE = 500; // ₹500 per 5 employees
+// NOTE: keep your existing requires above this section exactly as they are
+// (PricingOrder, Razorpay, crypto, getRazorpayConfig ...). Only the constants and the
+// two exported functions below are replaced.
+
+// Employee count and price per employee both come from the frontend (nothing hardcoded here)
+const isValidIncrement = (n) => Number.isInteger(n) && n >= 1;
+const isValidPrice = (p) => Number.isFinite(p) && p > 0;
+
+// amount in paise = employees * pricePerEmployee * 100
+const calcAmountPaise = (inc, pricePerEmployee) =>
+  Math.round(inc * pricePerEmployee * 100);
+
+// "HRMS management (up to 5 employees)" -> 5
+const getLimitFromProducts = (products) => {
+  for (const p of products || []) {
+    const m = String((p && p.label) || "").match(/up\s*to\s*(\d+)\s*employees?/i);
+    if (m) return Number(m[1]);
+  }
+  return null;
+};
+
+// "HRMS management (up to 5 employees)" -> "HRMS management (up to 10 employees)"
+const syncEmployeeLimitLabel = (pricingOrder, newLimit) => {
+  let changed = false;
+  (pricingOrder.products || []).forEach((p) => {
+    if (p && typeof p.label === "string" && /up\s*to\s*\d+\s*employees?/i.test(p.label)) {
+      p.label = p.label.replace(
+        /(up\s*to\s*)\d+(\s*employees?)/i,
+        (_, a, b) => `${a}${newLimit}${b}`
+      );
+      changed = true;
+    }
+  });
+  if (changed) pricingOrder.markModified("products");
+};
 
 // ─────────────────────────────────────────────
 // POST /api/pricing/create-razorpay-order
-// Body: { pricingOrderId, increment }
+// Body: { pricingOrderId, increment, pricePerEmployee }
 // ─────────────────────────────────────────────
 exports.createRazorpayOrder = async (req, res) => {
   try {
-    const { pricingOrderId, increment } = req.body;
+    const { pricingOrderId, increment, pricePerEmployee } = req.body;
 
     if (!pricingOrderId) {
       return res.status(400).json({
@@ -284,10 +317,18 @@ exports.createRazorpayOrder = async (req, res) => {
     }
 
     const inc = Number(increment);
-    if (!ALLOWED_INCREMENTS.includes(inc)) {
+    if (!isValidIncrement(inc)) {
       return res.status(400).json({
         success: false,
-        message: "Invalid increment. Allowed: 5, 10, 15, 20, 25, 30",
+        message: "Invalid increment. Enter a whole number of employees (minimum 1)",
+      });
+    }
+
+    const price = Number(pricePerEmployee);
+    if (!isValidPrice(price)) {
+      return res.status(400).json({
+        success: false,
+        message: "pricePerEmployee required",
       });
     }
 
@@ -299,8 +340,8 @@ exports.createRazorpayOrder = async (req, res) => {
       });
     }
 
-    // ₹500 per 5 employees → paise me
-    const amount = (inc / 5) * BASE_CHARGE * 100;
+    // employees * pricePerEmployee (sent by frontend) -> paise
+    const amount = calcAmountPaise(inc, price);
 
     const cfg = getRazorpayConfig();
     const razorpay = new Razorpay({
@@ -315,12 +356,17 @@ exports.createRazorpayOrder = async (req, res) => {
       notes: {
         pricingOrderId: String(pricingOrderId),
         increment: String(inc),
+        pricePerEmployee: String(price),
       },
     });
 
     // save pending order id
     pricingOrder.razorpayOrderId = rzpOrder.id;
-    pricingOrder.paymentStatus = "pending";
+    // an already PAID plan must not be flipped back to "pending" just because
+    // the user opened (or cancelled) the upgrade popup
+    if (pricingOrder.paymentStatus !== "paid") {
+      pricingOrder.paymentStatus = "pending";
+    }
     await pricingOrder.save();
 
     return res.json({
@@ -330,6 +376,7 @@ exports.createRazorpayOrder = async (req, res) => {
       amount,
       pricingOrderId,
       increment: inc,
+      pricePerEmployee: price,
     });
   } catch (err) {
     console.error("createRazorpayOrder error:", err);
@@ -368,7 +415,7 @@ exports.verifyAndIncreaseEmployeeLimit = async (req, res) => {
     }
 
     const inc = Number(increment);
-    if (!ALLOWED_INCREMENTS.includes(inc)) {
+    if (!isValidIncrement(inc)) {
       return res.status(400).json({
         success: false,
         message: "Invalid increment",
@@ -389,6 +436,27 @@ exports.verifyAndIncreaseEmployeeLimit = async (req, res) => {
       });
     }
 
+    // ✅ Make sure the paid order really was for this increment / this plan
+    // (client-sent `increment` must match what was actually charged; the price
+    // is read from the Razorpay order notes saved at order creation)
+    const razorpay = new Razorpay({
+      key_id: cfg.key_id,
+      key_secret: cfg.key_secret,
+    });
+    const rzpOrder = await razorpay.orders.fetch(razorpay_order_id);
+    const paidPrice = Number(rzpOrder.notes?.pricePerEmployee);
+    if (
+      !isValidPrice(paidPrice) ||
+      Number(rzpOrder.amount) !== calcAmountPaise(inc, paidPrice) ||
+      String(rzpOrder.notes?.increment) !== String(inc) ||
+      String(rzpOrder.notes?.pricingOrderId) !== String(pricingOrderId)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Payment does not match the requested employee increment",
+      });
+    }
+
     const pricingOrder = await PricingOrder.findById(pricingOrderId);
     if (!pricingOrder) {
       return res.status(404).json({
@@ -397,8 +465,29 @@ exports.verifyAndIncreaseEmployeeLimit = async (req, res) => {
       });
     }
 
+    // ✅ Same payment must not add employees twice
+    const alreadyApplied = (pricingOrder.paymentHistory || []).some(
+      (h) => h.razorpayPaymentId === razorpay_payment_id
+    );
+    if (alreadyApplied) {
+      return res.json({
+        success: true,
+        message: "Employee limit already updated for this payment",
+        employeeLimit: pricingOrder.employeeLimit,
+        pricingOrder,
+      });
+    }
+
     // ✅ Increment employee limit
-    pricingOrder.employeeLimit = (pricingOrder.employeeLimit || 5) + inc;
+    const currentLimit =
+      Number(pricingOrder.employeeLimit) > 0
+        ? Number(pricingOrder.employeeLimit)
+        : getLimitFromProducts(pricingOrder.products) || 5;
+    pricingOrder.employeeLimit = currentLimit + inc;
+
+    // ✅ Keep plan text in sync: "HRMS management (up to 5 employees)" -> "(up to 10 employees)"
+    syncEmployeeLimitLabel(pricingOrder, pricingOrder.employeeLimit);
+
     pricingOrder.razorpayOrderId = razorpay_order_id;
     pricingOrder.razorpayPaymentId = razorpay_payment_id;
     pricingOrder.paymentStatus = "paid";
@@ -407,7 +496,7 @@ exports.verifyAndIncreaseEmployeeLimit = async (req, res) => {
     pricingOrder.paymentHistory.push({
       razorpayOrderId: razorpay_order_id,
       razorpayPaymentId: razorpay_payment_id,
-      amount: (inc / 5) * BASE_CHARGE * 100,
+      amount: Number(rzpOrder.amount),
       increment: inc,
       paidAt: new Date(),
     });
@@ -428,7 +517,6 @@ exports.verifyAndIncreaseEmployeeLimit = async (req, res) => {
     });
   }
 };
-
 
 // POST /api/pricing/plans
 exports.upsertPlan = async (req, res) => {

@@ -1393,12 +1393,6 @@ exports.createMasterShift = async (req, res) => {
 
     const { shiftType, shiftName, shiftCategory, timeSlots, isBrakeShift } = req.body;
 
-    if (!clientId) {
-      return res.status(400).json({
-        success: false,
-        message: "clientId is required",
-      });
-    }
 
     if (!shiftType || !shiftName) {
       return res.status(400).json({
@@ -1506,28 +1500,26 @@ exports.createMasterShift = async (req, res) => {
 // GET ALL MASTER SHIFTS
 exports.getMasterShifts = async (req, res) => {
   try {
-    const rawClientId =
-      req.params.clientId ||
-      req.query.clientId ||
-      req.body?.clientId ||
-      "";
-
-    const clientId = String(rawClientId).trim().toUpperCase();
+    const clientId = String(req.query.clientId || "")
+      .trim()
+      .toUpperCase();
 
     if (!clientId) {
       return res.status(400).json({
         success: false,
-        message: "clientId is required",
+        message: "clientId is required in query",
       });
     }
 
     console.log("📥 GET MASTER SHIFTS:", clientId);
 
     const masterShifts = await Shift.find({
-      clientId,
+      clientId: clientId,
       isMasterShift: true,
       isActive: true,
     }).sort({ shiftType: 1 });
+
+    console.log("✅ MASTER SHIFTS FOUND:", masterShifts.length);
 
     return res.status(200).json({
       success: true,

@@ -4,6 +4,7 @@ const Attendance = require("../models/Attendance");
 const Shift = require("../models/Shift");
 const Leave = require("../models/Leave");
 const Department = require("../models/Department");
+const Client = require("../models/Client");
 
 // ✅ Safe Holiday import
 let Holiday = null;
@@ -935,13 +936,22 @@ const getEmployeePerformance = async (req, res) => {
 // ======================================================
 // ✅ COMBINED DASHBOARD SUMMARY
 // ======================================================
-
 const getDashboardSummary = async (req, res) => {
   try {
     const now = new Date();
     const nowIST = getISTDate(now);
     const month = Number(req.query.month) || nowIST.getMonth() + 1;
     const year = Number(req.query.year) || nowIST.getFullYear();
+
+    // ✅ clientId (getEmployees jaisa)
+    const clientId = String(req.query.clientId || "").trim().toUpperCase();
+
+    if (!clientId) {
+      return res.status(400).json({
+        success: false,
+        message: "clientId is required",
+      });
+    }
 
     const startOfMonth = new Date(Date.UTC(year, month - 1, 1) - IST_OFFSET_MS);
     const endOfMonth = new Date(Date.UTC(year, month, 1) - IST_OFFSET_MS - 1);
@@ -960,29 +970,32 @@ const getDashboardSummary = async (req, res) => {
       holidays,
       departments,
     ] = await Promise.all([
-      Employee.find({ status: "active" })
+      Employee.find({ status: "active", clientId })
         .select("employeeId name email department shiftType shiftHours weekOffCount dateOfBirth")
         .lean(),
 
-      Shift.find({ isMasterShift: true, isActive: true })
+      Shift.find({ isMasterShift: true, isActive: true, clientId })
         .select("shiftType timeSlots graceMinutes isBrakeShift")
         .lean(),
 
       Shift.find({
         isMasterShift: false,
         isActive: true,
+        clientId,
         "employeeAssignment.employeeId": { $exists: true },
       })
         .select("shiftType employeeAssignment")
         .lean(),
 
       Attendance.find({
+        clientId,
         checkInTime: { $gte: startOfMonth, $lte: endOfMonth },
       })
         .select("employeeId checkInTime checkOutTime workingHours status createdAt")
         .lean(),
 
       Leave.find({
+        clientId,
         status: { $in: ["approved", "manager_approved"] },
         $or: [
           { startDate: { $lte: now }, endDate: { $gte: now } },
@@ -992,19 +1005,18 @@ const getDashboardSummary = async (req, res) => {
         .select("employeeId startDate endDate date")
         .lean(),
 
-      Shift.find({ isActive: true })
+      Shift.find({ isActive: true, clientId })
         .select("employeeAssignment employeeId timeSlots startTime")
         .lean(),
 
-      Leave.find({}).sort({ createdAt: -1 }).lean(),
+      Leave.find({ clientId }).sort({ createdAt: -1 }).lean(),
 
-      Holiday ? Holiday.find({}).lean().catch(() => []) : Promise.resolve([]),
+      Holiday ? Holiday.find({ clientId }).lean().catch(() => []) : Promise.resolve([]),
 
-      // ADDED: departments fetch
-      Department.find().sort({ name: 1 }).lean(),
+      Department.find({ clientId }).sort({ name: 1 }).lean(),
     ]);
 
-    console.log(`✅ [SUMMARY] Leaves: ${leaves.length} | Holidays: ${holidays.length}`);
+    console.log(`✅ [SUMMARY] clientId: ${clientId} | Leaves: ${leaves.length} | Holidays: ${holidays.length}`);
 
     const empShiftMap = new Map();
     assignments.forEach((a) => {
@@ -1100,7 +1112,7 @@ const getDashboardSummary = async (req, res) => {
       }
     });
 
-    // ADDED: build department-wise employee stats
+    // Department-wise employee stats
     const deptStatsMap = new Map();
 
     departments.forEach((dept) => {
@@ -1160,7 +1172,6 @@ const getDashboardSummary = async (req, res) => {
     const departmentStats = Array.from(deptStatsMap.values()).sort(
       (a, b) => b.employeeCount - a.employeeCount || a.name.localeCompare(b.name)
     );
-    // ADDED END
 
     const todayMD = `${String(nowIST.getMonth() + 1).padStart(2, "0")}-${String(nowIST.getDate()).padStart(2, "0")}`;
     const birthdaysToday = employees
@@ -1181,7 +1192,7 @@ const getDashboardSummary = async (req, res) => {
 
     const [attendanceAgg, leavesAgg] = await Promise.all([
       Attendance.aggregate([
-        { $match: { checkInTime: { $gte: yearStart, $lte: yearEnd } } },
+        { $match: { clientId, checkInTime: { $gte: yearStart, $lte: yearEnd } } },
         {
           $group: {
             _id: { m: { $month: { $add: ["$checkInTime", IST_OFFSET_MS] } } },
@@ -1192,6 +1203,7 @@ const getDashboardSummary = async (req, res) => {
       Leave.aggregate([
         {
           $match: {
+            clientId,
             status: { $in: ["approved", "manager_approved"] },
             startDate: { $gte: yearStart, $lte: yearEnd },
           },
@@ -1492,7 +1504,6 @@ const getDashboardSummary = async (req, res) => {
           forgotCheckoutToday: forgotCheckoutIds.size,
           attendanceRate,
           latestDate,
-          // ADDED: department stats
           totalDepartments: departmentStats.length,
           departments: departmentStats,
         },
@@ -1520,7 +1531,6 @@ const getDashboardSummary = async (req, res) => {
     });
   }
 };
-
 // ======================================================
 // EXPORTS
 // ======================================================
