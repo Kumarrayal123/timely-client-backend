@@ -188,6 +188,17 @@ const doctorSchema = new mongoose.Schema(
       index: true,
     },
 
+    isHighlighted: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    highlighterStatus: {
+      type: String,
+      enum: ['active', 'inactive'],
+      default: 'inactive',
+    },
+
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',

@@ -485,45 +485,45 @@ const getClients = async (req, res) => {
   }
 };
 
-// @desc    Update client approval status
-// @route   PATCH /api/clients/:id/status
-const updateClientStatus = async (req, res) => {
-  try {
-    const { status } = req.body;
+// // @desc    Update client approval status
+// // @route   PATCH /api/clients/:id/status
+// const updateClientStatus = async (req, res) => {
+//   try {
+//     const { status } = req.body;
 
-    if (!["approved", "rejected"].includes(status)) {
-      return res.status(400).json({
-        success: false,
-        message: "Status must be approved or rejected.",
-      });
-    }
+//     if (!["approved", "rejected"].includes(status)) {
+//       return res.status(400).json({
+//         success: false,
+//         message: "Status must be approved or rejected.",
+//       });
+//     }
 
-    const client = await Client.findByIdAndUpdate(
-      req.params.id,
-      { status },
-      { new: true, runValidators: true }
-    );
+//     const client = await Client.findByIdAndUpdate(
+//       req.params.id,
+//       { status },
+//       { new: true, runValidators: true }
+//     );
 
-    if (!client) {
-      return res.status(404).json({
-        success: false,
-        message: "Client not found.",
-      });
-    }
+//     if (!client) {
+//       return res.status(404).json({
+//         success: false,
+//         message: "Client not found.",
+//       });
+//     }
 
-    return res.status(200).json({
-      success: true,
-      message: `Client ${status} successfully.`,
-      data: client,
-    });
-  } catch (error) {
-    console.error("updateClientStatus error:", error);
-    return res.status(500).json({
-      success: false,
-      message: "Failed to update client status.",
-    });
-  }
-};
+//     return res.status(200).json({
+//       success: true,
+//       message: `Client ${status} successfully.`,
+//       data: client,
+//     });
+//   } catch (error) {
+//     console.error("updateClientStatus error:", error);
+//     return res.status(500).json({
+//       success: false,
+//       message: "Failed to update client status.",
+//     });
+//   }
+// };
 
 // @desc    Get single client by ID
 // @route   GET /api/clients/:id
@@ -570,149 +570,149 @@ const getClientByClientId = async (req, res) => {
 
 
 
-const onboardClient = async (req, res) => {
-  try {
-    const { email, password, paymentStatus } = req.body;
-    const isPaid = String(paymentStatus || "").toUpperCase() === "PAID";
+// const onboardClient = async (req, res) => {
+//   try {
+//     const { email, password, paymentStatus } = req.body;
+//     const isPaid = String(paymentStatus || "").toUpperCase() === "PAID";
 
-    if (!email) {
-      return res.status(400).json({
-        success: false,
-        message: "Email is required.",
-      });
-    }
+//     if (!email) {
+//       return res.status(400).json({
+//         success: false,
+//         message: "Email is required.",
+//       });
+//     }
 
-    const finalPassword =
-      password && String(password).trim()
-        ? String(password)
-        : isPaid
-          ? generateRandomPassword(8)
-          : "";
+//     const finalPassword =
+//       password && String(password).trim()
+//         ? String(password)
+//         : isPaid
+//           ? generateRandomPassword(8)
+//           : "";
 
-    if (!finalPassword) {
-      return res.status(400).json({
-        success: false,
-        message: "Email and password are required.",
-      });
-    }
+//     if (!finalPassword) {
+//       return res.status(400).json({
+//         success: false,
+//         message: "Email and password are required.",
+//       });
+//     }
 
-    if (finalPassword.length < 6) {
-      return res.status(400).json({
-        success: false,
-        message: "Password must be at least 6 characters.",
-      });
-    }
+//     if (finalPassword.length < 6) {
+//       return res.status(400).json({
+//         success: false,
+//         message: "Password must be at least 6 characters.",
+//       });
+//     }
 
-    const client = await Client.findById(req.params.id);
+//     const client = await Client.findById(req.params.id);
 
-    if (!client) {
-      return res.status(404).json({
-        success: false,
-        message: "Client not found.",
-      });
-    }
+//     if (!client) {
+//       return res.status(404).json({
+//         success: false,
+//         message: "Client not found.",
+//       });
+//     }
 
-    client.email = email.trim().toLowerCase();
-    client.password = finalPassword;
-    client.isOnboarded = true;
-    client.status = "approved";
-    if (paymentStatus) {
-      client.paymentStatus = String(paymentStatus).toLowerCase();
-    }
+//     client.email = email.trim().toLowerCase();
+//     client.password = finalPassword;
+//     client.isOnboarded = true;
+//     client.status = "approved";
+//     if (paymentStatus) {
+//       client.paymentStatus = String(paymentStatus).toLowerCase();
+//     }
 
-    await client.save();
+//     await client.save();
 
-    return res.status(200).json({
-      success: true,
-      message: `${client.name} onboarded successfully!`,
-      data: {
-        _id: client._id,
-        clientId: client.clientId,
-        name: client.name,
-        email: client.email,
-        companyName: client.companyName,
-        city: client.city,
-        isOnboarded: client.isOnboarded,
-        status: client.status,
-        paymentStatus: client.paymentStatus,
-      },
-    });
-  } catch (error) {
-    console.error("onboardClient error:", error);
-    return res.status(500).json({
-      success: false,
-      message: "Server error. Please try again.",
-    });
-  }
-};
+//     return res.status(200).json({
+//       success: true,
+//       message: `${client.name} onboarded successfully!`,
+//       data: {
+//         _id: client._id,
+//         clientId: client.clientId,
+//         name: client.name,
+//         email: client.email,
+//         companyName: client.companyName,
+//         city: client.city,
+//         isOnboarded: client.isOnboarded,
+//         status: client.status,
+//         paymentStatus: client.paymentStatus,
+//       },
+//     });
+//   } catch (error) {
+//     console.error("onboardClient error:", error);
+//     return res.status(500).json({
+//       success: false,
+//       message: "Server error. Please try again.",
+//     });
+//   }
+// };
 
-/**
- * Automatically create or onboard a Client record when paymentStatus is PAID.
- * Generates a random password if the client is not yet onboarded.
- */
-const autoOnboardPaidClient = async ({
-  clientId,
-  name,
-  mobile,
-  companyName,
-  city,
-  email,
-  paymentStatus,
-}) => {
-  if (String(paymentStatus || "").toUpperCase() !== "PAID" || !email) {
-    return null;
-  }
+// /**
+//  * Automatically create or onboard a Client record when paymentStatus is PAID.
+//  * Generates a random password if the client is not yet onboarded.
+//  */
+// const autoOnboardPaidClient = async ({
+//   clientId,
+//   name,
+//   mobile,
+//   companyName,
+//   city,
+//   email,
+//   paymentStatus,
+// }) => {
+//   if (String(paymentStatus || "").toUpperCase() !== "PAID" || !email) {
+//     return null;
+//   }
 
-  const cleanEmail = email.trim().toLowerCase();
-  const cleanMobile = String(mobile || "").replace(/\D/g, "");
-  const cleanCompany = (companyName || name || "N/A").trim();
-  const cleanCity = (city || "N/A").trim();
-  const cleanName = (name || "Client").trim();
+//   const cleanEmail = email.trim().toLowerCase();
+//   const cleanMobile = String(mobile || "").replace(/\D/g, "");
+//   const cleanCompany = (companyName || name || "N/A").trim();
+//   const cleanCity = (city || "N/A").trim();
+//   const cleanName = (name || "Client").trim();
 
-  const orConditions = [{ email: cleanEmail }];
-  if (cleanMobile && cleanCompany) {
-    orConditions.push({ mobile: cleanMobile, companyName: cleanCompany });
-  }
-  if (clientId) {
-    orConditions.push({ clientId });
-  }
+//   const orConditions = [{ email: cleanEmail }];
+//   if (cleanMobile && cleanCompany) {
+//     orConditions.push({ mobile: cleanMobile, companyName: cleanCompany });
+//   }
+//   if (clientId) {
+//     orConditions.push({ clientId });
+//   }
 
-  let client = await Client.findOne({ $or: orConditions }).select("+password");
+//   let client = await Client.findOne({ $or: orConditions }).select("+password");
 
-  if (client) {
-    let generatedPassword = null;
-    if (!client.isOnboarded || !client.password) {
-      generatedPassword = generateRandomPassword(8);
-      client.password = generatedPassword;
-    }
-    if (!client.email) {
-      client.email = cleanEmail;
-    }
-    client.isOnboarded = true;
-    client.status = "approved";
-    client.paymentStatus = "paid";
-    await client.save();
-    return { client, generatedPassword };
-  }
+//   if (client) {
+//     let generatedPassword = null;
+//     if (!client.isOnboarded || !client.password) {
+//       generatedPassword = generateRandomPassword(8);
+//       client.password = generatedPassword;
+//     }
+//     if (!client.email) {
+//       client.email = cleanEmail;
+//     }
+//     client.isOnboarded = true;
+//     client.status = "approved";
+//     client.paymentStatus = "paid";
+//     await client.save();
+//     return { client, generatedPassword };
+//   }
 
-  const generatedPassword = generateRandomPassword(8);
-  const resolvedClientId = clientId || (await generateClientId());
+//   const generatedPassword = generateRandomPassword(8);
+//   const resolvedClientId = clientId || (await generateClientId());
 
-  client = await Client.create({
-    clientId: resolvedClientId,
-    name: cleanName,
-    mobile: cleanMobile,
-    companyName: cleanCompany,
-    city: cleanCity,
-    email: cleanEmail,
-    password: generatedPassword,
-    isOnboarded: true,
-    status: "approved",
-    paymentStatus: "paid",
-  });
+//   client = await Client.create({
+//     clientId: resolvedClientId,
+//     name: cleanName,
+//     mobile: cleanMobile,
+//     companyName: cleanCompany,
+//     city: cleanCity,
+//     email: cleanEmail,
+//     password: generatedPassword,
+//     isOnboarded: true,
+//     status: "approved",
+//     paymentStatus: "paid",
+//   });
 
-  return { client, generatedPassword };
-};
+//   return { client, generatedPassword };
+// };
 
 // @desc    Client login (email OR clientId) — treats client as admin
 // @route   POST /api/client-auth/login
@@ -1252,6 +1252,197 @@ const savePaymentGateway = async (req, res) => {
     });
   }
 };
+
+
+
+/** Generate a random 6-digit numeric password (100000-999999). */
+const generateSixDigitPassword = () => {
+  return String(crypto.randomInt(100000, 1000000));
+};
+
+
+const updateClientStatus = async (req, res) => {
+  try {
+    const { status } = req.body;
+
+    if (!["approved", "rejected", "inactive"].includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: "Status must be approved, rejected, or inactive.",
+      });
+    }
+
+    const client = await Client.findByIdAndUpdate(
+      req.params.id,
+      { $set: { status } },
+      {
+        new: true,
+        runValidators: true,
+      }
+    );
+
+    if (!client) {
+      return res.status(404).json({
+        success: false,
+        message: "Client not found.",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `Client ${status} successfully.`,
+      data: client,
+    });
+
+  } catch (error) {
+    console.error("updateClientStatus error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to update client status.",
+      error: error.message,
+    });
+  }
+};
+
+
+
+
+const onboardClient = async (req, res) => {
+  try {
+    const { email, password, paymentStatus } = req.body;
+
+    const client = await Client.findById(req.params.id).select("+password");
+
+    if (!client) {
+      return res.status(404).json({
+        success: false,
+        message: "Client not found.",
+      });
+    }
+
+    const resolvedEmail = (email || client.email || "").trim().toLowerCase();
+    if (!resolvedEmail) {
+      return res.status(400).json({
+        success: false,
+        message: "Email is required.",
+      });
+    }
+
+    const hasCustomPassword = Boolean(password && String(password).trim());
+    const generatedPassword = hasCustomPassword ? null : generateSixDigitPassword();
+    const finalPassword = hasCustomPassword
+      ? String(password).trim()
+      : generatedPassword;
+
+    if (finalPassword.length < 6) {
+      return res.status(400).json({
+        success: false,
+        message: "Password must be at least 6 characters.",
+      });
+    }
+
+    client.email = resolvedEmail;
+    client.password = finalPassword;
+    client.isOnboarded = true;
+    client.status = "approved";
+    if (paymentStatus) {
+      client.paymentStatus = String(paymentStatus).toLowerCase();
+    }
+
+    await client.save();
+
+    return res.status(200).json({
+      success: true,
+      message: `${client.name} onboarded successfully!`,
+      generatedPassword,
+      data: {
+        _id: client._id,
+        clientId: client.clientId,
+        name: client.name,
+        email: client.email,
+        companyName: client.companyName,
+        city: client.city,
+        isOnboarded: client.isOnboarded,
+        status: client.status,
+        paymentStatus: client.paymentStatus,
+        ...(generatedPassword ? { generatedPassword } : {}),
+      },
+    });
+  } catch (error) {
+    console.error("onboardClient error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Server error. Please try again.",
+    });
+  }
+};
+
+
+const autoOnboardPaidClient = async ({
+  clientId,
+  name,
+  mobile,
+  companyName,
+  city,
+  email,
+  paymentStatus,
+}) => {
+  if (String(paymentStatus || "").toUpperCase() !== "PAID" || !email) {
+    return null;
+  }
+
+  const cleanEmail = email.trim().toLowerCase();
+  const cleanMobile = String(mobile || "").replace(/\D/g, "");
+  const cleanCompany = (companyName || name || "N/A").trim();
+  const cleanCity = (city || "N/A").trim();
+  const cleanName = (name || "Client").trim();
+
+  const orConditions = [{ email: cleanEmail }];
+  if (cleanMobile && cleanCompany) {
+    orConditions.push({ mobile: cleanMobile, companyName: cleanCompany });
+  }
+  if (clientId) {
+    orConditions.push({ clientId });
+  }
+
+  let client = await Client.findOne({ $or: orConditions }).select("+password");
+
+  if (client) {
+    let generatedPassword = null;
+    if (!client.isOnboarded || !client.password) {
+      generatedPassword = generateSixDigitPassword();
+      client.password = generatedPassword;
+    }
+    if (!client.email) {
+      client.email = cleanEmail;
+    }
+    client.isOnboarded = true;
+    client.status = "approved";
+    client.paymentStatus = "paid";
+    await client.save();
+    return { client, generatedPassword };
+  }
+
+  const generatedPassword = generateSixDigitPassword();
+  const resolvedClientId = clientId || (await generateClientId());
+
+  client = await Client.create({
+    clientId: resolvedClientId,
+    name: cleanName,
+    mobile: cleanMobile,
+    companyName: cleanCompany,
+    city: cleanCity,
+    email: cleanEmail,
+    password: generatedPassword,
+    isOnboarded: true,
+    status: "approved",
+    paymentStatus: "paid",
+  });
+
+  return { client, generatedPassword };
+};
+    
 
 
 

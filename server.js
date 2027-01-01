@@ -465,7 +465,7 @@ app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
 
 // ✅ Middleware setup
-const allowedOrigins = ["http://localhost:5173", "http://localhost:3000", "http://localhost:3001", 'https://attendancefrontend.vercel.app', "https://bm-frontend-lyart.vercel.app", "https://www.timelyhealth.in",
+const allowedOrigins = ["http://localhost:5173", "http://localhost:3000", "http://localhost:3001", 'https://attendancefrontend.vercel.app', "https://bm-frontend-lyart.vercel.app", "https://www.timelyhealth.in", "https://admin.timelyhealth.ai",
   "https://timelyhealth.in", "http://62.72.29.27:3045", "https://taskmanagement.iryax.com", "https://ingrainhire.ingrainsystems.com", "https://digital.timelyhealth.in", "http://192.168.1.18:3000", "http://62.72.29.27:6099", "http://213.210.36.199:3000", "https://client.timelyhealth.ai"];
 
 app.use(
@@ -542,6 +542,7 @@ app.use("/api/visit-targets", require("./routes/visitTarget.routes"));
 app.use("/api/holidays", require("./routes/holiday.routes"));
 app.use("/api/tasks", require("./routes/task.routes"));
 app.use("/api/employee/tasks", require("./routes/employeeTask.routes"));
+app.use("/api/profile-highlighter", require("./routes/profileHighlighter.routes"));
 
 app.use("/api", clientRoute);  
 app.use(attachClientId);

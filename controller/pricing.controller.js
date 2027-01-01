@@ -1241,3 +1241,352 @@ exports.upsertCoupon = async (req, res) => {
     });
   }
 };
+
+
+
+
+// POST /api/pricing/orders/:id/renew
+exports.renewOrder = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { periodMonths, notes } = req.body || {};
+    const mongoose = require("mongoose");
+
+    const query = mongoose.Types.ObjectId.isValid(id)
+      ? { $or: [{ _id: id }, { orderNumber: id }] }
+      : { orderNumber: id };
+
+    const order = await PricingOrder.findOne(query);
+    if (!order) {
+      return res.status(404).json({ success: false, message: "Subscription order not found" });
+    }
+
+    const months = Number(periodMonths) || Number(order.periodMonths) || 1;
+    const now = new Date();
+    const baseDate =
+      order.endDate && new Date(order.endDate) > now ? new Date(order.endDate) : now;
+
+    const newEndDate = new Date(baseDate);
+    newEndDate.setMonth(newEndDate.getMonth() + months);
+
+    if (!order.startDate) {
+      order.startDate = now;
+    }
+    order.endDate = newEndDate;
+    order.periodMonths = months;
+    order.status = "active";
+    order.paymentStatus = "paid";
+    if (notes && String(notes).trim()) {
+      const prefix = order.notes ? `${order.notes}\n` : "";
+      order.notes = `${prefix}[Renewed ${now.toISOString().slice(0, 10)} +${months}m] ${String(notes).trim()}`;
+    }
+
+    await order.save();
+
+    return res.status(200).json({
+      success: true,
+      message: `Subscription renewed for ${months} month(s)`,
+      order,
+    });
+  } catch (error) {
+    console.error("Error renewing subscription:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to renew subscription",
+      error: error.message,
+    });
+  }
+};
+
+// POST /api/pricing/admin-order
+// Admin-initiated client registration + plan purchase + optional immediate approval/onboarding
+exports.adminCreateClientOrder = async (req, res) => {
+  try {
+    await ensureDefaultsSeeded();
+
+    const {
+      existingClientId,
+      planId,
+      period,
+      couponCode,
+      customerName,
+      doctorName,
+      mobile,
+      email,
+      clinicName,
+      city,
+      paymentStatus: requestedPaymentStatus,
+      approvalStatus: requestedApprovalStatus,
+      onboardNow,
+      password,
+      notes,
+    } = req.body || {};
+
+    const hasPlan = Boolean(planId && String(planId).trim());
+    let periodMonths = Number(period);
+    let plan = null;
+    let coupon = null;
+    let pricing = null;
+    let products = [];
+
+    if (hasPlan) {
+      if (!ALLOWED_PERIODS.includes(periodMonths)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid subscription period. Choose 1, 6, 12, or 48 months",
+        });
+      }
+
+      plan = await PricingPlan.findOne({
+        planId: String(planId).trim().toLowerCase(),
+        isActive: true,
+      });
+
+      if (!plan) {
+        return res.status(404).json({
+          success: false,
+          message: "Selected plan not found",
+        });
+      }
+
+      if (couponCode && String(couponCode).trim()) {
+        const cleanCode = String(couponCode).trim().toUpperCase();
+        coupon = await PricingCoupon.findOne({ code: cleanCode });
+        const basePrice = Number(plan.price.now) * 30 * periodMonths;
+        const validationErr = validateCouponDoc(coupon, basePrice);
+        if (validationErr) {
+          return res.status(400).json({
+            success: false,
+            message: validationErr,
+          });
+        }
+      }
+
+      pricing = computeQuote(plan, periodMonths, coupon);
+
+      if (Array.isArray(plan.groups)) {
+        plan.groups.forEach((group) => {
+          if (Array.isArray(group.items)) {
+            group.items.forEach((item) => {
+              products.push({
+                groupTitle: group.title || "",
+                label: item.label || "",
+                subItems: Array.isArray(item.subItems) ? item.subItems : [],
+              });
+            });
+          }
+        });
+      }
+    }
+
+    const normalizedPaymentStatus =
+      String(requestedPaymentStatus || "paid").toLowerCase() === "pending"
+        ? "pending"
+        : "paid";
+
+    const shouldOnboard = Boolean(onboardNow);
+    const normalizedApprovalStatus = shouldOnboard
+      ? "approved"
+      : ["pending", "approved", "rejected", "inactive"].includes(
+          String(requestedApprovalStatus || "").toLowerCase()
+        )
+      ? String(requestedApprovalStatus).toLowerCase()
+      : "pending";
+
+    let clientDoc = null;
+    let generatedPassword = null;
+
+    if (existingClientId) {
+      const mongoose = require("mongoose");
+      const query = mongoose.Types.ObjectId.isValid(existingClientId)
+        ? { _id: existingClientId }
+        : { clientId: String(existingClientId).trim() };
+
+      clientDoc = await Client.findOne(query).select("+password");
+      if (!clientDoc) {
+        return res.status(404).json({
+          success: false,
+          message: "Existing client not found",
+        });
+      }
+
+      if (email && String(email).trim()) {
+        clientDoc.email = String(email).trim().toLowerCase();
+      }
+      if (doctorName && String(doctorName).trim()) {
+        clientDoc.doctorName = String(doctorName).trim();
+      }
+      clientDoc.paymentStatus = normalizedPaymentStatus;
+      clientDoc.status = normalizedApprovalStatus;
+
+      if (shouldOnboard && !clientDoc.isOnboarded) {
+        if (!clientDoc.email) {
+          return res.status(400).json({
+            success: false,
+            message: "Email is required to onboard client",
+          });
+        }
+        const customPwd = password ? String(password).trim() : "";
+        if (customPwd && customPwd.length < 6) {
+          return res.status(400).json({
+            success: false,
+            message: "Password must be at least 6 characters",
+          });
+        }
+        generatedPassword = customPwd || String(crypto.randomInt(100000, 1000000));
+        clientDoc.password = generatedPassword;
+        clientDoc.isOnboarded = true;
+      }
+
+      await clientDoc.save();
+    } else {
+      if (!customerName || !String(customerName).trim()) {
+        return res.status(400).json({
+          success: false,
+          message: "Full name is required",
+        });
+      }
+
+      const cleanDigits = String(mobile || "").replace(/\D/g, "");
+      if (cleanDigits.length < 10) {
+        return res.status(400).json({
+          success: false,
+          message: "Valid 10-digit mobile number is required",
+        });
+      }
+      const normalizedMobile =
+        cleanDigits.length > 10 ? cleanDigits.slice(-10) : cleanDigits;
+
+      const normalizedName = String(customerName).trim();
+      const normalizedDoctor = String(doctorName || "").trim();
+      const normalizedEmail = String(email || "").trim().toLowerCase();
+      const normalizedClinic = String(clinicName || "").trim();
+      const normalizedCity = String(city || "").trim();
+
+      if (!normalizedClinic) {
+        return res.status(400).json({
+          success: false,
+          message: "Clinic / Company name is required",
+        });
+      }
+
+      if (shouldOnboard && !normalizedEmail) {
+        return res.status(400).json({
+          success: false,
+          message: "Email is required to onboard client immediately",
+        });
+      }
+
+      if (normalizedEmail) {
+        const emailExists = await Client.findOne({ email: normalizedEmail });
+        if (emailExists) {
+          return res.status(409).json({
+            success: false,
+            message: `A client with email ${normalizedEmail} already exists (${emailExists.clientId || emailExists.name}).`,
+          });
+        }
+      }
+
+      if (shouldOnboard) {
+        const customPwd = password ? String(password).trim() : "";
+        if (customPwd && customPwd.length < 6) {
+          return res.status(400).json({
+            success: false,
+            message: "Password must be at least 6 characters",
+          });
+        }
+        generatedPassword = customPwd || String(crypto.randomInt(100000, 1000000));
+      }
+
+      const lastClient = await Client.findOne({
+        clientId: { $regex: /^THCLI\d+$/ },
+      })
+        .sort({ clientId: -1 })
+        .select("clientId")
+        .lean();
+
+      let nextNumber = 1;
+      if (lastClient && lastClient.clientId) {
+        const lastNumber = parseInt(lastClient.clientId.replace("THCLI", ""), 10);
+        if (!Number.isNaN(lastNumber)) {
+          nextNumber = lastNumber + 1;
+        }
+      }
+      const clientId = `THCLI${String(nextNumber).padStart(3, "0")}`;
+
+      clientDoc = await Client.create({
+        clientId,
+        name: normalizedName,
+        ...(normalizedDoctor ? { doctorName: normalizedDoctor } : {}),
+        mobile: normalizedMobile,
+        companyName: normalizedClinic,
+        city: normalizedCity,
+        ...(normalizedEmail ? { email: normalizedEmail } : {}),
+        ...(generatedPassword ? { password: generatedPassword } : {}),
+        isOnboarded: shouldOnboard,
+        status: normalizedApprovalStatus,
+        paymentStatus: normalizedPaymentStatus,
+      });
+    }
+
+    const isPaid = normalizedPaymentStatus === "paid";
+    let order = null;
+
+    if (hasPlan && plan) {
+      const orderNumber = generateOrderNumber();
+      const startDate = isPaid ? new Date() : null;
+      const endDate = isPaid ? new Date(startDate) : null;
+      if (endDate) {
+        endDate.setMonth(endDate.getMonth() + periodMonths);
+      }
+
+      order = await PricingOrder.create({
+        clientId: clientDoc.clientId,
+        orderNumber,
+        planId: plan.planId,
+        planName: plan.name,
+        periodMonths,
+        customerName: clientDoc.name,
+        mobile: clientDoc.mobile,
+        email: clientDoc.email || "",
+        clinicName: clientDoc.companyName || "",
+        city: clientDoc.city || "",
+        pricing,
+        products,
+        paymentMethod: "admin",
+        paymentStatus: normalizedPaymentStatus,
+        status: isPaid ? "active" : "pending",
+        startDate,
+        endDate,
+        notes: notes ? String(notes).trim() : "Created from Admin Panel",
+      });
+
+      if (isPaid && coupon) {
+        await PricingCoupon.updateOne(
+          { code: coupon.code },
+          { $inc: { usedCount: 1 } }
+        );
+      }
+    }
+
+    const safeClient = clientDoc.toObject();
+    delete safeClient.password;
+
+    return res.status(201).json({
+      success: true,
+      message: order
+        ? `Client ${clientDoc.clientId} & plan order ${order.orderNumber} created successfully.`
+        : `Client ${clientDoc.clientId} created successfully.`,
+      client: safeClient,
+      ...(order ? { order } : {}),
+      ...(generatedPassword ? { generatedPassword } : {}),
+    });
+  } catch (error) {
+    console.error("Error in adminCreateClientOrder:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to create client and plan order",
+      error: error.message,
+    });
+  }
+};

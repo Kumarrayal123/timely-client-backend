@@ -36,6 +36,12 @@ const pricingOrderSchema = new mongoose.Schema(
       trim: true,
       default: "",
     },
+
+    paymentMethod: {
+      type: String,
+      enum: ["razorpay", "callback", "admin"],
+      default: "razorpay",
+    },
     pricing: {
       dailyRateOld: { type: Number, },
       dailyRateNow: { type: Number, },

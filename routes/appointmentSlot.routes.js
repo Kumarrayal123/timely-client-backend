@@ -1006,6 +1006,7 @@ const gbBuildQuery = (q, narrow) => {
 
   if (doctor && doctor !== "All") m["slotDetails.doctorName"] = doctor;
   if (paymentType && paymentType !== "All") m.paymentType = String(paymentType).toLowerCase();
+  if (q.doctorId && q.doctorId !== "All") m["slotDetails.doctorId"] = String(q.doctorId).trim();
   if (paymentStatus && paymentStatus !== "All") m.paymentStatus = paymentStatus;
 
   if (bookingType && bookingType !== "All") {
